@@ -6,6 +6,8 @@ use iced::widget::{column, row};
 impl App {
     pub(super) fn mixer<'a>(&'a self, p: &'a Profile, d: &'a DeviceStatus) -> Element<'a, Message> {
         let desk = &d.desk;
+        // Built once: under a sheet the faders leave the keys to it.
+        let keys = self.sheet().is_none();
         let k = self.editing;
         let color = widgets::mix_color(k);
         let editing = row![
@@ -30,6 +32,7 @@ impl App {
                     meter_only: true,
                     on_change: |_| Message::Tick,
                     on_clip: Some(Message::ClearClips(false, rows.clone())),
+                    keys,
                 })
                 .width(30.0 + 6.0 * rows.len() as f32)
                 .height(Length::Fill);
@@ -45,14 +48,14 @@ impl App {
             }
             let mut r = row![].spacing(2);
             for s in g.strips {
-                r = r.push(self.strip(p, desk, s));
+                r = r.push(self.strip(p, desk, s, keys));
             }
             let title = button(text(name).color(DIM).size(12)).padding(0).style(|_, _| flat(DIM)).on_press(Message::Fold(name));
             strips = strips.push(container(column![title, r].spacing(4)).padding(6).style(|_| panel_style(PANEL)));
         }
         let mut masters = row![].spacing(2);
         for m in 0..desk.mixes.len() {
-            masters = masters.push(self.master(p, desk, m));
+            masters = masters.push(self.master(p, desk, m, keys));
         }
         strips =
             strips.push(container(column![text("Mixes").color(DIM).size(12), masters].spacing(4)).padding(6).style(|_| panel_style(PANEL)));
@@ -88,7 +91,7 @@ impl App {
             .collect()
     }
 
-    fn strip<'a>(&'a self, p: &'a Profile, desk: &'a Desk, s: model::Strip) -> Element<'a, Message> {
+    fn strip<'a>(&'a self, p: &'a Profile, desk: &'a Desk, s: model::Strip, keys: bool) -> Element<'a, Message> {
         let k = self.editing;
         let i = desk.input_idx(&s.input).unwrap();
         let st = &desk.inputs[i];
@@ -115,6 +118,7 @@ impl App {
             meter_only: false,
             on_change: |db| Message::Typing(String::new(), usize::MAX, db.to_string()),
             on_clip: Some(Message::ClearClips(false, s.rows.clone())),
+            keys,
         })
         .width(80)
         .height(Length::Fill);
@@ -140,7 +144,12 @@ impl App {
             _ => button(text(fmt_level(if send.on { send.level } else { OFF_DB })).size(13))
                 .style(|_, _| value_style())
                 .width(70)
-                .on_press(Message::Typing(input.clone(), k, fmt_level(send.level).replace('−', "-").replace('∞', "inf")))
+                // A closed send is typed from the −∞ it shows, not its stored level.
+                .on_press(Message::Typing(
+                    input.clone(),
+                    k,
+                    fmt_level(if send.on { send.level } else { OFF_DB }).replace('−', "-").replace('∞', "inf"),
+                ))
                 .into(),
         };
         let mut pills = row![].spacing(2);
@@ -175,7 +184,7 @@ impl App {
         .into()
     }
 
-    fn master<'a>(&'a self, p: &'a Profile, desk: &'a Desk, m: usize) -> Element<'a, Message> {
+    fn master<'a>(&'a self, p: &'a Profile, desk: &'a Desk, m: usize, keys: bool) -> Element<'a, Message> {
         let mix = &desk.mixes[m];
         let bus = &p.file.buses[m];
         let audible = bus.master.as_ref().is_some_and(|x| x.audible);
@@ -190,6 +199,7 @@ impl App {
             meter_only: !audible,
             on_change: |db| Message::Master(usize::MAX, db),
             on_clip: Some(Message::ClearClips(true, cols.to_vec())),
+            keys,
         })
         .width(80)
         .height(Length::Fill);
@@ -365,8 +375,10 @@ impl App {
                 .width(Length::Fill)
                 .style(move |_| panel_style(if m.talkback { widgets::GREEN } else { Color::from_rgb(0.16, 0.165, 0.18) })),
         )
-        .on_press(Message::Apply(Op::Talkback { on: true }))
-        .on_release(Message::Apply(Op::Talkback { on: false }));
+        .on_press(Message::Talk(true))
+        .on_release(Message::Talk(false))
+        // A release outside the button never arrives: leaving it ends the talk.
+        .on_exit(Message::Talk(false));
         let listen = |l: Listen, label: &'static str| {
             toggle_btn(label, m.listen == l, TEXT, Message::Apply(Op::Listen { mode: l })).width(Length::Fill)
         };

@@ -91,10 +91,18 @@ pub enum VolumeTarget {
 
 /// `volume [speakers|phones] (+1|-1|<dB>)` against the current desk.
 pub fn volume(target: VolumeTarget, change: &str) -> Result<Op> {
-    let absolute =
-        change.ends_with("dB") || change.ends_with("db") || change.contains("inf") || !(change.starts_with('+') || change.starts_with('-'));
+    let absolute = change.ends_with("dB") || change.ends_with("db") || change.contains("inf");
+    if !(absolute || change.starts_with('+') || change.starts_with('-')) {
+        // A bare number is most likely a level with its minus forgotten:
+        // taken as written it would be full volume.
+        bail!("write a level with dB (-30dB) or a step with its sign (+2, -2)");
+    }
     if absolute {
-        let db = parse_db(change)?.clamp(OFF_DB, 0.0);
+        let db = parse_db(change)?;
+        if db > 0.0 {
+            bail!("the level is 0 dB at most");
+        }
+        let db = db.max(OFF_DB);
         return Ok(match target {
             VolumeTarget::Speakers => Op::MonitorLevel { db },
             VolumeTarget::Phones => Op::PhonesLevel { db },
@@ -280,7 +288,8 @@ mod tests {
         step(&mut d, VolumeTarget::Speakers, "-2");
         assert_eq!(d.monitor.level, -2.0);
         assert_eq!(volume(VolumeTarget::Speakers, "-30.5dB").unwrap(), Op::MonitorLevel { db: -30.5 });
-        assert_eq!(volume(VolumeTarget::Speakers, "12").unwrap(), Op::MonitorLevel { db: 0.0 });
+        assert!(volume(VolumeTarget::Speakers, "12").is_err());
+        assert!(volume(VolumeTarget::Speakers, "+5dB").is_err());
         // Not read since the card opened: a step starts from silence.
         d.monitor.level_origin = crate::desk::Origin::Unknown;
         step(&mut d, VolumeTarget::Speakers, "-1");

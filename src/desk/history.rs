@@ -116,7 +116,9 @@ fn json(d: &Desk) -> Value {
 
 fn merge(cur: &Value, from: &Value, to: &Value) -> Value {
     match (cur, from, to) {
-        (Value::Object(c), Value::Object(f), Value::Object(t)) => Value::Object(
+        // Objects with the same keys merge field by field; a change of enum
+        // variant (an output from a mix to a computer pair) is a leaf.
+        (Value::Object(c), Value::Object(f), Value::Object(t)) if c.keys().eq(f.keys()) && f.keys().eq(t.keys()) => Value::Object(
             c.iter()
                 .map(|(k, cv)| {
                     (
@@ -144,6 +146,27 @@ mod tests {
     use super::*;
     use crate::desk::ops::{Op, apply};
     use crate::profile::by_model;
+
+    #[test]
+    fn undo_reverts_an_output_moved_to_another_kind_of_source() {
+        use crate::desk::OutSource;
+        let p = by_model("id14mk2").unwrap();
+        for (output, source) in [
+            ("speakers", OutSource::Direct("computer12".into())),
+            ("phones", OutSource::Split("a".into(), "b".into())),
+            ("phones", OutSource::Mix("a".into())),
+        ] {
+            let mut h = History::default();
+            let mut d = Desk::factory(&p);
+            let before = d.clone();
+            apply(&p, &mut d, &Op::OutputSource { output: output.into(), source: source.clone(), confirmed: true }).unwrap();
+            h.record("source".into(), before.clone(), d.clone());
+            let (_, undone) = h.undo(&d).unwrap();
+            assert_eq!(undone.output(output).unwrap().source, before.output(output).unwrap().source, "{output}");
+            let (_, redone) = h.redo(&undone).unwrap();
+            assert_eq!(redone.output(output).unwrap().source, source, "{output}");
+        }
+    }
 
     #[test]
     fn undo_and_redo_one_gesture_at_a_time_keeping_volume() {

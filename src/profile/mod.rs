@@ -843,23 +843,20 @@ mod tests {
             assert!(writable(&def.as_ref().unwrap().verified), "{:?}", def.as_ref().unwrap().cs);
         }
         assert!(writable(&p.file.matrix.as_ref().unwrap().verified));
-        // ...step 3 codes are not (protocol §13).
-        for def in [
-            &m.polarity,
-            &m.talkback,
-            &m.talkback_src,
-            &m.cue_solo,
-            &p.file.input_controls.polarity,
-            &p.file.input_controls.gain,
-            &p.file.function_keys.reg,
-        ] {
+        // ...and of step 3 those the loop could measure (protocol §13).
+        for def in [&m.polarity, &m.cue_solo, &p.file.input_controls.gain] {
+            assert!(writable(&def.as_ref().unwrap().verified));
+        }
+        for def in [&m.talkback, &m.talkback_src, &p.file.input_controls.polarity, &p.file.function_keys.reg] {
             assert!(!writable(&def.as_ref().unwrap().verified));
         }
         assert!(!writable(&p.file.optical.as_ref().unwrap().reg.verified));
-        assert!(p.code_writable(0x1b));
-        assert!(p.code_writable(0x04));
-        assert!(!p.code_writable(0x07));
-        assert!(!p.code_writable(0xff));
+        for code in [0x00, 0x03, 0x04, 0x07, 0x1b] {
+            assert!(p.code_writable(code), "0x{code:02x}");
+        }
+        for code in [0x08, 0x11, 0xff] {
+            assert!(!p.code_writable(code), "0x{code:02x}");
+        }
     }
 
     #[test]

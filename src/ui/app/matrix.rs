@@ -89,7 +89,7 @@ impl App {
                         color: c,
                         faint,
                         on_change: Box::new(move |db| Message::Fader(inp.clone(), k, db)),
-                        on_edit: Message::Typing(input.clone(), k, edit_text(send.level)),
+                        on_edit: Message::Typing(input.clone(), k, edit_text(if send.on { send.level } else { OFF_DB })),
                     })
                     .width(LEVEL_W)
                     .height(CELL_H)

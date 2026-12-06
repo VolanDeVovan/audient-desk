@@ -129,7 +129,10 @@ impl App {
         let a = self.fw_confirm.as_ref()?;
         let (title, what, go) = match a {
             FwAction::Update { version, untested } => (
-                format!("Install firmware {}?", version.as_deref().unwrap_or("")),
+                match version {
+                    Some(v) => format!("Install firmware {v}?"),
+                    None => "Install the firmware?".to_string(),
+                },
                 if *untested {
                     "audient-desk has not tested this version: with it the mixer only shows meters and writes nothing."
                 } else {

@@ -3,7 +3,7 @@ use super::ops::{Op, OpError, apply, fmt_pan, parse_pan};
 use super::preset::{Preset, builtin};
 use super::*;
 use crate::profile::by_model;
-use crate::protocol::{bytes_i16, i16_to_db};
+use crate::protocol::{bytes_i16, db_bytes, i16_to_db};
 use crate::sim::SimCard;
 use crate::transport::{Link, Policy};
 use std::sync::Arc;
@@ -46,8 +46,8 @@ fn mono_input_pans_with_the_law_and_clamps_to_plus_six() {
     let img = image::build(&p, &d);
     assert_eq!(cell_db(&img, 0), 6.0);
     assert_eq!(cell_db(&img, 1), OFF_DB);
-    // An attempt at +20 dB is held at +6.
-    op(&p, &mut d, Op::SendLevel { input: "mic1".into(), mix: "main".into(), db: 20.0 });
+    // +20 dB is most likely a forgotten minus: refused, the send stays.
+    assert!(apply(&p, &mut d, &Op::SendLevel { input: "mic1".into(), mix: "main".into(), db: 20.0 }).is_err());
     assert_eq!(cell_db(&image::build(&p, &d), 0), 6.0);
 }
 
@@ -133,12 +133,12 @@ fn main_master_stays_at_zero_and_cue_masters_follow() {
     let mut d = Desk::factory(&p);
     assert!(apply(&p, &mut d, &Op::Master { mix: "main".into(), db: -10.0 }).is_err());
     op(&p, &mut d, Op::Master { mix: "a".into(), db: -20.0 });
-    op(&p, &mut d, Op::Master { mix: "b".into(), db: 3.0 });
+    assert!(apply(&p, &mut d, &Op::Master { mix: "b".into(), db: 3.0 }).is_err());
     let img = image::build(&p, &d);
     let m = |cn| i16_to_db(bytes_i16(img.get(0x0c, 2, cn).unwrap()).unwrap());
     assert_eq!((m(1), m(2)), (0.0, 0.0));
     assert_eq!((m(3), m(4)), (-20.0, -20.0));
-    assert_eq!((m(5), m(6)), (0.0, 0.0), "a master is held at 0 dB");
+    assert_eq!((m(5), m(6)), (0.0, 0.0), "a master above 0 dB is refused");
 }
 
 #[test]
@@ -195,22 +195,43 @@ fn restore_never_writes_volume() {
 fn full_write_follows_spec_order() {
     let p = p();
     let d = Desk::factory(&p);
-    let reqs = image::build(&p, &d).full(Some((0x36, false)));
-    let phase = |r: &crate::protocol::Request| match (r.unit, r.cs) {
+    let img = image::build(&p, &d);
+    let reqs = img.full(Some((0x36, false)));
+    // Record routing, the monitor section and the inputs are written
+    // before anything rises. Masters and Main's cells go to −∞ before the rest of the matrix and
+    // come back after the routing.
+    let faded: Vec<u8> = img.regs.iter().filter(|(_, (ph, _))| *ph == Phase::MatrixFaded).map(|(k, _)| k.cn).collect();
+    assert_eq!(faded.len(), 32, "Main's two columns of 16 rows");
+    let routed = reqs.iter().position(|r| r.unit == 0x33).unwrap();
+    let phase = |(i, r): (usize, &crate::protocol::Request)| match (r.unit, r.cs) {
         (0x36, 0x04) => 0,
-        (0x3c, _) => 1,
-        (0x0c, _) => 2,
+        (0x0c, _) if r.data == db_bytes(OFF_DB) => 1,
+        (0x3c, _) if faded.contains(&r.cn) && i < routed => 1,
+        (0x3c, _) if i < routed => 2,
         (0x33, _) => 3,
         (0x34, _) => 4,
+        (0x0c, _) | (0x3c, _) => 6,
+        // Phones unmute and Dim off last, like Mute speakers.
+        (0x0a, 0x01) | (0x36, 0x05) => 7,
         _ => 5,
     };
+    for cn in &faded {
+        let at: Vec<&crate::protocol::Request> = reqs.iter().filter(|r| r.unit == 0x3c && r.cn == *cn).collect();
+        assert_eq!(at.len(), 2);
+        assert_eq!(at[0].data, db_bytes(OFF_DB));
+    }
     assert_eq!((reqs[0].unit, reqs[0].cs, reqs[0].data.clone()), (0x36, 4, vec![1]), "mute speakers first");
     let last = reqs.last().unwrap();
     assert_eq!((last.unit, last.cs, last.data.clone()), (0x36, 4, vec![0]), "mute speakers back last");
-    let mid: Vec<i32> = reqs[1..reqs.len() - 1].iter().map(phase).collect();
+    let mid: Vec<i32> = reqs.iter().enumerate().skip(1).take(reqs.len() - 2).map(phase).collect();
     assert!(mid.windows(2).all(|w| w[0] <= w[1]), "{mid:?}");
     assert_eq!(reqs.iter().filter(|r| r.unit == 0x36 && r.cs == 4).count(), 2);
-    let _ = Phase::Matrix;
+    let masters: Vec<&crate::protocol::Request> = reqs.iter().filter(|r| r.unit == 0x0c).collect();
+    assert_eq!(masters.len(), 12, "six masters, off and back");
+    assert!(masters[..6].iter().all(|r| r.data == db_bytes(OFF_DB)));
+    // Polarity off puts back the mono it found: the desk's mono comes after.
+    let at = |cs: u8| reqs.iter().position(|r| r.unit == 0x36 && r.cs == cs).unwrap();
+    assert!(at(0x03) < at(0x00), "polarity before mono");
 }
 
 #[test]
@@ -355,4 +376,104 @@ fn what_second_speakers_play_counts_their_trim_and_quieter() {
     assert_eq!(d.heard(&p, "speakers"), OFF_DB, "switched off");
     d.monitor.cut = true;
     assert_eq!(d.heard(&p, "alt"), OFF_DB);
+}
+
+#[test]
+fn unlinking_a_pair_keeps_every_cell() {
+    let p = p();
+    for (pan, summed) in [-1.0, -0.6, 0.0, 0.3, 1.0].into_iter().flat_map(|x| [(x, false), (x, true)]) {
+        let mut d = Desk::factory(&p);
+        op(&p, &mut d, Op::SumToMono { pair: "computer12".into(), on: summed });
+        op(&p, &mut d, Op::SendLevel { input: "computer1".into(), mix: "main".into(), db: -4.0 });
+        op(&p, &mut d, Op::SendPan { input: "computer1".into(), mix: "main".into(), pan });
+        let before = image::build(&p, &d);
+        op(&p, &mut d, Op::Stereo { pair: "computer12".into(), on: false });
+        let after = image::build(&p, &d);
+        for (x, y) in before.full(None).iter().zip(after.full(None).iter()) {
+            if x.unit == 0x3c {
+                assert_eq!((x.cn, &x.data), (y.cn, &y.data), "balance {pan}, summed {summed}");
+            }
+        }
+    }
+}
+
+#[test]
+fn every_first_run_desk_passes_the_daemons_check_and_a_bypass_does_not() {
+    use super::firstrun::{Connected, HearSelf, desk};
+    let p = p();
+    for hear in [HearSelf::OwnMix, HearSelf::MicEverywhere, HearSelf::OnlyComputer] {
+        for (speakers, second, phones) in [(true, true, true), (true, false, false), (false, true, true), (false, false, true)] {
+            let conn = Connected { speakers, second_speakers: second, headphones: phones, mics: vec![("mic1".into(), "Voice".into())] };
+            let mut d = desk(&p, &conn, hear);
+            assert!(ops::check_first_run(&p, &mut d).is_ok());
+        }
+    }
+    let conn = Connected { speakers: true, second_speakers: false, headphones: true, mics: vec![] };
+    let mut d = desk(&p, &conn, HearSelf::OwnMix);
+    d.mixes[1].master = 20.0;
+    ops::check_first_run(&p, &mut d).unwrap();
+    assert_eq!(d.mixes[1].master, 0.0, "levels are held to their range");
+    let sp = d.outputs.iter().position(|o| o.key == "speakers").unwrap();
+    d.outputs[sp].source = OutSource::Direct("computer12".into());
+    assert!(ops::check_first_run(&p, &mut d).is_err(), "no first run past the knob");
+}
+
+#[test]
+fn what_makes_quieter_is_written_first_and_louder_last() {
+    let p = p();
+    let mut d = Desk::factory(&p);
+    d.monitor.dim = true;
+    d.monitor.phones_mute = true;
+    let reqs = image::build(&p, &d).full(Some((0x36, false)));
+    let first_matrix = reqs.iter().position(|r| r.unit == 0x3c).unwrap();
+    let at = |unit: u8, cs: u8| reqs.iter().position(|r| r.unit == unit && r.cs == cs).unwrap();
+    assert!(at(0x36, 0x05) < first_matrix && at(0x0a, 0x01) < first_matrix);
+    d.monitor.dim = false;
+    d.monitor.phones_mute = false;
+    let reqs = image::build(&p, &d).full(Some((0x36, false)));
+    let last_master = reqs.iter().rposition(|r| r.unit == 0x0c).unwrap();
+    let at = |unit: u8, cs: u8| reqs.iter().position(|r| r.unit == unit && r.cs == cs).unwrap();
+    assert!(at(0x36, 0x05) > last_master && at(0x0a, 0x01) > last_master);
+}
+
+#[test]
+fn mics_only_leaves_the_loopback_channels_as_they_were() {
+    // Writing Main there would play it into a recording before PipeWire
+    // mutes the node (spec §7).
+    let p = p();
+    let mut d = Desk::factory(&p);
+    op(&p, &mut d, Op::Loopback { mix: Some("a".into()) });
+    let old = image::build(&p, &d);
+    op(&p, &mut d, Op::Loopback { mix: None });
+    assert!(image::build_over(&p, &d, Some(&old)).diff(&old).iter().all(|r| r.unit != 0x34));
+    // With nothing written before, the channels carry Main.
+    assert_eq!(image::build_over(&p, &d, None).get(0x34, 6, 10), Some(&[0x12][..]));
+}
+
+#[test]
+fn listen_never_passes_through_the_sum() {
+    // Stereo to Left: the mode before mono. Left to Stereo: mono off first.
+    let p = p();
+    let mut d = Desk::factory(&p);
+    let old = image::build(&p, &d);
+    op(&p, &mut d, Op::Listen { mode: Listen::Left });
+    let reqs = image::build(&p, &d).diff(&old);
+    let at = |reqs: &[crate::protocol::Request], cs: u8| reqs.iter().position(|r| r.unit == 0x36 && r.cs == cs).unwrap();
+    assert!(at(&reqs, 1) < at(&reqs, 0));
+    let old = image::build(&p, &d);
+    op(&p, &mut d, Op::Listen { mode: Listen::Stereo });
+    let reqs = image::build(&p, &d).diff(&old);
+    assert!(at(&reqs, 0) < at(&reqs, 1));
+}
+
+#[test]
+fn minus_infinity_on_a_closed_send_keeps_it_closed_and_its_level() {
+    // A wheel or key down over a closed send publishes −∞.
+    let p = p();
+    let mut d = Desk::factory(&p);
+    op(&p, &mut d, Op::SendLevel { input: "mic1".into(), mix: "a".into(), db: -6.0 });
+    op(&p, &mut d, Op::SendOn { input: "mic1".into(), mix: "a".into(), on: false });
+    op(&p, &mut d, Op::SendLevel { input: "mic1".into(), mix: "a".into(), db: OFF_DB });
+    let s = d.inputs[d.input_idx("mic1").unwrap()].sends[1];
+    assert_eq!((s.on, s.level), (false, -6.0));
 }

@@ -31,6 +31,11 @@ pub fn socket_path() -> PathBuf {
     runtime_dir().join(if simulated() { "audient-desk-sim.sock" } else { "audient-desk.sock" })
 }
 
+/// The open mixer window listens here; a second `mixer` raises it.
+pub fn mixer_socket_path() -> PathBuf {
+    runtime_dir().join(if simulated() { "audient-desk-mixer-sim.sock" } else { "audient-desk-mixer.sock" })
+}
+
 pub fn lock_path() -> PathBuf {
     runtime_dir().join("audient-desk.lock")
 }

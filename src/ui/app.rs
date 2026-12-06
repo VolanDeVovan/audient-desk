@@ -57,6 +57,8 @@ pub enum Hotkey {
     Dim,
     Cut,
     Alt,
+    /// Escape: a value being typed is dropped.
+    Cancel,
 }
 
 #[derive(Debug, Clone)]
@@ -93,6 +95,8 @@ pub enum Message {
     /// Clear held clip lights: bus meters or input meters, by row.
     ClearClips(bool, Vec<usize>),
     Tick,
+    /// A second `mixer` asked this window to come forward.
+    Raise,
     Presets(Vec<PresetInfo>),
     SaveAsName(String),
     PresetSaveAs,
@@ -100,7 +104,8 @@ pub enum Message {
     /// bypasses the knob.
     PresetLoad(String, bool),
     /// The preset being loaded sets this output to bypass the knob.
-    PresetConfirm(String),
+    /// The preset that asked, and the output it would bypass.
+    PresetConfirm(String, String),
     PresetDelete(String),
     PresetExport(String),
     PresetImport,
@@ -112,6 +117,8 @@ pub enum Message {
     Unit(driver::Unit),
     StartAtLogin(bool),
     RestartDriver,
+    /// Hold to talk pressed or let go.
+    Talk(bool),
     RestartPipeWire,
     ShowLog,
     Log(String),
@@ -151,10 +158,11 @@ pub struct App {
     fw_confirm: Option<firmware::FwAction>,
     /// A firmware check is on its way.
     fw_checking: bool,
-    pending_preset: Option<String>,
     wizard: Option<Wizard>,
     older: Option<String>,
     meters_only: bool,
+    /// Hold to talk is held: only then does leaving the button end it.
+    talking: bool,
     save_as_open: bool,
     unit: Option<driver::Unit>,
     log: Option<String>,
@@ -175,7 +183,29 @@ pub struct App {
     requests: std::sync::mpsc::Sender<Job>,
 }
 
+/// The window's listener, taken by its subscription.
+static RAISE: std::sync::Mutex<Option<std::os::unix::net::UnixListener>> = std::sync::Mutex::new(None);
+
+/// One window per user (spec §5.1): a window already open is raised (the
+/// connection is the request) and this process ends.
 pub fn run() -> iced::Result {
+    use std::os::unix::net::{UnixListener, UnixStream};
+    let path = crate::runtime::mixer_socket_path();
+    // Two launches at once: the lock makes one of them find the other's
+    // socket, not delete it. Held until this window listens.
+    let lock = std::fs::File::create(path.with_extension("lock"));
+    if let Ok(f) = &lock {
+        let _ = rustix::fs::flock(f, rustix::fs::FlockOperation::LockExclusive);
+    }
+    if UnixStream::connect(&path).is_ok() {
+        tracing::info!("the mixer window is open: raised it");
+        return Ok(());
+    }
+    // Nobody answers: a socket left by a window that died. A window that
+    // cannot listen still opens; only the raising is lost.
+    let _ = std::fs::remove_file(&path);
+    *RAISE.lock().unwrap() = UnixListener::bind(&path).inspect_err(|e| tracing::warn!("{}: {e}", path.display())).ok();
+    drop(lock);
     iced::application(App::new, App::update, App::view)
         .title("audient-desk")
         .theme(|_: &App| App::theme())
@@ -204,10 +234,10 @@ impl App {
             selected: None,
             fw_confirm: None,
             fw_checking: false,
-            pending_preset: None,
             wizard: None,
             older: None,
             meters_only: false,
+            talking: false,
             save_as_open: false,
             unit: None,
             log: None,
@@ -296,6 +326,7 @@ impl App {
             Subscription::run(daemon_events).map(Message::Daemon),
             iced::event::listen_with(hotkey).map(Message::Key),
             iced::time::every(Duration::from_millis(100)).map(|_| Message::Tick),
+            Subscription::run(raise_requests).map(|()| Message::Raise),
         ])
     }
 
@@ -310,6 +341,10 @@ impl App {
             Req::Apply { op, .. } => Some(op.clone()),
             _ => None,
         };
+        let preset = match &req {
+            Req::PresetLoad { name, .. } => Some(name.clone()),
+            _ => None,
+        };
         Task::perform(
             async move {
                 answer.await.unwrap_or_else(|_| Err(crate::ipc::ClientError::Io(std::io::Error::other("the request thread stopped"))))
@@ -318,7 +353,12 @@ impl App {
                 Ok(reply) => ok(reply),
                 Err(crate::ipc::ClientError::Daemon(DaemonError::Op(OpError::NeedsConfirm { output, lowers_master_to }))) => match &op {
                     Some(op) => Message::NeedsConfirm(op.clone(), lowers_master_to),
-                    None => Message::PresetConfirm(output),
+                    // The confirmation names the preset that asked, not
+                    // the one clicked last.
+                    None => match &preset {
+                        Some(name) => Message::PresetConfirm(name.clone(), output),
+                        None => Message::Done(Err(format!("{output} will bypass the volume knob"))),
+                    },
                 },
                 Err(e) => Message::Done(Err(e.to_string())),
             },
@@ -404,9 +444,13 @@ impl App {
                     return self.apply(Op::OutputSource { output, source, confirmed: true });
                 }
             }
-            Message::Edit(k) => self.editing = k,
+            Message::Edit(k) => {
+                self.editing = k;
+                self.stop_typing();
+            }
             Message::Tab(t) => {
                 self.tab = t;
+                self.stop_typing();
                 if t == Tab::Device {
                     return Task::batch([self.fetch_presets(), fetch_unit()]);
                 }
@@ -423,14 +467,9 @@ impl App {
             }
             Message::PresetLoad(name, confirmed) => {
                 self.confirm_preset = None;
-                self.pending_preset = Some(name.clone());
                 return self.send(Req::PresetLoad { device: self.dev(), name, confirmed });
             }
-            Message::PresetConfirm(output) => {
-                if let Some(name) = self.pending_preset.take() {
-                    self.confirm_preset = Some((name, output));
-                }
-            }
+            Message::PresetConfirm(name, output) => self.confirm_preset = Some((name, output)),
             Message::PresetDelete(name) => return self.send(Req::PresetDelete { device: self.dev(), name }).chain(self.fetch_presets()),
             Message::PresetExport(name) => {
                 return self.send_then(Req::PresetExport { device: self.dev(), name: name.clone() }, move |r| match r {
@@ -464,10 +503,15 @@ impl App {
                 )
                 .chain(fetch_unit());
             }
+            Message::Talk(on) => {
+                if on || std::mem::replace(&mut self.talking, false) {
+                    self.talking = on;
+                    return self.send(Req::Apply { device: self.dev(), op: Op::Talkback { on } });
+                }
+            }
             Message::RestartDriver => {
-                let u = self.unit.clone().unwrap_or_default();
                 return Task::perform(
-                    async move { tokio::task::spawn_blocking(move || driver::restart(&u)).await.unwrap_or_else(|e| Err(e.to_string())) },
+                    async move { tokio::task::spawn_blocking(driver::restart).await.unwrap_or_else(|e| Err(e.to_string())) },
                     Message::Done,
                 )
                 .chain(fetch_unit());
@@ -500,6 +544,7 @@ impl App {
             Message::SelectDevice(c) => {
                 self.selected = Some(c.0);
                 self.editing = 0;
+                self.stop_typing();
                 return self.fetch_presets();
             }
             Message::GoUpdate => {
@@ -598,8 +643,12 @@ impl App {
                     return self.fetch_presets();
                 }
             }
-            Message::Matrix(on) => self.matrix = on,
+            Message::Matrix(on) => {
+                self.matrix = on;
+                self.stop_typing();
+            }
             Message::Fold(g) => {
+                self.stop_typing();
                 if let Some(i) = self.open_groups.iter().position(|x| *x == g) {
                     self.open_groups.remove(i);
                 } else {
@@ -614,6 +663,17 @@ impl App {
                     }
                 }
             }
+            // On Wayland only the attention request does anything: a window
+            // can neither focus nor un-minimise itself there (spec §5.1).
+            Message::Raise => {
+                return iced::window::latest().and_then(|id| {
+                    Task::batch([
+                        iced::window::minimize(id, false),
+                        iced::window::request_user_attention(id, Some(iced::window::UserAttention::Informational)),
+                        iced::window::gain_focus(id),
+                    ])
+                });
+            }
             Message::Tick => {
                 let now = Instant::now();
                 if self.error.as_ref().is_some_and(|(_, t)| now.duration_since(*t) > Duration::from_secs(6)) {
@@ -627,7 +687,18 @@ impl App {
         Task::none()
     }
 
+    /// A field that is no longer drawn must not keep the keys.
+    fn stop_typing(&mut self) {
+        self.typing = None;
+        self.typing_pan = None;
+        self.renaming = None;
+    }
+
     fn hotkey(&mut self, k: Hotkey) -> Task<Message> {
+        if k == Hotkey::Cancel {
+            self.stop_typing();
+            return Task::none();
+        }
         // Nothing reaches the mixer under a sheet.
         if self.sheet().is_some() {
             return Task::none();
@@ -642,6 +713,7 @@ impl App {
         let mixes = d.desk.mixes.len();
         let own = d.preset.as_ref().is_some_and(|n| !crate::desk::preset::BUILTIN.contains(&n.as_str()));
         match k {
+            Hotkey::Cancel => Task::none(),
             Hotkey::Undo => self.update(Message::Undo),
             Hotkey::Redo => self.update(Message::Redo),
             Hotkey::Revert => self.update(Message::PresetRevert),
@@ -783,6 +855,10 @@ impl App {
             text(e.clone()).color(widgets::RED)
         } else if let Some((p, _)) = &self.panel {
             text(p.clone()).color(DIM)
+        } else if let (Some(d), Some(p)) = (self.device(), &self.profile)
+            && let Some(h) = d.pipewire.as_ref().and_then(|pw| model::pipewire_hint(p, &d.desk, pw))
+        {
+            text(h).color(widgets::AMBER)
         } else if let (Some(d), Some(p)) = (self.device(), &self.profile) {
             let mut h = model::hint(p, &d.desk, self.editing);
             if d.unverified_skipped > 0 {
@@ -929,6 +1005,10 @@ fn hotkey(e: iced::Event, status: iced::event::Status, _: iced::window::Id) -> O
     use iced::keyboard::Event as K;
     // A held key would toggle Mute speakers at the repeat rate.
     let iced::Event::Keyboard(K::KeyPressed { key, physical_key, modifiers: m, repeat: false, .. }) = e else { return None };
+    // The field takes Escape too; it still cancels the typing.
+    if key == iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape) {
+        return Some(Hotkey::Cancel);
+    }
     if status == iced::event::Status::Captured {
         return None;
     }
@@ -1008,6 +1088,25 @@ fn hold(holds: &mut Vec<(f32, Instant)>, levels: &[f32], now: Instant) {
             *h = (l, now);
         }
     }
+}
+
+/// Raise requests from a second `mixer`: each connection is one.
+fn raise_requests() -> impl iced::futures::Stream<Item = ()> {
+    iced::stream::channel(4, async |mut out: iced::futures::channel::mpsc::Sender<()>| {
+        use iced::futures::{SinkExt, StreamExt};
+        let Some(listener) = RAISE.lock().unwrap().take() else { return };
+        let (tx, mut rx) = iced::futures::channel::mpsc::unbounded::<()>();
+        std::thread::spawn(move || {
+            for c in listener.incoming() {
+                if c.is_ok() && tx.unbounded_send(()).is_err() {
+                    return;
+                }
+            }
+        });
+        while let Some(()) = rx.next().await {
+            let _ = out.send(()).await;
+        }
+    })
 }
 
 /// Events from the daemon, reconnecting when it goes away.

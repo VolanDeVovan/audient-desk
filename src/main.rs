@@ -273,10 +273,15 @@ fn firmware(
         _ => Req::FirmwareRestart { device },
     })?;
     let mut last = String::new();
+    // An outcome left from an earlier job is not this run's result.
+    let mut seen_running = false;
     loop {
         let Event::Status(s) = c.next_event()? else { continue };
         let Some(job) = s.firmware else { continue };
-        if let Some(out) = &job.outcome {
+        seen_running |= job.running;
+        if let Some(out) = &job.outcome
+            && seen_running
+        {
             match out {
                 Ok(v) => println!("Done: the interface runs firmware {v}."),
                 Err(e) => bail!("{e}"),

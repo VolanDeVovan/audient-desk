@@ -6,6 +6,7 @@ pub mod bus;
 mod firmware;
 mod pipewire;
 
+use rustix::io::Errno;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
@@ -42,6 +43,8 @@ const SCAN: Duration = Duration::from_secs(1);
 const POWER_CHECK: Duration = Duration::from_secs(2);
 const NEIGHBOURS_CHECK: Duration = Duration::from_secs(5);
 const SAVE: Duration = Duration::from_secs(1);
+/// How long card writes wait for PipeWire to mute the Mix recording node.
+const MUTE_WAIT: Duration = Duration::from_secs(2);
 
 pub struct Config {
     pub socket: PathBuf,
@@ -62,6 +65,9 @@ enum Msg {
     Graph(crate::pwnodes::Graph),
     Index(String, Result<Vec<crate::firmware::index::Release>, String>),
     Firmware(firmware::Progress),
+    /// The Mix recording node of this card is muted: the writes held for
+    /// that mute request (by its number) may go.
+    Muted(String, u64),
     Stop,
 }
 
@@ -202,6 +208,9 @@ struct Session {
     /// their code is not verified on real hardware.
     unapplied: BTreeSet<(u8, u8, u8)>,
     alsa_watch: bool,
+    /// Scans that found the control device not there or not ours yet: on
+    /// hot-plug the sysfs card precedes the device node and its ACL.
+    alsa_tries: u8,
     last_power_check: Instant,
     /// When the session opened: a deferred write still waiting long after
     /// is shown as waiting for the kernel's sound card.
@@ -217,6 +226,16 @@ struct Session {
     broken_state: Option<String>,
     /// The PipeWire node config holds the model's names.
     names_written: bool,
+    /// The recording node is unmuted once the routing written with it has
+    /// reached the card, not before.
+    unmute_when_written: bool,
+    /// Card writes held until PipeWire has muted the Mix recording node:
+    /// a change to "Mics only" may raise the mix the loopback still
+    /// carries, which the node must not record (spec §7).
+    held: Option<(Instant, u64, Vec<Vec<crate::protocol::Request>>)>,
+    /// Number of the last mute request a hold waits for: a late answer to
+    /// an earlier one, whose hold timed out, releases nothing.
+    hold_gen: u64,
     /// Writes sent to the worker and not yet reported back. A reading that
     /// arrives meanwhile was taken before them and may show old values.
     writes_pending: u32,
@@ -296,6 +315,14 @@ impl Hub {
                 last_scan = Instant::now();
                 self.scan();
             }
+            // PipeWire that does not answer must not hold the card: what the
+            // recording may hear then is the lesser harm.
+            for (inst, s) in &mut self.sessions {
+                if s.held.as_ref().is_some_and(|(at, _, _)| at.elapsed() >= MUTE_WAIT) {
+                    tracing::warn!("{inst}: PipeWire did not confirm the Mix recording mute; writing");
+                    release_held(s, inst);
+                }
+            }
             if last_save.elapsed() >= SAVE {
                 last_save = Instant::now();
                 self.save();
@@ -335,6 +362,13 @@ impl Hub {
                 Ok(Msg::Report(inst, r)) => self.report(&inst, r),
                 Ok(Msg::Index(slug, r)) => self.index_in(slug, r),
                 Ok(Msg::Firmware(p)) => self.firmware_progress(p),
+                Ok(Msg::Muted(inst, n)) => {
+                    if let Some(s) = self.sessions.get_mut(&inst)
+                        && s.held.as_ref().is_some_and(|(_, g, _)| *g == n)
+                    {
+                        release_held(s, &inst);
+                    }
+                }
                 Ok(Msg::Graph(g)) => {
                     self.graph = Some(g);
                     self.broadcast();
@@ -415,7 +449,7 @@ impl Hub {
             // is not touched until it is replugged.
             if self.fw.owns(info) {
                 changed |= self.close(&inst).is_some();
-                if self.fw.hung == Some((info.vendor, info.product)) {
+                if self.fw.is_hung(info) {
                     problems.push(Problem::Stopped { device: inst });
                 }
                 continue;
@@ -573,6 +607,7 @@ impl Hub {
             changed_outside: None,
             unapplied: BTreeSet::new(),
             alsa_watch: false,
+            alsa_tries: 0,
             last_power_check: Instant::now(),
             opened: Instant::now(),
             wait_shown: false,
@@ -581,6 +616,9 @@ impl Hub {
             preset: None,
             broken_state,
             names_written: false,
+            unmute_when_written: false,
+            held: None,
+            hold_gen: 0,
             writes_pending: 0,
             power_rewritten: false,
             reread_due: None,
@@ -640,17 +678,28 @@ impl Hub {
             && let Some(card) = alsa
         {
             let (tx, rx) = channel::<String>();
-            if neighbours::watch_alsa(card, tx).is_ok() {
-                s.alsa_watch = true;
-                let hub = self.tx.clone();
-                let inst = inst.to_string();
-                std::thread::spawn(move || {
-                    for name in rx {
-                        if hub.send(Msg::Outside(inst.clone(), name)).is_err() {
-                            break;
+            // A device node not there or not ours yet is tried for a few
+            // scans; any other failure is said once, not retried each scan.
+            match neighbours::watch_alsa(card, tx) {
+                Err(e) if [Errno::NOENT, Errno::ACCESS].map(|x| x.raw_os_error()).contains(&e.errno()) && s.alsa_tries < 5 => {
+                    s.alsa_tries += 1;
+                }
+                Err(e) => {
+                    s.alsa_watch = true;
+                    tracing::warn!("{inst}: watching the ALSA controls: {e}; changes by other programs go unnoticed");
+                }
+                Ok(_) => {
+                    s.alsa_watch = true;
+                    let hub = self.tx.clone();
+                    let inst = inst.to_string();
+                    std::thread::spawn(move || {
+                        for name in rx {
+                            if hub.send(Msg::Outside(inst.clone(), name)).is_err() {
+                                break;
+                            }
                         }
-                    }
-                });
+                    });
+                }
             }
         }
         // Subscribers learn of a long wait when it becomes one.
@@ -683,18 +732,20 @@ impl Hub {
         if !s.file.first_run_done {
             return;
         }
-        let Some(cmd) = &s.cmd else { return };
-        let img = image::build(&s.profile, &s.file.desk);
+        if s.cmd.is_none() {
+            return;
+        }
+        let img = image::build_over(&s.profile, &s.file.desk, s.written.as_ref());
         let reqs = img.full(s.profile.unit("monitor").map(|u| (u, s.file.desk.monitor.cut)));
         track_unapplied(&mut s.unapplied, &s.profile, &reqs, real);
-        let regs = registers(&reqs);
-        if cmd.send(Cmd::Write(reqs)).is_ok() {
-            s.writes_pending += 1;
-            s.inflight.push_back(regs);
-        }
+        dispatch(s, inst, reqs);
         s.written = Some(img);
         if neighbours && let Some(pw) = &self.pipewire {
-            pw.mute_mix_recording(s.file.desk.loopback.is_none());
+            if s.file.desk.loopback.is_none() {
+                pw.mute_mix_recording(true);
+            } else {
+                s.unmute_when_written = true;
+            }
             s.names_written = write_names(&s.profile, &s.file.desk);
         }
     }
@@ -713,7 +764,7 @@ impl Hub {
         if s.write_when_ready || (s.written.is_none() && !s.file.first_run_done) {
             return;
         }
-        let img = image::build(&p, d);
+        let img = image::build_over(&p, d, s.written.as_ref());
         let mut reqs = match &s.written {
             Some(old) => img.diff(old),
             None => img.full(p.unit("monitor").map(|u| (u, d.monitor.cut))),
@@ -728,23 +779,37 @@ impl Hub {
             reqs.extend(image::phones_level(&p, d.monitor.phones));
         }
         track_unapplied(&mut s.unapplied, &p, &reqs, real);
-        if !reqs.is_empty()
-            && let Some(c) = &s.cmd
+        let to_mics_only = s.file.desk.loopback.is_none() && before.loopback.is_some();
+        if neighbours
+            && to_mics_only
+            && let Some(pw) = &self.pipewire
         {
-            let regs = registers(&reqs);
-            if c.send(Cmd::Write(reqs)).is_ok() {
-                s.writes_pending += 1;
-                s.inflight.push_back(regs);
-            } else {
-                tracing::error!("{inst}: the USB worker is gone");
-                s.cmd = None;
-                s.state = CardState::ReadOnly { reason: "the USB worker stopped; replug the interface".into() };
+            // The node is muted before the card hears this change.
+            s.unmute_when_written = false;
+            // A new request: a hold still waiting waits for this one now.
+            s.hold_gen += 1;
+            let n = s.hold_gen;
+            match &mut s.held {
+                Some((_, g, _)) => *g = n,
+                None => s.held = Some((Instant::now(), n, Vec::new())),
             }
+            let (hub, inst2) = (self.tx.clone(), inst.to_string());
+            pw.mute_then(Box::new(move || {
+                let _ = hub.send(Msg::Muted(inst2, n));
+            }));
+        }
+        if !reqs.is_empty() {
+            dispatch(s, inst, reqs);
         }
         s.written = Some(img);
+        let d = &s.file.desk;
         if neighbours && let Some(pw) = &self.pipewire {
-            if d.loopback.is_none() != before.loopback.is_none() {
-                pw.mute_mix_recording(d.loopback.is_none());
+            if !to_mics_only && d.loopback.is_some() && before.loopback.is_none() {
+                if s.writes_pending == 0 && s.held.is_none() {
+                    pw.mute_mix_recording(false);
+                } else {
+                    s.unmute_when_written = true;
+                }
             }
             // Renames reach the node config at once (spec §7).
             if crate::pwnodes::nodes(&p, d) != crate::pwnodes::nodes(&p, before) || !s.names_written {
@@ -781,6 +846,16 @@ impl Hub {
         match r {
             Report::Wrote { refused, .. } => {
                 s.writes_pending = s.writes_pending.saturating_sub(1);
+                // Held writes count as pending: the node stays muted until
+                // the card has them too.
+                if s.writes_pending == 0
+                    && s.held.is_none()
+                    && std::mem::take(&mut s.unmute_when_written)
+                    && s.file.desk.loopback.is_some()
+                    && let Some(pw) = &self.pipewire
+                {
+                    pw.mute_mix_recording(false);
+                }
                 // This write ran after any reading reported before it: a
                 // flag waiting for a re-read whose register it set is
                 // answered, by a value the model holds.
@@ -794,6 +869,7 @@ impl Hub {
                     due.retain(|f| !regs.contains(&(f.unit, f.cs)));
                 }
                 if s.writes_pending == 0
+                    && s.held.is_none()
                     && let Some(flags) = s.reread_due.take()
                     && let Some(c) = &s.cmd
                 {
@@ -837,7 +913,7 @@ impl Hub {
                 // Before the deferred full write, what reads may be the
                 // power-on defaults (no pattern check before our first
                 // write): it is read again after the write.
-                if s.writes_pending == 0 && !s.write_when_ready {
+                if s.writes_pending == 0 && s.held.is_none() && !s.write_when_ready {
                     adopt(&s.profile, &mut s.file.desk, &readings, false);
                 } else {
                     // The panel flags behind this reading will not come
@@ -890,7 +966,7 @@ impl Hub {
                     // write there is no image, and reading must not make one:
                     // it would arm the power check and its rewrite (§6.2).
                     if s.written.is_some() {
-                        s.written = Some(image::build(&s.profile, &s.file.desk));
+                        s.written = Some(image::build_over(&s.profile, &s.file.desk, s.written.as_ref()));
                     }
                     self.dirty.insert(inst.to_string());
                     self.broadcast();
@@ -1151,7 +1227,7 @@ impl Hub {
                 // code is refused whole: the model must not claim what the
                 // card never got.
                 if real && let Some(old) = &s.written {
-                    let reqs = image::build(&s.profile, &s.file.desk).diff(old);
+                    let reqs = image::build_over(&s.profile, &s.file.desk, Some(old)).diff(old);
                     if reqs.iter().any(|r| !crate::transport::write_verified(&s.profile, r)) {
                         s.file.desk = before;
                         return Err(DaemonError::Unverified(op.describe()));
@@ -1189,7 +1265,11 @@ impl Hub {
                 s.file.desk = preset.apply_to(&s.profile, &before);
                 s.file.preset = Some(name.clone());
                 s.preset = Some(preset);
-                s.history.record(format!("Load preset {name}"), before.clone(), s.file.desk.clone());
+                // A load that changes nothing (Revert with no changes) must
+                // not take the redo branch away.
+                if s.file.desk != before {
+                    s.history.record(format!("Load preset {name}"), before.clone(), s.file.desk.clone());
+                }
                 self.commit(&inst, &before);
                 self.broadcast();
                 Ok(Reply::Done)
@@ -1233,6 +1313,7 @@ impl Hub {
                 }
                 desk.reconcile(&s.profile);
                 crate::desk::ops::clean_names(&mut desk).map_err(|e| DaemonError::Other(e.to_string()))?;
+                crate::desk::ops::check_first_run(&s.profile, &mut desk).map_err(|e| DaemonError::Other(e.to_string()))?;
                 // A repeated first run in the wait before the deferred full
                 // write would set the bypass guard from a level not yet read.
                 if s.panel_read_pending || s.write_when_ready {
@@ -1283,6 +1364,10 @@ impl Hub {
             Req::RestartPipeWire => {
                 if self.pipewire.is_none() {
                     return Err(DaemonError::Other("PipeWire is not managed here".into()));
+                }
+                // The node comes back unmuted with a new id: look for it soon.
+                if let Some(pw) = &self.pipewire {
+                    pw.recheck_soon();
                 }
                 std::thread::spawn(|| match neighbours::restart_pipewire() {
                     Ok(true) => tracing::info!("restarted PipeWire"),
@@ -1476,6 +1561,8 @@ fn panel_change(d: &mut Desk, f: Flag) -> String {
 fn adopt(p: &Profile, d: &mut Desk, readings: &[Reading], outside: bool) {
     let mut mono = None;
     let mut mode = None;
+    // A mix's master is one value for both channels: the quieter one wins.
+    let mut masters: Vec<Option<f32>> = vec![None; d.mixes.len()];
     for r in readings {
         match *r {
             Reading::MonitorLevel(db) => {
@@ -1495,7 +1582,10 @@ fn adopt(p: &Profile, d: &mut Desk, readings: &[Reading], outside: bool) {
             Reading::PhonesMute(b) => d.monitor.phones_mute = b,
             Reading::BusMaster { cn, db } if outside => {
                 if let Some(k) = p.file.buses.iter().position(|b| b.master.as_ref().is_some_and(|m| m.audible && m.cn.contains(&cn))) {
-                    d.mixes[k].master = db.clamp(crate::desk::OFF_DB, 0.0);
+                    let db = db.clamp(crate::desk::OFF_DB, 0.0);
+                    let m = masters[k].map_or(db, |x: f32| x.min(db));
+                    masters[k] = Some(m);
+                    d.mixes[k].master = m;
                 }
             }
             Reading::InputBoost { cn, on } if outside => {
@@ -1631,6 +1721,33 @@ fn take_presses(m: &mut crate::desk::MonitorState, readings: &[Reading], flags: 
 }
 
 /// The registers a batch of writes sets.
+/// Send a batch to the card's worker, or queue it behind held writes.
+fn dispatch(s: &mut Session, inst: &str, reqs: Vec<crate::protocol::Request>) {
+    if let Some((_, _, h)) = &mut s.held {
+        h.push(reqs);
+        return;
+    }
+    let Some(c) = &s.cmd else { return };
+    let regs = registers(&reqs);
+    if c.send(Cmd::Write(reqs)).is_ok() {
+        s.writes_pending += 1;
+        s.inflight.push_back(regs);
+    } else {
+        tracing::error!("{inst}: the USB worker is gone");
+        s.cmd = None;
+        s.state = CardState::ReadOnly { reason: "the USB worker stopped; replug the interface".into() };
+    }
+}
+
+/// Send the writes held for the node mute, in order.
+fn release_held(s: &mut Session, inst: &str) {
+    if let Some((_, _, batches)) = s.held.take() {
+        for reqs in batches {
+            dispatch(s, inst, reqs);
+        }
+    }
+}
+
 fn registers(reqs: &[crate::protocol::Request]) -> BTreeSet<(u8, u8)> {
     reqs.iter().map(|r| (r.unit, r.cs)).collect()
 }

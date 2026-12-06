@@ -83,7 +83,9 @@ fn unverified_codes_are_not_written_to_a_real_card() {
     for r in [
         Request::set(0x36, 7, 0, vec![1]),
         Request::set(0x0b, 0x0d, 1, vec![1]),
-        Request::set(0x34, 6, 10, vec![0x07]),
+        // Boost is verified on the mics only (CN 1, 2), not on Digital 1.
+        Request::set(0x0b, 0x0b, 3, db_bytes(10.0)),
+        Request::set(0x34, 6, 10, vec![0x08]),
         Request::set(0x0a, 2, 1, db_bytes(-20.0)),
         Request::set(0x36, 0x10, 0, (-1i16).to_le_bytes().to_vec()),
         Request::set(0x01, 0, 0, vec![1, 0, 0, 0]),
@@ -92,7 +94,7 @@ fn unverified_codes_are_not_written_to_a_real_card() {
     }
     assert_eq!(card.received().len(), 3);
     // The lab can let one confirmed request through, once.
-    let r = Request::set(0x34, 6, 10, vec![0x07]);
+    let r = Request::set(0x34, 6, 10, vec![0x08]);
     l.allow_unverified_once(r.clone());
     assert!(l.send(&r).is_ok());
     assert!(l.send(&r).is_err());

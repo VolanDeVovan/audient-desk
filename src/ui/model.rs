@@ -220,6 +220,43 @@ pub fn groups(p: &Profile, d: &Desk) -> Vec<Group> {
     out
 }
 
+/// What PipeWire shows that the mixer makes go wrong (spec §7): sound into
+/// a pair no mix carries, or a program recording a mix with the mics in it.
+pub fn pipewire_hint(p: &Profile, d: &Desk, pw: &crate::ipc::PipeWireStatus) -> Option<String> {
+    let apps = |key: &str| {
+        let name = format!("{}{key}", crate::pwnodes::PREFIX);
+        pw.nodes.iter().find(|n| n.name == name).map(|n| n.apps.join(", ")).filter(|a| !a.is_empty())
+    };
+    // A linked pair sounds by its left input's sends. A solo on Main does
+    // not take a pair out of the mix.
+    let open = |i: usize, m: usize| {
+        let st = &d.inputs[d.input_idx(d.leader(p, &d.inputs[i].key)).unwrap_or(i)];
+        !st.mute && st.sends[m].sounds() && d.mixes[m].master > OFF_DB
+    };
+    let heard = |i: usize, m: usize| d.audible(p, &d.inputs[i].key, m) && d.mixes[m].master > OFF_DB;
+    for pair in &p.file.pairs {
+        let Some(who) = apps(&pair.key) else { continue };
+        let ins: Vec<usize> = pair.inputs.iter().filter_map(|k| d.input_idx(k)).collect();
+        let mixed = ins.iter().any(|&i| (0..d.mixes.len()).any(|m| open(i, m)));
+        let direct = d.outputs.iter().any(|o| o.source == OutSource::Direct(pair.key.clone()));
+        if !mixed && !direct {
+            let name = d.pair(&pair.key).map_or(pair.label.as_str(), |x| x.name.as_str());
+            return Some(format!("{who} plays into {name}, which is in no mix"));
+        }
+    }
+    let who = apps("mix_recording")?;
+    let m = d.mix_idx(d.loopback.as_ref()?)?;
+    let mics = p.file.inputs.iter().filter(|i| i.kind == InputKind::Analogue).filter_map(|i| d.input_idx(&i.key)).any(|i| heard(i, m));
+    let solo = d.is_main(p, m) && d.inputs.iter().any(|x| x.solo);
+    let what = match (solo, mics) {
+        (true, true) => "Solo and the mics",
+        (true, false) => "Solo",
+        (false, true) => "the mics",
+        (false, false) => return None,
+    };
+    Some(format!("{who} records Mix recording: {what} in {} reach them too", d.mixes[m].name))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -288,5 +325,42 @@ mod tests {
         assert_eq!(g[2].strips[0].rows, [10, 11]);
         apply(&p, &mut d, &Op::Stereo { pair: "computer12".into(), on: false }).unwrap();
         assert_eq!(groups(&p, &d)[2].strips.len(), 4);
+    }
+
+    #[test]
+    fn pipewire_hints_name_the_program() {
+        use crate::ipc::{PipeWireNode, PipeWireStatus};
+        let p = by_model("id14mk2").unwrap();
+        let mut d = crate::desk::Desk::factory(&p);
+        let node = |key: &str, app: &str| PipeWireNode {
+            name: format!("{}{key}", crate::pwnodes::PREFIX),
+            wanted: String::new(),
+            running: Some(String::new()),
+            apps: vec![app.to_string()],
+        };
+        let pw = |nodes| PipeWireStatus { profile: None, config_current: true, nodes };
+        let silent = d.pairs.iter().map(|x| x.key.clone()).find(|k| {
+            let pdef = p.file.pairs.iter().find(|x| &x.key == k).unwrap();
+            pdef.inputs.iter().filter_map(|i| d.input_idx(i)).all(|i| d.inputs[i].sends.iter().all(|s| !s.on || s.level <= OFF_DB))
+        });
+        // The factory desk leaves Computer 3–4 and 5–6 out of every mix.
+        let k = silent.unwrap();
+        let h = pipewire_hint(&p, &d, &pw(vec![node(&k, "Game")])).unwrap();
+        assert!(h.starts_with("Game plays into") && h.ends_with("which is in no mix"), "{h}");
+        // A pair in Main mix raises nothing, also while a mic is soloed.
+        assert_eq!(pipewire_hint(&p, &d, &pw(vec![node("computer12", "Firefox")])), None);
+        let mic1 = d.input_idx("mic1").unwrap();
+        d.inputs[mic1].solo = true;
+        assert_eq!(pipewire_hint(&p, &d, &pw(vec![node("computer12", "Firefox")])), None);
+        d.inputs[mic1].solo = false;
+        // Main mix to the computer with a mic in it.
+        let main = d.mixes.iter().position(|m| d.is_main(&p, d.mix_idx(&m.key).unwrap())).unwrap();
+        d.loopback = Some(d.mixes[main].key.clone());
+        let mic = d.input_idx("mic1").unwrap();
+        d.inputs[mic].sends[main].on = true;
+        d.inputs[mic].sends[main].level = 0.0;
+        d.inputs[mic].mute = false;
+        let h = pipewire_hint(&p, &d, &pw(vec![node("mix_recording", "Discord")])).unwrap();
+        assert!(h.starts_with("Discord records Mix recording: ") && h.contains("the mics"), "{h}");
     }
 }

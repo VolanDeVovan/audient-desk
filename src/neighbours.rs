@@ -2,7 +2,6 @@
 //! kernel's ALSA controls and PipeWire (spec §6.2, §7). All through
 //! sysfs, /proc and the standard command-line tools.
 
-use std::io::BufRead;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::mpsc::Sender;
@@ -60,42 +59,27 @@ pub fn owned_control(name: &str) -> bool {
     ["Monitor Mix Playback Volume", "ADAT-8 Volume", "Input Gain Control", "Phase Inverter Control"].iter().any(|c| name.contains(c))
 }
 
-/// Run `alsactl monitor` on the card and send the names of changed
-/// controls the model owns. Ends with the card.
-pub fn watch_alsa(card: u32, tx: Sender<String>) -> std::io::Result<std::thread::JoinHandle<()>> {
-    let mut cmd = Command::new("alsactl");
-    cmd.args(["monitor", &format!("hw:{card}")]).stdout(Stdio::piped()).stderr(Stdio::null());
-    // Outside systemd nothing else reaps it when the daemon dies.
-    // SAFETY: prctl is async-signal-safe and touches no memory of the parent.
-    unsafe {
-        std::os::unix::process::CommandExt::pre_exec(&mut cmd, || {
-            rustix::process::set_parent_process_death_signal(Some(rustix::process::Signal::KILL)).map_err(std::io::Error::from)
-        });
-    }
-    let mut child = cmd.spawn()?;
-    let out = child.stdout.take().unwrap();
-    std::thread::Builder::new().name("alsa-monitor".into()).spawn(move || {
-        for line in std::io::BufReader::new(out).lines().map_while(Result::ok) {
-            if let Some(name) = parse_alsa_event(&line)
-                && owned_control(&name)
-                && tx.send(name).is_err()
+/// Watch the card's ALSA controls (the kernel's, on registers the model
+/// owns) and send the names of those that change. Ends with the card.
+pub fn watch_alsa(card: u32, tx: Sender<String>) -> Result<std::thread::JoinHandle<()>, alsa::Error> {
+    let ctl = alsa::Ctl::new(&format!("hw:{card}"), false)?;
+    ctl.subscribe_events(true)?;
+    let thread = std::thread::Builder::new().name("alsa-watch".into()).spawn(move || {
+        // A blocking read; it fails when the card goes away.
+        while let Ok(ev) = ctl.read() {
+            let Some(ev) = ev else { continue };
+            if !ev.get_mask().value() {
+                continue;
+            }
+            if let Ok(name) = ev.get_id().get_name()
+                && owned_control(name)
+                && tx.send(name.to_string()).is_err()
             {
                 break;
             }
         }
-        let _ = child.kill();
-        let _ = child.wait();
-    })
-}
-
-/// `node hw:2, #6 (2,0,0,Monitor Mix Playback Volume,0) VALUE` → the name.
-pub fn parse_alsa_event(line: &str) -> Option<String> {
-    if !line.trim_end().ends_with("VALUE") {
-        return None;
-    }
-    let inner = line.split_once('(')?.1.rsplit_once(')')?.0;
-    let mut parts = inner.splitn(4, ',');
-    parts.nth(3).and_then(|rest| rest.rsplit_once(',')).map(|(name, _)| name.to_string())
+    });
+    thread.map_err(|_| alsa::Error::unsupported("spawning the ALSA watch"))
 }
 
 /// PipeWire node names the packaged config creates (spec §7).
@@ -113,8 +97,10 @@ pub fn pw_dump() -> std::io::Result<serde_json::Value> {
     serde_json::from_slice(&out.stdout).map_err(std::io::Error::other)
 }
 
-pub fn node_id_in(dump: &serde_json::Value, name: &str) -> Option<u64> {
-    dump.as_array()?.iter().find_map(|o| (o.pointer("/info/props/node.name")?.as_str()? == name).then(|| o.get("id")?.as_u64()).flatten())
+/// A node's id and its mute as PipeWire has it now (`None`: not shown).
+pub fn node_mute_in(dump: &serde_json::Value, name: &str) -> Option<(u64, Option<bool>)> {
+    let o = dump.as_array()?.iter().find(|o| o.pointer("/info/props/node.name").and_then(|v| v.as_str()) == Some(name))?;
+    Some((o.get("id")?.as_u64()?, o.pointer("/info/params/Props/0/mute").and_then(|v| v.as_bool())))
 }
 
 /// Restart the user's PipeWire, so it creates the nodes with the names in
@@ -132,12 +118,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn alsa_monitor_lines() {
-        assert_eq!(
-            parse_alsa_event("node hw:2, #6 (2,0,0,Monitor Mix Playback Volume,0) VALUE").as_deref(),
-            Some("Monitor Mix Playback Volume")
-        );
-        assert_eq!(parse_alsa_event("node hw:2, #6 (2,0,0,Monitor Mix Playback Volume,0) INFO"), None);
+    fn a_nodes_mute_is_read_from_its_props() {
+        let dump = serde_json::json!([
+            { "id": 7, "info": { "props": { "node.name": "other" } } },
+            { "id": 9, "info": { "props": { "node.name": MIX_RECORDING_NODE }, "params": { "Props": [ { "mute": true } ] } } },
+        ]);
+        assert_eq!(node_mute_in(&dump, MIX_RECORDING_NODE), Some((9, Some(true))));
+        assert_eq!(node_mute_in(&dump, "other"), Some((7, None)));
+        assert_eq!(node_mute_in(&dump, "missing"), None);
+    }
+
+    #[test]
+    fn owned_controls_are_the_models_registers() {
         assert!(owned_control("Input Gain Control"));
         assert!(!owned_control("Audient Internal Clock Validity"));
     }

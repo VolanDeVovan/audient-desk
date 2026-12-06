@@ -12,9 +12,31 @@ use crate::protocol::{Request, db_bytes};
 pub enum Phase {
     /// Mute speakers on before anything else.
     MuteOn,
+    /// In a full write every master goes to −∞ first: the card may route a
+    /// line output to a mix past the knob, which Mute speakers does not
+    /// cover, and the masters come back only after the routing.
+    MastersOff,
     Matrix,
+    /// The cells of a mix with no audible master (Main): in a full write
+    /// they go to −∞ with the masters and come back after the routing, so
+    /// the new mix is never heard through the old routing (headphones are
+    /// not under Mute speakers). In a diff they are ordinary cells.
+    MatrixFaded,
     Masters,
     Routing,
+    /// Record routing straight after the output routing: the recording must
+    /// not carry a rising mix through its old routing.
+    Record,
+    /// Monitor polarity before mono: turning it off puts back the mono it
+    /// found (protocol §9), which must not overrule the desk's mono.
+    Polarity,
+    /// Turning mono on, its mode goes first: Stereo to Left must not pass
+    /// through the sum. Turning it off, the mode follows mono.
+    MonoMode,
+    /// The monitor section and the inputs before anything rises: Listen,
+    /// mono and boost shape what the rising mix sounds like.
+    Monitor,
+    Inputs,
     /// In a diff, a master that goes up is written after the routing: an
     /// output leaving a mix that bypasses the knob must not play it louder
     /// for the moment between the two writes.
@@ -23,9 +45,6 @@ pub enum Phase {
     /// and the outputs moved, so a preset that trades send level for
     /// master level never plays both high for a moment.
     MatrixUp,
-    Record,
-    Monitor,
-    Inputs,
     /// Mute speakers back to the saved value.
     MuteRestore,
 }
@@ -50,11 +69,19 @@ impl Image {
 
     /// Requests for every register, in write order.
     pub fn full(&self, cut_saved: Option<(u8, bool)>) -> Vec<Request> {
-        let mut v: Vec<(Phase, Request)> =
-            self.regs.iter().map(|(k, (ph, d))| (*ph, Request::set(k.unit, k.cs, k.cn, d.clone()))).collect();
+        let mut v: Vec<(Phase, Request)> = Vec::new();
+        for (k, (ph, d)) in &self.regs {
+            if matches!(ph, Phase::Masters | Phase::MatrixFaded) {
+                v.push((Phase::MastersOff, Request::set(k.unit, k.cs, k.cn, db_bytes(OFF_DB))));
+                v.push((Phase::MastersUp, Request::set(k.unit, k.cs, k.cn, d.clone())));
+            } else {
+                v.push((*ph, Request::set(k.unit, k.cs, k.cn, d.clone())));
+            }
+        }
         if let Some((unit, cut)) = cut_saved {
             v.retain(|(_, r)| !(r.unit == unit && r.cs == CUT_CS));
-            v.push((Phase::MuteOn, Request::set(unit, CUT_CS, 0, vec![1])));
+            // First of all: the worker knows the lead-in by its place.
+            v.insert(0, (Phase::MuteOn, Request::set(unit, CUT_CS, 0, vec![1])));
             v.push((Phase::MuteRestore, Request::set(unit, CUT_CS, 0, vec![u8::from(cut)])));
         }
         v.sort_by_key(|(ph, _)| *ph);
@@ -71,7 +98,8 @@ impl Image {
                 let up = old.regs.get(k).is_some_and(|(_, od)| level(d) > level(od));
                 let ph = match ph {
                     Phase::Masters if up => Phase::MastersUp,
-                    Phase::Matrix if up => Phase::MatrixUp,
+                    Phase::Matrix | Phase::MatrixFaded if up => Phase::MatrixUp,
+                    Phase::MatrixFaded => Phase::Matrix,
                     other => *other,
                 };
                 (ph, Request::set(k.unit, k.cs, k.cn, d.clone()))
@@ -208,6 +236,24 @@ pub fn rec_codes(p: &Profile, desk: &Desk) -> Vec<Option<u8>> {
     codes
 }
 
+/// The image of a desk over what the card holds. "Mics only" mutes the
+/// PipeWire node and leaves the loopback channels as they were: switching
+/// them to Main would play Main into a recording before the asynchronous
+/// node mute lands.
+pub fn build_over(p: &Profile, desk: &Desk, old: Option<&Image>) -> Image {
+    let mut img = build(p, desk);
+    if desk.loopback.is_none()
+        && let (Some(old), Some(reg), Some(lb)) = (old, p.reg_opt(&p.file.routing.rec_reg), p.file.routing.rec.loopback_cn)
+    {
+        for cn in lb {
+            if let Some(d) = old.get(reg.unit, reg.cs, cn) {
+                img.put(Phase::Record, reg.unit, reg.cs, cn, d.to_vec());
+            }
+        }
+    }
+    img
+}
+
 /// The register image of a desk. Monitor level and phones volume are not
 /// in it: the knob owns them and a restore never writes them (spec §6.2).
 pub fn build(p: &Profile, desk: &Desk) -> Image {
@@ -219,9 +265,10 @@ pub fn build(p: &Profile, desk: &Desk) -> Image {
         for (row, input) in f.inputs.iter().enumerate() {
             for (mix, bus) in f.buses.iter().enumerate() {
                 let (l, r) = send_cells(desk, p, &input.key, mix);
+                let ph = if bus.master.as_ref().is_some_and(|m| m.audible) { Phase::Matrix } else { Phase::MatrixFaded };
                 for (col, db) in [(bus.columns[0], l), (bus.columns[1], r)] {
                     let cn = (row * ncols) as u8 + col;
-                    img.put(Phase::Matrix, reg.unit, reg.cs, cn, db_bytes(db));
+                    img.put(ph, reg.unit, reg.cs, cn, db_bytes(db));
                 }
             }
         }
@@ -266,8 +313,10 @@ pub fn build(p: &Profile, desk: &Desk) -> Image {
             img.put(phase, r.unit, r.cs, r.cn, data);
         }
     };
-    put_reg(&mut img, &m.cut, bool8(mon.cut), Phase::MuteRestore);
-    put_reg(&mut img, &m.dim, bool8(mon.dim), Phase::Monitor);
+    // What makes quieter goes first and what makes louder last.
+    let quieter_first = |on: bool| if on { Phase::MuteOn } else { Phase::MuteRestore };
+    put_reg(&mut img, &m.cut, bool8(mon.cut), quieter_first(mon.cut));
+    put_reg(&mut img, &m.dim, bool8(mon.dim), quieter_first(mon.dim));
     put_reg(&mut img, &m.dim_depth, db_bytes(mon.dim_depth.clamp(OFF_DB, 0.0)), Phase::Monitor);
     put_reg(&mut img, &m.alt, bool8(mon.alt), Phase::Monitor);
     put_reg(&mut img, &m.alt_trim, db_bytes(mon.alt_trim.clamp(-12.0, 12.0)), Phase::Monitor);
@@ -278,15 +327,21 @@ pub fn build(p: &Profile, desk: &Desk) -> Image {
         Listen::Right => (true, 2),
     };
     put_reg(&mut img, &m.mono, bool8(mono), Phase::Monitor);
-    put_reg(&mut img, &m.mono_mode, vec![mode], Phase::Monitor);
-    put_reg(&mut img, &m.polarity, bool8(mon.polarity), Phase::Monitor);
+    put_reg(&mut img, &m.mono_mode, vec![mode], if mono { Phase::MonoMode } else { Phase::Monitor });
+    // No switch in the window sets it (the iD key can): off, as after
+    // power-on, so that a polarity left on is not written back on every
+    // full write.
+    put_reg(&mut img, &m.polarity, bool8(false), Phase::Polarity);
     let tb_code = mon.talkback_source.as_deref().and_then(|k| p.input(k)).and_then(|i| i.source_code.get()).unwrap_or(0xff);
     put_reg(&mut img, &m.talkback_src, vec![tb_code], Phase::Monitor);
     put_reg(&mut img, &m.talkback, bool8(mon.talkback), Phase::Monitor);
     put_reg(&mut img, &m.cue_solo, vec![0], Phase::Monitor);
     if let Some(r) = p.reg_opt(&m.phones_mute) {
         for k in f.outputs.iter().filter_map(|o| o.phones_index) {
-            img.put(Phase::Monitor, r.unit, r.cs, r.cn + 2 * k, bool8(mon.phones_mute));
+            // Headphones are not under Mute speakers: a mute comes first and
+            // an unmute last, as Mute speakers does.
+            let ph = quieter_first(mon.phones_mute);
+            img.put(ph, r.unit, r.cs, r.cn + 2 * k, bool8(mon.phones_mute));
         }
     }
     if let Some(r) = p.reg_opt(&f.function_keys.reg) {

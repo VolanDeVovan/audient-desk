@@ -234,7 +234,17 @@ fn input_mut<'a>(p: &Profile, d: &'a mut Desk, input: &str) -> Result<&'a mut su
 fn apply_inner(p: &Profile, d: &mut Desk, op: &Op) -> Result<(), OpError> {
     match op {
         Op::SendLevel { input, mix, db } => {
+            // Above the top is most likely a forgotten minus: refused, not
+            // clamped to the loudest value.
+            if *db > SEND_MAX_DB {
+                return Err(OpError::Invalid(format!("a send is {SEND_MAX_DB} dB at most")));
+            }
             let s = send_mut(p, d, input, mix)?;
+            // −∞ on a closed send changes nothing heard; opening it there
+            // would lose the level kept for it (a wheel or key down over it).
+            if !s.on && level(*db, SEND_MAX_DB) <= OFF_DB {
+                return Ok(());
+            }
             s.level = level(*db, SEND_MAX_DB);
             s.on = true;
         }
@@ -256,6 +266,7 @@ fn apply_inner(p: &Profile, d: &mut Desk, op: &Op) -> Result<(), OpError> {
                 return Ok(());
             }
             st.stereo = *on;
+            let summed = st.sum_to_mono;
             if *on {
                 // The left side's settings become the pair's, centred.
                 for s in &mut d.inputs[li].sends {
@@ -263,16 +274,32 @@ fn apply_inner(p: &Profile, d: &mut Desk, op: &Op) -> Result<(), OpError> {
                 }
                 d.inputs[ri].mute = d.inputs[li].mute;
                 d.inputs[ri].solo = d.inputs[li].solo;
-            } else {
-                // Split into two mono channels that sound the same as before.
+            } else if summed {
+                // Summed, both rows already pan as mono inputs with the
+                // left side's send: the right one takes it unchanged.
                 let left = d.inputs[li].clone();
                 let right = &mut d.inputs[ri];
                 right.mute = left.mute;
                 right.solo = left.solo;
+                right.sends = left.sends.clone();
+            } else {
+                // Split into two mono channels that sound the same as before:
+                // the balance's cut on each side goes into that side's level.
+                let left = d.inputs[li].clone();
+                let side = |level: f32, gain: f32, centre: f32| {
+                    if gain <= OFF_DB { OFF_DB } else { (level + (gain - centre).min(0.0)).max(OFF_DB) }
+                };
+                let (cl, cr) = super::image::pan_law(0.5);
+                let right = &mut d.inputs[ri];
+                right.mute = left.mute;
+                right.solo = left.solo;
                 for (rs, ls) in right.sends.iter_mut().zip(&left.sends) {
-                    *rs = Send { pan: 1.0, ..*ls };
+                    let (_, br) = super::image::pan_law((ls.pan + 1.0) / 2.0);
+                    *rs = Send { pan: 1.0, level: side(ls.level, br, cr), ..*ls };
                 }
                 for s in &mut d.inputs[li].sends {
+                    let (bl, _) = super::image::pan_law((s.pan + 1.0) / 2.0);
+                    s.level = side(s.level, bl, cl);
                     s.pan = -1.0;
                 }
             }
@@ -284,6 +311,9 @@ fn apply_inner(p: &Profile, d: &mut Desk, op: &Op) -> Result<(), OpError> {
             let m = d.mix_idx(mix).ok_or_else(|| unknown("mix", mix))?;
             if p.file.buses[m].master.as_ref().is_none_or(|x| !x.audible) {
                 return Err(OpError::Invalid(format!("{} has no master; the knob sets its volume", d.mixes[m].name)));
+            }
+            if *db > 0.0 {
+                return Err(OpError::Invalid("a master is 0 dB at most".into()));
             }
             d.mixes[m].master = level(*db, 0.0);
         }
@@ -345,7 +375,12 @@ fn apply_inner(p: &Profile, d: &mut Desk, op: &Op) -> Result<(), OpError> {
         }
         Op::PhonesMute { on } => d.monitor.phones_mute = *on,
         Op::Dim { on } => d.monitor.dim = *on,
-        Op::DimDepth { db } => d.monitor.dim_depth = level(*db, 0.0),
+        Op::DimDepth { db } => {
+            if *db > 0.0 {
+                return Err(OpError::Invalid("Quieter lowers by 0 dB at most: a depth is negative".into()));
+            }
+            d.monitor.dim_depth = level(*db, 0.0);
+        }
         Op::Cut { on } => d.monitor.cut = *on,
         Op::Alt { on } => d.monitor.alt = *on,
         Op::AltTrim { db } => {
@@ -419,6 +454,32 @@ fn apply_inner(p: &Profile, d: &mut Desk, op: &Op) -> Result<(), OpError> {
 
 /// Every name of a desk that came whole from a client (the first run):
 /// the same rule as a rename, since names reach the PipeWire config.
+/// A first-run desk comes from a client: its values pass the limits of a
+/// change made by hand, its outputs play what the model can, and none goes
+/// past the knob, which a first run never chooses (spec §8.8).
+pub fn check_first_run(p: &Profile, d: &mut Desk) -> Result<(), OpError> {
+    for i in &mut d.inputs {
+        for s in &mut i.sends {
+            s.level = level(s.level, SEND_MAX_DB);
+            s.pan = if s.pan.is_nan() { 0.0 } else { s.pan.clamp(-1.0, 1.0) };
+        }
+    }
+    for m in &mut d.mixes {
+        m.master = level(m.master, 0.0);
+    }
+    for o in &d.outputs {
+        let def = p.output(&o.key).ok_or_else(|| unknown("output", &o.key))?;
+        validate_source(p, def.kind, &o.source)?;
+        if super::image::out_codes(p, &o.key, &o.source).is_none() {
+            return Err(OpError::Invalid(format!("{} cannot play this source on this model", o.key)));
+        }
+        if Desk::bypasses_knob(p, &o.key, &o.source) {
+            return Err(OpError::Invalid(format!("a first run does not send {} past the volume knob", o.key)));
+        }
+    }
+    Ok(())
+}
+
 pub fn clean_names(d: &mut Desk) -> Result<(), OpError> {
     for n in d
         .inputs

@@ -350,18 +350,22 @@ verified = { date = "2026-12-06", method = "loopback" }
 value = 0x00
 means = "computer1"
 source = "protocol §8"
+verified = { date = "2026-12-06", method = "loopback" }
 [[routing.codes]]
 value = 0x01
 means = "computer2"
 source = "protocol §8"
+verified = { date = "2026-12-06", method = "loopback" }
 [[routing.codes]]
 value = 0x02
 means = "computer3"
 source = "protocol §8"
+verified = { date = "2026-12-06", method = "loopback" }
 [[routing.codes]]
 value = 0x03
 means = "computer4"
 source = "protocol §8"
+verified = { date = "2026-12-06", method = "loopback" }
 [[routing.codes]]
 value = 0x04
 means = "computer5"
@@ -381,6 +385,7 @@ verified = { date = "2026-12-06", method = "loopback" }
 value = 0x07
 means = "mic2"
 source = "protocol §8"
+verified = { date = "2026-12-06", method = "loopback", note = "mic noise floor; rises 10 dB with Mic 2 boost" }
 [[routing.codes]]
 value = 0x08
 means = "digi1"
@@ -529,16 +534,16 @@ alt = { unit = "monitor", cs = 0x0c, cn = 0, enc = "bool8", read = "unknown", so
 alt_trim = { unit = "monitor", cs = 0x17, cn = 1, enc = { db256 = { min = -12.0, max = 12.0 } }, read = "truth", source = "protocol §9", verified = { date = "2026-12-06", method = "loopback" } }
 mono = { unit = "monitor", cs = 0x00, cn = 0, enc = "bool8", read = "unknown", source = "protocol §9", verified = { date = "2026-12-06", method = "loopback" } }
 mono_mode = { unit = "monitor", cs = 0x01, cn = 0, enc = { u8 = { max = 2 } }, read = "truth", source = "protocol §9", verified = { date = "2026-12-06", method = "loopback" } }
-polarity = { unit = "monitor", cs = 0x03, cn = 0, enc = "bool8", read = "unknown", source = "protocol §9" }
+polarity = { unit = "monitor", cs = 0x03, cn = 0, enc = "bool8", read = "unknown", source = "protocol §9", verified = { date = "2026-12-06", method = "loopback", note = "(L-R)/2 on both speakers; turns mono on with it" } }
 talkback = { unit = "monitor", cs = 0x07, cn = 0, enc = "bool8", read = "unknown", source = "protocol §9" }
 talkback_src = { unit = "monitor", cs = 0x08, cn = 0, enc = "u8", read = "unknown", source = "protocol §9" }
-cue_solo = { unit = "monitor", cs = 0x15, cn = 0, enc = { u8 = { max = 2 } }, read = "truth", source = "protocol §9" }
+cue_solo = { unit = "monitor", cs = 0x15, cn = 0, enc = { u8 = { max = 2 } }, read = "truth", source = "protocol §9", verified = { date = "2026-12-06", method = "loopback", note = "speakers and the phones feed play Cue A or B" } }
 phones_level = { unit = "output_fu", cs = 0x02, cn = 5, enc = { db256 = { min = -128.0, max = 0.0 } }, read = "shadow", source = "protocol §9; FU 0x0a CN 5 + 2k, the pair repeats on CN + 1", verified = { date = "2026-12-06", method = "loopback", note = "write accepted and read back; not checked by ear" } }
 phones_mute = { unit = "output_fu", cs = 0x01, cn = 5, enc = "bool8", read = "truth", source = "protocol §9", verified = { date = "2026-12-06", method = "loopback", note = "write accepted and read back; not checked by ear" } }
 
 [input_controls]
 polarity = { unit = "input_fu", cs = 0x0d, enc = "bool8", read = "shadow", source = "protocol §5; app code" }
-gain = { unit = "input_fu", cs = 0x0b, enc = { db256 = { min = -10.0, max = 10.0 } }, read = "shadow", source = "protocol §5; app code" }
+gain = { unit = "input_fu", cs = 0x0b, enc = { db256 = { min = -10.0, max = 10.0 } }, read = "shadow", source = "protocol §5; app code", verified = { date = "2026-12-06", method = "loopback", note = "+10 dB on Mic 1 and Mic 2 raises the noise floor by 10 dB" } }
 
 [optical]
 reg = { unit = "optical_in", cs = 0x00, cn = 0, enc = "bytes4", read = "truth", source = "protocol §6; app code" }
@@ -557,6 +562,7 @@ unit = "events"
 cs = 0x06
 len = 4
 source = "protocol §11"
+verified = { date = "2026-12-06", method = "loopback", note = "a host write of a changed value raises its flag by the next request; a panel press not checked" }
 
 [meters]
 unit = "mixer"

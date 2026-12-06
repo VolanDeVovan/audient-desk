@@ -71,7 +71,8 @@
           cargoExtraArgs = "--locked";
           strictDeps = true;
           nativeBuildInputs = [ pkgs.pkg-config ];
-          buildInputs = runtimeLibs;
+          # libasound: the daemon subscribes to the card's ALSA controls.
+          buildInputs = runtimeLibs ++ [ pkgs.alsa-lib ];
         };
 
         audient-desk = craneLib.buildPackage (
@@ -124,9 +125,10 @@
               just
               usbutils
               wireshark-cli # usbmon captures: tshark -i usbmon<bus>
+              alsa-lib
             ])
             ++ runtimeLibs;
-          LD_LIBRARY_PATH = lib.makeLibraryPath runtimeLibs;
+          LD_LIBRARY_PATH = lib.makeLibraryPath (runtimeLibs ++ [ pkgs.alsa-lib ]);
           # Rust from rustup by the pin in rust-toolchain.toml, as outside
           # the shell.
           shellHook = ''

@@ -27,10 +27,11 @@ pub fn index_source() -> Option<String> {
 #[derive(Default)]
 pub(super) struct State {
     pub(super) job: Option<Job>,
-    /// The model whose card stopped answering during an update. Nothing is
-    /// sent to it until it leaves the bus (a replug); closing the result
-    /// does not clear it, nor does a new job.
-    pub(super) hung: Option<(u16, u16)>,
+    /// The card that stopped answering during an update: its model and the
+    /// bus addresses it had (none known: any card of the model). Nothing is sent to it until it leaves them (a
+    /// replug gives a new address, however fast); closing the result does
+    /// not clear it, nor does a new job.
+    pub(super) hung: Option<((u16, u16), Vec<String>)>,
     /// The updater thread, joined before the daemon exits.
     pub(super) thread: Option<std::thread::JoinHandle<()>>,
     /// Cards seen in DFU mode at the last scan.
@@ -63,22 +64,25 @@ impl State {
     /// The update owns this card: it runs, or it left the card hung.
     pub(super) fn owns(&self, info: &CardInfo) -> bool {
         let usb = (info.vendor, info.product);
-        self.hung == Some(usb) || self.job.as_ref().is_some_and(|j| j.status.running && (j.vendor, j.product) == usb)
+        self.is_hung(info) || self.job.as_ref().is_some_and(|j| j.status.running && (j.vendor, j.product) == usb)
     }
 
     pub(super) fn running(&self) -> bool {
         self.job.as_ref().is_some_and(|j| j.status.running)
     }
 
-    /// A hung card that left the bus is cured; returns whether that changed.
+    pub(super) fn is_hung(&self, info: &CardInfo) -> bool {
+        self.hung.as_ref().is_some_and(|(usb, at)| *usb == (info.vendor, info.product) && (at.is_empty() || at.contains(&info.instance())))
+    }
+
+    /// A hung card that left its address is cured; returns whether that
+    /// changed.
     pub(super) fn forget_replugged(&mut self, found: &[CardInfo]) -> bool {
-        match self.hung {
-            Some(usb) if !found.iter().any(|i| (i.vendor, i.product) == usb) => {
-                self.hung = None;
-                true
-            }
-            _ => false,
+        if self.hung.is_some() && !found.iter().any(|i| self.is_hung(i)) {
+            self.hung = None;
+            return true;
         }
+        false
     }
 }
 
@@ -99,6 +103,10 @@ fn percent(s: &Stage) -> Option<usize> {
 impl Hub {
     pub(super) fn fetch_index(&mut self, p: &Profile, forced: bool) {
         let (Some(source), Some(slug)) = (self.cfg.firmware_index.clone(), p.file.device.update_slug.clone()) else { return };
+        // `check_firmware = false` in settings.toml leaves only the button.
+        if !forced && !self.cfg.store.load_settings().value.unwrap_or_default().check_firmware {
+            return;
+        }
         let ix = self.fw.indexes.entry(slug.clone()).or_default();
         if ix.fetching || (!forced && ix.fetched.is_some_and(|t| t.elapsed() < ON_CONNECT)) {
             return;
@@ -112,6 +120,9 @@ impl Hub {
     }
 
     pub(super) fn fetch_daily(&mut self) {
+        if !self.cfg.store.load_settings().value.unwrap_or_default().check_firmware {
+            return;
+        }
         let due: Vec<Arc<Profile>> = self
             .sessions
             .values()
@@ -284,7 +295,7 @@ impl Hub {
         let p = t.profile.clone();
         let usb = (p.file.device.usb.vendor, p.file.device.usb.product);
         let stopped = DaemonError::Other("the interface stopped responding: replug its USB cable".into());
-        if self.fw.hung == Some(usb) {
+        if self.fw.is_hung(&t.info) {
             return Err(stopped);
         }
         // After a timeout nothing more is sent to the card, an update
@@ -322,6 +333,7 @@ impl Hub {
             },
         });
         let mut port = self.bus.firmware_port();
+        let marker = self.bus.real().then(|| crate::runtime::halt_marker(&t.info.instance()));
         let tx = self.tx.clone();
         tracing::info!("firmware: {task:?} on {}", p.file.device.name);
         let thread = std::thread::Builder::new().name("audient-firmware".into()).spawn(move || {
@@ -331,6 +343,12 @@ impl Hub {
             let send = |m| {
                 let _ = tx.send(Msg::Firmware(m));
             };
+            // A mixer request in flight at the check above may have timed
+            // out since: then nothing goes to the card.
+            if marker.is_some_and(|m| m.exists()) {
+                send(Progress::Done { outcome: Err("the interface stopped responding: replug its USB cable".into()), hung: true });
+                return;
+            }
             let mut progress = |s: Stage| send(Progress::Stage(s));
             let r = run(&mut *port, usb, &task, source, &mut progress);
             let hung = matches!(r, Err(Failure::Dfu(DfuError::Hung)));
@@ -350,11 +368,12 @@ impl Hub {
 
     /// Leave a mark of the hang that a daemon started later honours.
     fn mark_hung(&mut self, usb: (u16, u16)) {
-        self.fw.hung = Some(usb);
+        let cards: Vec<CardInfo> = self.bus.scan().unwrap_or_default().into_iter().filter(|i| (i.vendor, i.product) == usb).collect();
+        self.fw.hung = Some((usb, cards.iter().map(|i| i.instance()).collect()));
         if !self.bus.real() {
             return;
         }
-        for info in self.bus.scan().unwrap_or_default().iter().filter(|i| (i.vendor, i.product) == usb) {
+        for info in &cards {
             let path = crate::runtime::halt_marker(&info.instance());
             let _ = path.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| std::fs::write(&path, "firmware update"));
         }

@@ -1,10 +1,11 @@
 //! Tests on the real iD14 MKII. Off unless `AUDIENT_DESK_HW=1`; the daemon
 //! must be stopped. Everything goes through the lab bench, so the safe list,
 //! the verified-code gate and the halt-on-timeout rule apply as in the
-//! daemon. The tone plays into Computer 5–6 at −40 dBFS and record channel 11
-//! (`0x34` CN 10) is restored to `0x12` after every measurement.
+//! daemon. The tone plays at −40 dBFS and record channel 11 (`0x34` CN 10)
+//! is restored to `0x12` after every measurement.
 //!
-//! `card` changes nothing anyone hears. `audible` writes the matrix, a bus
+//! `card` plays into Computer 5–6 only and changes nothing anyone hears.
+//! `audible` also plays into Computer 1–4 and writes the matrix, a bus
 //! master and the monitor section, so the speakers play the tone: it also
 //! needs `AUDIENT_DESK_HW_AUDIBLE=1` and someone at the interface.
 
@@ -94,8 +95,9 @@ fn card() {
     }
 }
 
-/// Matrix, bus master, monitor level, Quieter and Mute speakers, each
-/// measured on the record probe. Speakers play the tone at the end of the
+/// Direct codes of Computer 1–4, matrix, bus master, monitor level, Quieter,
+/// Mute speakers, polarity, cue solo and Mic 1 boost, each measured on the
+/// record probe. Speakers play the tone at the end of the
 /// chain; everything it changes goes back to what it read.
 #[test]
 fn audible() {
@@ -112,11 +114,23 @@ fn audible() {
     let masters: Vec<(u8, Vec<u8>)> = [5u8, 6].iter().map(|&cn| (cn, read(link, 0x0c, 2, cn, 2))).collect();
     let level = read(link, 0x36, 0x12, 0, 2);
     let (cut0, dim0) = (read(link, 0x36, 0x04, 0, 1), read(link, 0x36, 0x05, 0, 1));
+    let (mono0, pol0) = (read(link, 0x36, 0x00, 0, 1), read(link, 0x36, 0x03, 0, 1));
+    let solo0 = read(link, 0x36, 0x15, 0, 1);
+    let (a_l, gain1) = (cell(2), read(link, 0x0b, 0x0b, 1, 2));
+    let a_cell = read(link, 0x3c, 1, a_l, 2);
+    let a_masters: Vec<(u8, Vec<u8>)> = [3u8, 4].iter().map(|&cn| (cn, read(link, 0x0c, 2, cn, 2))).collect();
     let depth = f32::from(bytes_i16(&read(link, 0x36, 0x06, 0, 2)).unwrap()) / 256.0;
 
     // A failed check must not leave the speakers at −20 dB or a mix
     // changed: everything read above goes back whatever happens.
     let checks = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // Codes 0x00..0x03 are Computer 1..4 directly. Computer 1–2 is in
+        // Main mix, so the speakers play this tone.
+        for k in 1..=4u8 {
+            let m = lab::measure_code(link, k - 1, &cfg(usize::from(k)), false).unwrap_or_else(|e| panic!("0x{:02x}: {e}", k - 1));
+            assert!((m.tone_db + 40.0).abs() < PASS_DB, "0x{:02x} = Computer {k}: {m:?}", k - 1);
+        }
+
         // Matrix and Mix B's master: Computer 5 at 0 dB into B left only.
         write(link, 0x3c, 1, b_l, db_bytes(0.0));
         write(link, 0x3c, 1, b_r, db_bytes(-128.0));
@@ -145,6 +159,31 @@ fn audible() {
         let cut = tone(link, 0x1c);
         write(link, 0x36, 0x04, 0, vec![0]);
         assert!(cut < SILENT_DB, "Mute speakers: {cut}");
+
+        // Polarity plays (L−R)/2 on both speakers: the tone in Main R only
+        // comes out 6 dB lower on the left as well.
+        write(link, 0x36, 0x03, 0, vec![1]);
+        let (pl, pr) = (tone(link, 0x1b), tone(link, 0x1c));
+        write(link, 0x36, 0x03, 0, pol0.clone());
+        assert!((pl - speakers + 6.0).abs() < 1.5 && (pr - speakers + 6.0).abs() < 1.5, "polarity: {pl}/{pr} after {speakers}");
+        write(link, 0x3c, 1, main_r, db_bytes(-128.0));
+
+        // Cue solo A puts Mix A on the speakers.
+        write(link, 0x3c, 1, a_l, db_bytes(0.0));
+        for cn in [3u8, 4] {
+            write(link, 0x0c, 2, cn, db_bytes(0.0));
+        }
+        write(link, 0x36, 0x15, 0, vec![1]);
+        let solo = tone(link, 0x1b);
+        write(link, 0x36, 0x15, 0, solo0.clone());
+        assert!((solo + 60.0).abs() < 1.5, "cue solo A on the speakers: {solo}");
+
+        // +10 dB boost raises Mic 1's noise floor by 10 dB.
+        let noise = lab::measure_code(link, 0x06, &cfg(5), false).expect("mic 1").rms_db;
+        write(link, 0x0b, 0x0b, 1, db_bytes(10.0));
+        let boosted = lab::measure_code(link, 0x06, &cfg(5), false).expect("mic 1 boosted").rms_db;
+        write(link, 0x0b, 0x0b, 1, gain1.clone());
+        assert!((boosted - noise - 10.0).abs() < 1.5, "Mic 1 boost: {boosted} after {noise}");
     }));
 
     // Muted while it goes back, and Mute speakers last, so that nothing
@@ -157,6 +196,14 @@ fn audible() {
     for (cn, v) in masters {
         write(link, 0x0c, 2, cn, v);
     }
+    write(link, 0x3c, 1, a_l, a_cell);
+    for (cn, v) in a_masters {
+        write(link, 0x0c, 2, cn, v);
+    }
+    write(link, 0x36, 0x15, 0, solo0);
+    write(link, 0x36, 0x03, 0, pol0);
+    write(link, 0x36, 0x00, 0, mono0);
+    write(link, 0x0b, 0x0b, 1, gain1);
     write(link, 0x36, 0x05, 0, dim0);
     write(link, 0x36, 0x04, 0, cut0);
     if let Err(e) = checks {

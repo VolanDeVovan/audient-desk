@@ -49,6 +49,8 @@ pub struct Fader<Message> {
     pub on_change: fn(f32) -> Message,
     /// A click on a clip light: clear it.
     pub on_clip: Option<Message>,
+    /// False while a sheet covers the page: its fields take the keys.
+    pub keys: bool,
 }
 
 #[derive(Default)]
@@ -80,7 +82,7 @@ pub fn step_db(db: f32, up: bool, mods: keyboard::Modifiers, max: f32) -> f32 {
         1.0
     };
     if db <= OFF_DB {
-        return if up { -60.0f32.min(max) } else { OFF_DB };
+        return if up { (-60.0f32).min(max) } else { OFF_DB };
     }
     let v = ((db + if up { size } else { -size }) * 10.0).round() / 10.0;
     if v < -89.95 { OFF_DB } else { v.min(max) }
@@ -126,6 +128,15 @@ impl<Message: Clone> canvas::Program<Message> for Fader<Message> {
         let set = |db: f32| Some(Action::publish((self.on_change)(db.clamp(OFF_DB, self.max))).and_capture());
         match event {
             Event::Keyboard(keyboard::Event::ModifiersChanged(m)) => {
+                // Shift changes the scale: the drag goes on from where it is,
+                // or releasing Shift would multiply the distance by ten.
+                if let (Some((y0, p0)), Some(c)) = (state.dragging, cursor.land().position())
+                    && m.shift() != state.mods.shift()
+                {
+                    let scale = if state.mods.shift() { 0.1 } else { 1.0 };
+                    let p = (p0 - (c.y - bounds.y - y0) / travel * scale).clamp(0.0, 1.0);
+                    state.dragging = Some((c.y - bounds.y, p));
+                }
                 state.mods = *m;
                 None
             }
@@ -157,11 +168,16 @@ impl<Message: Clone> canvas::Program<Message> for Fader<Message> {
                 state.dragging = Some((p.y, fader_pos(self.db)));
                 Some(Action::request_redraw().and_capture())
             }
-            Event::Mouse(mouse::Event::CursorMoved { position }) => {
+            Event::Mouse(mouse::Event::CursorMoved { .. }) => {
+                // The press point came from the cursor, which a scrollable
+                // translates; the event position is not translated.
+                // With no cursor (it left the window) the move is skipped:
+                // the event position would be off by the scroll.
+                let y = cursor.land().position()?.y;
                 let (y0, p0) = state.dragging?;
                 // Shift moves ten times finer.
                 let scale = if state.mods.shift() { 0.1 } else { 1.0 };
-                let p = (p0 - (position.y - bounds.y - y0) / travel * scale).clamp(0.0, 1.0);
+                let p = (p0 - (y - bounds.y - y0) / travel * scale).clamp(0.0, 1.0);
                 set(fader_db(p))
             }
             Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
@@ -173,7 +189,7 @@ impl<Message: Clone> canvas::Program<Message> for Fader<Message> {
                 let up = wheel_dir(delta, &mut state.wheel)?;
                 set(step_db(self.db, up, state.mods, self.max))
             }
-            Event::Keyboard(keyboard::Event::KeyPressed { key: keyboard::Key::Named(k), modifiers, .. }) if state.focused => {
+            Event::Keyboard(keyboard::Event::KeyPressed { key: keyboard::Key::Named(k), modifiers, .. }) if state.focused && self.keys => {
                 let up = match k {
                     keyboard::key::Named::ArrowUp => true,
                     keyboard::key::Named::ArrowDown => false,
@@ -294,9 +310,14 @@ impl<Message: Clone> canvas::Program<Message> for Knob<Message> {
                 state.dragging = Some((p.y, self.db.max(KNOB_MIN)));
                 Some(Action::capture())
             }
-            Event::Mouse(mouse::Event::CursorMoved { position }) => {
+            Event::Mouse(mouse::Event::CursorMoved { .. }) => {
+                // The press point came from the cursor, which a scrollable
+                // translates; the event position is not translated.
+                // With no cursor (it left the window) the move is skipped:
+                // the event position would be off by the scroll.
+                let y = cursor.land().position()?.y;
                 let (y0, d0) = state.dragging?;
-                let db = (d0 - (position.y - bounds.y - y0) * 0.25).clamp(KNOB_MIN - 0.5, 0.0);
+                let db = (d0 - (y - bounds.y - y0) * 0.25).clamp(KNOB_MIN - 0.5, 0.0);
                 let db = if db < KNOB_MIN { OFF_DB } else { (db * 2.0).round() / 2.0 };
                 Some(Action::publish((self.on_change)(db)).and_capture())
             }
@@ -405,6 +426,9 @@ impl<Message: Clone> DragValue<'_, Message> {
         match self.kind {
             // A pixel is a quarter dB, measured on the fader's travel so the
             // feel matches the strips.
+            // Above the fader's +6 dB top (the second speakers' trim goes to
+            // +12) the travel cannot reach it: a quarter dB a pixel instead.
+            Value::Level { max } if max > crate::desk::SEND_MAX_DB => ((start - dy * k * 0.25).min(max) * 10.0).round() / 10.0,
             Value::Level { max } => {
                 let p = (fader_pos(start) - dy * k / 300.0).clamp(0.0, 1.0);
                 fader_db(p).min(max)
@@ -427,6 +451,13 @@ impl<Message: Clone> canvas::Program<Message> for DragValue<'_, Message> {
     fn update(&self, state: &mut DragState, event: &Event, bounds: Rectangle, cursor: mouse::Cursor) -> Option<Action<Message>> {
         match event {
             Event::Keyboard(keyboard::Event::ModifiersChanged(m)) => {
+                // As on the fader: Shift re-anchors the drag where it is.
+                if let (Some((y0, v0)), Some(c)) = (state.dragging, cursor.land().position())
+                    && m.shift() != state.mods.shift()
+                {
+                    let v = self.moved(v0, c.y - bounds.y - y0, state.mods.shift());
+                    state.dragging = Some((c.y - bounds.y, v));
+                }
                 state.mods = *m;
                 None
             }
@@ -449,9 +480,14 @@ impl<Message: Clone> canvas::Program<Message> for DragValue<'_, Message> {
                 state.dragging = Some((p.y, self.value));
                 Some(Action::capture())
             }
-            Event::Mouse(mouse::Event::CursorMoved { position }) => {
+            Event::Mouse(mouse::Event::CursorMoved { .. }) => {
+                // The press point came from the cursor, which a scrollable
+                // translates; the event position is not translated.
+                // With no cursor (it left the window) the move is skipped:
+                // the event position would be off by the scroll.
+                let y = cursor.land().position()?.y;
                 let (y0, v0) = state.dragging?;
-                let v = self.moved(v0, position.y - bounds.y - y0, state.mods.shift());
+                let v = self.moved(v0, y - bounds.y - y0, state.mods.shift());
                 Some(Action::publish((self.on_change)(v)).and_capture())
             }
             Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
@@ -506,5 +542,66 @@ impl<Message: Clone> canvas::Program<Message> for DragValue<'_, Message> {
         } else {
             mouse::Interaction::default()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_step_up_from_off_starts_at_minus_60() {
+        let none = keyboard::Modifiers::empty();
+        assert_eq!(step_db(OFF_DB, true, none, 0.0), -60.0);
+        assert_eq!(step_db(OFF_DB, true, none, 6.0), -60.0);
+        assert_eq!(step_db(OFF_DB, false, none, 6.0), OFF_DB);
+        assert_eq!(step_db(-1.0, true, keyboard::Modifiers::CTRL, 0.0), 0.0);
+    }
+
+    #[test]
+    fn releasing_shift_mid_drag_goes_on_from_where_the_drag_is() {
+        use iced::widget::canvas::Program;
+        let at = |x: f32, y: f32| mouse::Cursor::Available(Point::new(x, y));
+        let mv = |y: f32| Event::Mouse(mouse::Event::CursorMoved { position: Point::new(0.0, y) });
+        let mods = |m| Event::Keyboard(keyboard::Event::ModifiersChanged(m));
+        let val = |a: Option<Action<f32>>| a.and_then(|a| a.into_inner().0);
+        let press = Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left));
+
+        let f = Fader::<f32> {
+            db: -12.0,
+            max: 6.0,
+            color: TEAL,
+            active: true,
+            meters: vec![],
+            meter_only: false,
+            on_change: |db| db,
+            on_clip: None,
+            keys: true,
+        };
+        let mut st = FaderState::default();
+        let b = Rectangle { x: 0.0, y: 0.0, width: 80.0, height: 302.0 };
+        f.update(&mut st, &press, b, at(40.0, 200.0));
+        f.update(&mut st, &mods(keyboard::Modifiers::SHIFT), b, at(40.0, 200.0));
+        let fine = val(f.update(&mut st, &mv(50.0), b, at(40.0, 50.0))).unwrap();
+        f.update(&mut st, &mods(keyboard::Modifiers::empty()), b, at(40.0, 50.0));
+        let after = val(f.update(&mut st, &mv(49.0), b, at(40.0, 49.0))).unwrap();
+        assert!(after - fine < 0.5, "fader: {fine} then {after}");
+
+        let d = DragValue::<f32> {
+            value: 0.0,
+            kind: Value::Level { max: 12.0 },
+            color: TEAL,
+            faint: false,
+            on_change: Box::new(|v| v),
+            on_edit: 0.0,
+        };
+        let mut ds = DragState::default();
+        let b = Rectangle { x: 0.0, y: 0.0, width: 64.0, height: 30.0 };
+        d.update(&mut ds, &press, b, at(10.0, 15.0));
+        d.update(&mut ds, &mods(keyboard::Modifiers::SHIFT), b, at(10.0, 15.0));
+        let fine = val(d.update(&mut ds, &mv(-85.0), b, at(10.0, -85.0))).unwrap();
+        d.update(&mut ds, &mods(keyboard::Modifiers::empty()), b, at(10.0, -85.0));
+        let after = val(d.update(&mut ds, &mv(-86.0), b, at(10.0, -86.0))).unwrap();
+        assert!(after - fine < 0.5, "trim: {fine} then {after}");
     }
 }

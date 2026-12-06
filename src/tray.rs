@@ -412,8 +412,13 @@ fn commands(socket: &std::path::Path, rx: Receiver<Cmd>, handle: &ksni::blocking
                 Ok(())
             }
             Some(Cmd::Quit) => {
-                let _ = c.request(Req::Quit);
-                return;
+                // Refused during a firmware update: the tray stays, so the
+                // update can still be followed.
+                let r = c.request(Req::Quit);
+                if r.is_ok() {
+                    return;
+                }
+                r.map(|_| ())
             }
         };
         if r.is_err() {
@@ -434,7 +439,10 @@ fn open_mixer() {
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
-            .spawn();
+            .spawn()
+            // Reaped, or each click on an open window (which exits at once,
+            // raising it) would leave a zombie.
+            .map(|mut c| std::thread::spawn(move || c.wait()));
     }
 }
 

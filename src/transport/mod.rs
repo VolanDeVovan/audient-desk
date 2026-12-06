@@ -304,9 +304,11 @@ pub fn write_targets(profile: &Profile) -> Vec<WriteTarget> {
         let cns = f.outputs.iter().filter_map(|o| o.phones_index).flat_map(|k| [base + 2 * k, base + 2 * k + 1]).collect();
         push(def, cns, false);
     }
-    let in_cns: Vec<u8> = f.inputs.iter().filter_map(|i| i.input_fu_cn).collect();
-    push(&f.input_controls.polarity, in_cns.clone(), false);
-    push(&f.input_controls.gain, in_cns, false);
+    // Only the channels that have the switch: a verified register is
+    // verified on those (the boost on Mic 1 and 2).
+    let in_cns = |has: fn(&crate::profile::Caps) -> bool| f.inputs.iter().filter(|i| has(&i.caps)).filter_map(|i| i.input_fu_cn).collect();
+    push(&f.input_controls.polarity, in_cns(|c| c.polarity.get() == Some(true)), false);
+    push(&f.input_controls.gain, in_cns(|c| c.boost), false);
     push(&f.function_keys.reg, (0..f.function_keys.count).collect(), false);
     if let Some(o) = &f.optical {
         push(&Some(o.reg.clone()), vec![o.reg.cn.unwrap_or(0)], false);

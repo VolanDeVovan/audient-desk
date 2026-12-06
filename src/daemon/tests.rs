@@ -340,11 +340,14 @@ fn accept_takes_the_kernels_masters_and_puts_main_back_to_0_db() {
     for cn in 1..=4 {
         rig.card.state().bus_master[cn] = -20 * 256;
     }
+    // Mix A's channels apart: the quieter one is taken for both.
+    rig.card.state().bus_master[3] = -30 * 256;
     c.request(Req::Accept { device: None }).unwrap();
     wait(|| rig.card.state().bus_master[1] == 0 && rig.card.state().bus_master[2] == 0);
     let d = status(&mut c).devices.remove(0);
-    assert_eq!(d.desk.mixes[1].master, -20.0, "Mix A takes the kernel's value");
-    assert_eq!(rig.card.state().bus_master[3], -20 * 256);
+    assert_eq!(d.desk.mixes[1].master, -30.0, "Mix A takes the kernel's quieter channel");
+    wait(|| rig.card.state().bus_master[4] == -30 * 256);
+    assert_eq!(rig.card.state().bus_master[3], -30 * 256);
 }
 
 #[test]
@@ -882,4 +885,203 @@ fn a_knob_turn_down_behind_a_step_is_written_back() {
         |c| matches!(c, Cmd::Write(w) if w.iter().any(|r| r.unit == 0x36 && r.cs == 0x12 && r.data == crate::protocol::db_bytes(-60.0))),
     );
     assert!(wrote_back);
+}
+
+/// Every function of spec §4 that writes the card, through the daemon to
+/// what the simulated card plays or holds. Each wait turns true only by the
+/// operation before it: a value it sets, not a state that was already there.
+#[test]
+fn every_function_reaches_the_card() {
+    use crate::desk::{FKey, Listen, Optical};
+    fn ap(c: &mut Client, op: Op) {
+        let start = Instant::now();
+        loop {
+            match c.request(Req::Apply { device: None, op: op.clone() }) {
+                Ok(_) => return,
+                Err(e) if start.elapsed() < Duration::from_secs(3) && e.to_string().contains("still being read") => {
+                    std::thread::sleep(Duration::from_millis(20))
+                }
+                Err(e) => panic!("{op:?}: {e}"),
+            }
+        }
+    }
+    let rig = Rig::new("every-function", SimCard::new());
+    let mut c = rig.client(Encoding::Binary);
+    wait(|| status(&mut c).devices.len() == 1);
+    first_run(&mut c);
+    let card = &rig.card;
+    let s = |x: &str| x.to_string();
+    let db = |g: f32| 20.0 * g.log10();
+    let near = |g: f32, want: f32| (db(g) - want).abs() < 0.2;
+    // Rows: Mic 1 is 0, Computer 1..6 are 10..15. Outputs: speakers 0/1,
+    // Line 3/4 2/3, headphones 4/5. Computer 1 sits hard left in its pair.
+    let (mic1, comp1, comp2, comp3) = (0, 10, 11, 12);
+    let centre = crate::desk::image::pan_law(0.5).0;
+
+    // Speaker level, and a send into Main.
+    ap(&mut c, Op::MonitorLevel { db: -20.0 });
+    ap(&mut c, Op::SendLevel { input: s("computer1"), mix: s("main"), db: -6.0 });
+    wait(|| near(card.gain(0, comp1), -26.0));
+    ap(&mut c, Op::SendLevel { input: s("computer1"), mix: s("main"), db: 0.0 });
+    wait(|| near(card.gain(0, comp1), -20.0));
+
+    // Headphones: from Main mix, then Mix A, their level and Mix A's master.
+    ap(&mut c, Op::OutputSource { output: s("phones"), source: OutSource::Mix(s("main")), confirmed: true });
+    wait(|| card.state().out_routing(4) == 0x1f);
+    ap(&mut c, Op::OutputSource { output: s("phones"), source: OutSource::Mix(s("a")), confirmed: true });
+    wait(|| card.state().out_routing(4) == 0x14);
+    ap(&mut c, Op::PhonesLevel { db: 0.0 });
+    wait(|| card.state().out_vol[4] == 0);
+    ap(&mut c, Op::Master { mix: s("a"), db: -6.0 });
+    ap(&mut c, Op::SendLevel { input: s("mic1"), mix: s("a"), db: -10.0 });
+    wait(|| near(card.gain(4, mic1), -16.0 + centre));
+    ap(&mut c, Op::Master { mix: s("a"), db: -18.0 });
+    wait(|| near(card.gain(4, mic1), -28.0 + centre));
+    ap(&mut c, Op::SendPan { input: s("mic1"), mix: s("a"), pan: -1.0 });
+    wait(|| card.gain(5, mic1) == 0.0 && near(card.gain(4, mic1), -28.0));
+    ap(&mut c, Op::SendOn { input: s("mic1"), mix: s("a"), on: false });
+    wait(|| card.gain(4, mic1) == 0.0);
+    ap(&mut c, Op::SendOn { input: s("mic1"), mix: s("a"), on: true });
+    wait(|| near(card.gain(4, mic1), -28.0));
+    ap(&mut c, Op::Mute { input: s("mic1"), on: true });
+    wait(|| card.gain(4, mic1) == 0.0);
+    ap(&mut c, Op::Mute { input: s("mic1"), on: false });
+    wait(|| near(card.gain(4, mic1), -28.0));
+    ap(&mut c, Op::PhonesLevel { db: -10.0 });
+    wait(|| near(card.gain(4, mic1), -38.0));
+
+    // Solo in Main: Computer 1 drops out while Mic 1 is soloed.
+    ap(&mut c, Op::SendLevel { input: s("mic1"), mix: s("main"), db: 0.0 });
+    wait(|| near(card.gain(0, mic1), -20.0 + centre));
+    ap(&mut c, Op::Solo { input: s("mic1"), on: true });
+    wait(|| card.gain(0, comp1) == 0.0 && card.gain(0, mic1) > 0.0);
+    ap(&mut c, Op::Solo { input: s("mic1"), on: false });
+    wait(|| near(card.gain(0, comp1), -20.0));
+
+    // A pair unlinked has sends of its own; linked again, the right one
+    // follows the left.
+    ap(&mut c, Op::Stereo { pair: s("computer12"), on: false });
+    ap(&mut c, Op::SendLevel { input: s("computer2"), mix: s("main"), db: -128.0 });
+    wait(|| card.gain(1, comp2) == 0.0);
+    ap(&mut c, Op::Stereo { pair: s("computer12"), on: true });
+    wait(|| near(card.gain(1, comp2), -20.0));
+    // Sum to mono puts Computer 1 on the right speaker too.
+    ap(&mut c, Op::SumToMono { pair: s("computer12"), on: true });
+    wait(|| card.gain(1, comp1) > 0.0);
+    ap(&mut c, Op::SumToMono { pair: s("computer12"), on: false });
+    wait(|| card.gain(1, comp1) == 0.0);
+
+    // Quieter, its depth, Mute speakers, second speakers and their trim.
+    ap(&mut c, Op::DimDepth { db: -20.0 });
+    ap(&mut c, Op::Dim { on: true });
+    wait(|| near(card.gain(0, comp1), -40.0));
+    ap(&mut c, Op::Dim { on: false });
+    wait(|| near(card.gain(0, comp1), -20.0));
+    ap(&mut c, Op::Cut { on: true });
+    wait(|| card.gain(0, comp1) == 0.0);
+    ap(&mut c, Op::Cut { on: false });
+    wait(|| near(card.gain(0, comp1), -20.0));
+    ap(&mut c, Op::Alt { on: true });
+    ap(&mut c, Op::AltTrim { db: -6.0 });
+    wait(|| card.gain(0, comp1) == 0.0 && near(card.gain(2, comp1), -26.0));
+    ap(&mut c, Op::Alt { on: false });
+    wait(|| near(card.gain(0, comp1), -20.0));
+
+    // Headphone mute.
+    ap(&mut c, Op::PhonesMute { on: true });
+    wait(|| card.gain(4, mic1) == 0.0);
+    ap(&mut c, Op::PhonesMute { on: false });
+    wait(|| near(card.gain(4, mic1), -38.0));
+
+    // Speakers play right, left, mono and stereo, from Computer 1 on the left.
+    ap(&mut c, Op::Listen { mode: Listen::Right });
+    wait(|| card.gain(0, comp1) == 0.0 && card.gain(1, comp1) == 0.0);
+    ap(&mut c, Op::Listen { mode: Listen::Left });
+    wait(|| near(card.gain(0, comp1), -20.0) && near(card.gain(1, comp1), -20.0));
+    ap(&mut c, Op::Listen { mode: Listen::Mono });
+    wait(|| near(card.gain(1, comp1), -26.0));
+    ap(&mut c, Op::Listen { mode: Listen::Stereo });
+    wait(|| card.gain(1, comp1) == 0.0);
+
+    // An output straight from a computer pair, past the knob, and back.
+    ap(&mut c, Op::OutputSource { output: s("speakers"), source: OutSource::Direct(s("computer34")), confirmed: true });
+    wait(|| near(card.gain(0, comp3), 0.0) && card.gain(0, comp1) == 0.0);
+    ap(&mut c, Op::OutputSource { output: s("speakers"), source: OutSource::Mix(s("main")), confirmed: true });
+    wait(|| near(card.gain(0, comp1), -20.0));
+    // The headphones split: Mix A in the left ear, Mix B in the right.
+    ap(&mut c, Op::OutputSource { output: s("phones"), source: OutSource::Split(s("a"), s("b")), confirmed: true });
+    wait(|| card.state().out_routing(4) == 0x19 && card.state().out_routing(5) == 0x1a);
+    ap(&mut c, Op::OutputSource { output: s("phones"), source: OutSource::Mix(s("a")), confirmed: true });
+    wait(|| card.state().out_routing(4) == 0x14 && card.state().out_routing(5) == 0x15);
+    // Mix B's master, on both of its channels.
+    ap(&mut c, Op::Master { mix: s("b"), db: -9.0 });
+    wait(|| card.state().bus_master[5] == -9 * 256 && card.state().bus_master[6] == -9 * 256);
+
+    // What the computer records: Mix A, then the mics only, where PipeWire
+    // mutes the node and channels 11–12 keep Mix A (spec §7), then Main.
+    ap(&mut c, Op::Loopback { mix: Some(s("a")) });
+    wait(|| card.state().rec_routing(10) == 0x14 && card.state().rec_routing(11) == 0x15 && card.rec_gain(10, mic1) > 0.0);
+    ap(&mut c, Op::Loopback { mix: None });
+    assert_eq!(status(&mut c).devices[0].desk.loopback, None);
+    ap(&mut c, Op::Loopback { mix: Some(s("main")) });
+    wait(|| card.state().rec_routing(10) == 0x12 && card.state().rec_routing(11) == 0x13);
+
+    // Input switches, talkback, the iD key and the optical mode.
+    ap(&mut c, Op::Boost { input: s("mic1"), on: true });
+    ap(&mut c, Op::Polarity { input: s("mic1"), on: true });
+    wait(|| card.state().input_fu[1][2] == 10 * 256 && card.state().input_fu[1][3] != 0);
+    ap(&mut c, Op::TalkbackSource { input: Some(s("mic1")) });
+    ap(&mut c, Op::Talkback { on: true });
+    wait(|| card.state().monitor_flag(7) && card.state().monitor[5] == 0x06);
+    ap(&mut c, Op::Talkback { on: false });
+    wait(|| !card.state().monitor_flag(7));
+    ap(&mut c, Op::FunctionKey { key: 0, mode: FKey::Dim });
+    wait(|| card.state().fkey == 5);
+    ap(&mut c, Op::OpticalMode { mode: Optical::Spdif });
+    wait(|| card.state().optical == 1);
+
+    // Copy a mix: Mic 1 enters Mix B on the card.
+    let b_l = 4;
+    assert_eq!(card.state().matrix[mic1 * 6 + b_l], i16::MIN, "Mic 1 starts outside Mix B");
+    ap(&mut c, Op::CopyMix { from: s("a"), to: s("b") });
+    wait(|| card.state().matrix[mic1 * 6 + b_l] > i16::MIN);
+
+    // Names and hidden outputs: the model.
+    ap(&mut c, Op::RenameInput { input: s("mic1"), name: s("Vox") });
+    ap(&mut c, Op::RenamePair { pair: s("computer34"), name: s("Game") });
+    ap(&mut c, Op::RenameMix { mix: s("b"), name: s("Stream") });
+    ap(&mut c, Op::Visible { output: s("speakers"), on: false });
+    let d = status(&mut c).devices.remove(0).desk;
+    assert_eq!(d.inputs[d.input_idx("mic1").unwrap()].name, "Vox");
+    assert_eq!(d.pair("computer34").unwrap().name, "Game");
+    assert_eq!(d.mixes[2].name, "Stream");
+    assert!(!d.outputs.iter().find(|o| o.key == "speakers").unwrap().visible);
+    ap(&mut c, Op::Visible { output: s("speakers"), on: true });
+    assert!(status(&mut c).devices[0].desk.outputs.iter().find(|o| o.key == "speakers").unwrap().visible);
+
+    // Volume steps, resolved by the daemon.
+    ap(&mut c, Op::MonitorStep { by: 2.0 });
+    wait(|| near(card.gain(0, comp1), -18.0));
+    ap(&mut c, Op::PhonesStep { by: -2.0 });
+    wait(|| card.state().out_vol[4] == -12 * 256);
+
+    // Undo and redo reach the card.
+    ap(&mut c, Op::Master { mix: s("a"), db: -30.0 });
+    wait(|| near(card.gain(4, mic1), -52.0));
+    c.request(Req::Undo { device: None }).unwrap();
+    wait(|| near(card.gain(4, mic1), -40.0));
+    c.request(Req::Redo { device: None }).unwrap();
+    wait(|| near(card.gain(4, mic1), -52.0));
+
+    // A preset round trip.
+    c.request(Req::PresetSave { device: None, name: s("Walk") }).unwrap();
+    ap(&mut c, Op::Master { mix: s("a"), db: -40.0 });
+    wait(|| near(card.gain(4, mic1), -62.0));
+    c.request(Req::PresetLoad { device: None, name: s("Walk"), confirmed: true }).unwrap();
+    wait(|| near(card.gain(4, mic1), -52.0));
+
+    // The panel shows in the model.
+    card.select_knob(crate::sim::KnobRole::Monitor);
+    card.turn_knob(-5.0);
+    wait(|| (status(&mut c).devices[0].desk.monitor.level + 23.0).abs() < 0.2);
 }

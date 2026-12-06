@@ -34,6 +34,8 @@ pub struct DeviceFile {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Settings {
+    // A hand-written file names only what it changes.
+    #[serde(default = "schema")]
     pub schema: u32,
     #[serde(default = "yes")]
     pub check_firmware: bool,
@@ -41,6 +43,10 @@ pub struct Settings {
 
 fn yes() -> bool {
     true
+}
+
+fn schema() -> u32 {
+    SCHEMA
 }
 
 impl Default for Settings {
@@ -284,6 +290,18 @@ mod tests {
         save(&s.device_path("id14mk2", "x"), &f).unwrap();
         assert!(s.load_device(&p, "x").value.is_none());
         let _ = std::fs::remove_dir_all(s.root());
+    }
+
+    #[test]
+    fn a_hand_written_settings_file_names_only_what_it_changes() {
+        let dir = tmp("settings");
+        let path = dir.join("settings.toml");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&path, "check_firmware = false\n").unwrap();
+        let l = load::<Settings>(&path, |s| s.schema == SCHEMA);
+        assert!(l.broken.is_none());
+        assert!(!l.value.unwrap().check_firmware);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

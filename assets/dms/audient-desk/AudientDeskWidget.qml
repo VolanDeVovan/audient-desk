@@ -53,12 +53,17 @@ PluginComponent {
     // sends many small ones. Whole notches become 1 dB steps.
     property real wheelRest: 0
     function wheel(dy) {
+        wheelOn(knobTarget(), dy);
+    }
+    // The daemon resolves a step from the level it knows then; this
+    // widget's copy may be behind the knob.
+    function wheelOn(target, dy) {
         wheelRest += dy;
         const steps = wheelRest > 0 ? Math.floor(wheelRest / 120) : Math.ceil(wheelRest / 120);
         if (steps === 0)
             return;
         wheelRest -= steps * 120;
-        run(["volume", knobTarget(), (steps > 0 ? "+" : "") + steps]);
+        run(["volume", target, (steps > 0 ? "+" : "") + steps]);
     }
 
     function phonesKey() {
@@ -254,6 +259,17 @@ PluginComponent {
             }
             // The slider's bottom notch is −∞.
             onSliderValueChanged: v => root.run(["volume", parent.target, v <= -61 ? "-128dB" : v + "dB"])
+
+            // The wheel steps through the daemon instead of setting the
+            // slider's value; clicks and drags pass through.
+            MouseArea {
+                anchors.fill: parent
+                acceptedButtons: Qt.NoButton
+                onWheel: wheel => {
+                    root.wheelOn(slider.parent.target, wheel.angleDelta.y);
+                    wheel.accepted = true;
+                }
+            }
         }
     }
 

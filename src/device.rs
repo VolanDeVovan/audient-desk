@@ -932,6 +932,30 @@ mod tests {
     }
 
     #[test]
+    fn a_press_during_the_full_write_of_a_dimmed_or_phones_muted_desk_stays_on() {
+        // Dim and phones mute on are written in the first step too: the
+        // lead-in mute must still come first.
+        let p = by_model("id14mk2").unwrap();
+        for (dim, phones_mute) in [(true, false), (false, true), (true, true)] {
+            let mut d = crate::desk::Desk::factory(&p);
+            d.monitor.dim = dim;
+            d.monitor.phones_mute = phones_mute;
+            let reqs = crate::desk::image::build(&p, &d).full(Some((0x36, false)));
+            assert_eq!((reqs[0].unit, reqs[0].cs, reqs[0].data.clone()), (0x36, 4, vec![1]));
+            for at in [2, 20, 120] {
+                let card = SimCard::new();
+                let c = card.clone();
+                let (mut w, _) = worker_on_set(&card, at, move || {
+                    c.select_knob(KnobRole::Monitor);
+                    c.press_knob();
+                });
+                assert!(w.write(reqs.clone()));
+                assert!(card.state().monitor_flag(4), "dim {dim}, phones mute {phones_mute}, press before SET {at}");
+            }
+        }
+    }
+
+    #[test]
     fn mute_speakers_pressed_during_a_full_write_stays_on() {
         // A full write's shape: our mute, levels, the restore to off.
         let full = || vec![Request::set(0x36, 4, 0, vec![1]), LEVEL(), LEVEL(), PHONES_MUTE_OFF(), Request::set(0x36, 4, 0, vec![0])];
