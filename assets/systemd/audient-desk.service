@@ -1,0 +1,13 @@
+[Unit]
+Description=audient-desk driver for Audient iD interfaces
+PartOf=graphical-session.target
+After=graphical-session.target pipewire.service wireplumber.service
+
+[Service]
+Type=simple
+ExecStart=@bindir@/audient-desk daemon
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=graphical-session.target

@@ -1,0 +1,68 @@
+//! Where the daemon finds cards: the USB bus, or simulated cards in tests.
+
+use std::sync::{Arc, Mutex};
+
+use crate::profile::Profile;
+use crate::sim::SimCard;
+use crate::transport::usb::{self, CardInfo, OpenError, UsbRaw};
+use crate::transport::{Link, Policy};
+
+pub trait Bus: Send {
+    /// Audient cards present now.
+    fn scan(&mut self) -> Vec<CardInfo>;
+    fn open(&mut self, info: &CardInfo, profile: Arc<Profile>, policy: Policy) -> Result<Link, OpenError>;
+    /// A real bus: other programs, virtual machines and the kernel's ALSA
+    /// card matter.
+    fn real(&self) -> bool;
+}
+
+pub struct UsbBus;
+
+impl Bus for UsbBus {
+    fn scan(&mut self) -> Vec<CardInfo> {
+        let cards: Vec<CardInfo> = usb::enumerate().into_iter().filter(|c| c.vendor == crate::profile::AUDIENT_VENDOR).collect();
+        crate::runtime::clear_stale_halt_markers(&cards.iter().map(CardInfo::instance).collect::<Vec<_>>());
+        cards
+    }
+
+    fn open(&mut self, info: &CardInfo, profile: Arc<Profile>, policy: Policy) -> Result<Link, OpenError> {
+        let iface = profile.interface().ok_or(OpenError::NotDfu(0))?;
+        let raw = UsbRaw::open(info, iface)?;
+        let link = Link::new(Box::new(raw), profile, policy).map_err(|e| OpenError::Other(e.to_string()))?;
+        Ok(link.with_halt_marker(crate::runtime::halt_marker(&info.instance())))
+    }
+
+    fn real(&self) -> bool {
+        true
+    }
+}
+
+/// Simulated cards; plugging and unplugging them is up to the test.
+#[derive(Clone, Default)]
+pub struct SimBus {
+    pub cards: Arc<Mutex<Vec<SimCard>>>,
+}
+
+impl SimBus {
+    pub fn with(card: SimCard) -> Self {
+        let b = SimBus::default();
+        b.cards.lock().unwrap().push(card);
+        b
+    }
+}
+
+impl Bus for SimBus {
+    fn scan(&mut self) -> Vec<CardInfo> {
+        self.cards.lock().unwrap().iter().filter(|c| c.plugged()).map(SimCard::info).collect()
+    }
+
+    fn open(&mut self, info: &CardInfo, profile: Arc<Profile>, policy: Policy) -> Result<Link, OpenError> {
+        let cards = self.cards.lock().unwrap();
+        let card = cards.iter().find(|c| c.plugged() && c.info().instance() == info.instance()).ok_or(OpenError::Gone)?;
+        Link::simulated(card.transport(), profile, policy).map_err(|e| OpenError::Other(e.to_string()))
+    }
+
+    fn real(&self) -> bool {
+        false
+    }
+}

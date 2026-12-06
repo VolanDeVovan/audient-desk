@@ -234,6 +234,16 @@ impl SimCard {
     }
 
     /// Cut the power: everything back to the power-on values.
+    /// Power lost and back while the host kept the address, as after a
+    /// suspend with reset-resume: only the power-on pattern tells.
+    pub fn lose_power_keep_address(&self) {
+        let mut s = self.state();
+        let (bcd, generation, dfu) = (s.bcd, s.generation, s.dfu.after_power_cycle());
+        *s = State::power_on(bcd);
+        s.generation = generation;
+        s.dfu = dfu;
+    }
+
     pub fn power_cycle(&self) {
         let mut s = self.state();
         let bcd = s.bcd;
@@ -248,6 +258,10 @@ impl SimCard {
     /// Unplug: requests fail with "disconnected" until it is plugged in.
     pub fn unplug(&self) {
         self.state().present = false;
+    }
+
+    pub fn plugged(&self) -> bool {
+        self.state().present
     }
 
     /// Plug back without losing power: the state survives (protocol §12).

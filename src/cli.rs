@@ -1,0 +1,243 @@
+//! Command-line client of the daemon (spec §8.10). Parsing lives here so it
+//! can be tested without a daemon.
+
+use anyhow::{Result, anyhow, bail};
+
+use crate::desk::ops::{Op, fmt_db, fmt_pan, parse_pan};
+use crate::desk::{Desk, Listen, OFF_DB, OutSource};
+use crate::ipc::{CardState, DeviceStatus, Problem, Status};
+
+fn on_off(v: &str) -> Result<bool> {
+    match v.to_ascii_lowercase().as_str() {
+        "on" | "1" | "true" | "yes" => Ok(true),
+        "off" | "0" | "false" | "no" => Ok(false),
+        _ => bail!("expected on or off, got {v}"),
+    }
+}
+
+pub fn parse_db(v: &str) -> Result<f32> {
+    let t = v.trim().trim_end_matches("dB").trim_end_matches("db").trim();
+    if matches!(t, "-inf" | "−∞" | "-∞" | "off") {
+        return Ok(OFF_DB);
+    }
+    let x: f32 = t.replace('−', "-").parse().map_err(|_| anyhow!("expected a level in dB, got {v}"))?;
+    if !x.is_finite() {
+        bail!("expected a level in dB, got {v}");
+    }
+    Ok(x)
+}
+
+/// `output.phones.source` values: a mix, a computer pair, `a+b` for the
+/// headphone split.
+pub fn parse_source(v: &str) -> OutSource {
+    if let Some((a, b)) = v.split_once('+') {
+        return OutSource::Split(a.into(), b.into());
+    }
+    if v.starts_with("computer") {
+        return OutSource::Direct(v.into());
+    }
+    OutSource::Mix(v.into())
+}
+
+/// `set <path> <value>` → one operation.
+pub fn parse_set(path: &str, value: &str, yes: bool) -> Result<Op> {
+    let parts: Vec<&str> = path.split('.').collect();
+    let s = |x: &str| x.to_string();
+    Ok(match parts.as_slice() {
+        ["mix", mix, "master"] => Op::Master { mix: s(mix), db: parse_db(value)? },
+        ["mix", mix, "name"] => Op::RenameMix { mix: s(mix), name: s(value) },
+        ["mix", mix, "copy_from"] => Op::CopyMix { from: s(value), to: s(mix) },
+        ["mix", mix, input, "level"] => Op::SendLevel { input: s(input), mix: s(mix), db: parse_db(value)? },
+        ["mix", mix, input, "pan"] => {
+            Op::SendPan { input: s(input), mix: s(mix), pan: parse_pan(value).ok_or_else(|| anyhow!("pan is L100..C..R100"))? }
+        }
+        ["mix", mix, input, "on"] => Op::SendOn { input: s(input), mix: s(mix), on: on_off(value)? },
+        ["input", input, "mute"] => Op::Mute { input: s(input), on: on_off(value)? },
+        ["input", input, "solo"] => Op::Solo { input: s(input), on: on_off(value)? },
+        ["input", input, "polarity"] => Op::Polarity { input: s(input), on: on_off(value)? },
+        ["input", input, "boost"] => Op::Boost { input: s(input), on: on_off(value)? },
+        ["input", input, "name"] => Op::RenameInput { input: s(input), name: s(value) },
+        ["pair", pair, "stereo"] => Op::Stereo { pair: s(pair), on: on_off(value)? },
+        ["pair", pair, "mono"] => Op::SumToMono { pair: s(pair), on: on_off(value)? },
+        ["pair", pair, "name"] => Op::RenamePair { pair: s(pair), name: s(value) },
+        ["output", output, "source"] => Op::OutputSource { output: s(output), source: parse_source(value), confirmed: yes },
+        ["output", output, "visible"] => Op::Visible { output: s(output), on: on_off(value)? },
+        ["record", "source"] => Op::Loopback { mix: (value != "mics").then(|| s(value)) },
+        ["monitor", "quieter"] => Op::Dim { on: on_off(value)? },
+        ["monitor", "quieter_depth"] => Op::DimDepth { db: parse_db(value)? },
+        ["monitor", "mute_speakers"] => Op::Cut { on: on_off(value)? },
+        ["monitor", "second_speakers"] => Op::Alt { on: on_off(value)? },
+        ["monitor", "second_trim"] => Op::AltTrim { db: parse_db(value)? },
+        ["monitor", "phones_mute"] => Op::PhonesMute { on: on_off(value)? },
+        ["monitor", "talkback"] => Op::Talkback { on: on_off(value)? },
+        ["monitor", "listen"] => Op::Listen {
+            mode: match value {
+                "stereo" => Listen::Stereo,
+                "mono" => Listen::Mono,
+                "left" => Listen::Left,
+                "right" => Listen::Right,
+                _ => bail!("listen is stereo, mono, left or right"),
+            },
+        },
+        _ => bail!("unknown path {path}; see `audient-desk set --help`"),
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VolumeTarget {
+    Speakers,
+    Phones,
+}
+
+/// `volume [speakers|phones] (+1|-1|<dB>)` against the current desk.
+pub fn volume(desk: &Desk, target: VolumeTarget, change: &str) -> Result<Op> {
+    let now = match target {
+        VolumeTarget::Speakers => desk.monitor.level,
+        VolumeTarget::Phones => desk.monitor.phones,
+    };
+    let absolute =
+        change.ends_with("dB") || change.ends_with("db") || change.contains("inf") || !(change.starts_with('+') || change.starts_with('-'));
+    let db = if absolute {
+        parse_db(change)?.clamp(OFF_DB, 0.0)
+    } else {
+        // A step; from −∞ a step up starts at −60 dB.
+        let step: f32 = change.parse().map_err(|_| anyhow!("expected +N, -N or a level such as -30dB"))?;
+        if now <= OFF_DB && step > 0.0 { -60.0 } else { (now + step).clamp(OFF_DB, 0.0) }
+    };
+    Ok(match target {
+        VolumeTarget::Speakers => Op::MonitorLevel { db },
+        VolumeTarget::Phones => Op::PhonesLevel { db },
+    })
+}
+
+pub fn toggle(desk: &Desk, what: &str) -> Result<Op> {
+    let m = &desk.monitor;
+    Ok(match what {
+        "cut" => Op::Cut { on: !m.cut },
+        "dim" => Op::Dim { on: !m.dim },
+        "alt" => Op::Alt { on: !m.alt },
+        "phones-mute" => Op::PhonesMute { on: !m.phones_mute },
+        "mono" => Op::Listen { mode: if m.listen == Listen::Stereo { Listen::Mono } else { Listen::Stereo } },
+        _ => bail!("toggle cut, dim, alt, mono or phones-mute"),
+    })
+}
+
+pub fn render_status(s: &Status) -> String {
+    let mut out = String::new();
+    for p in &s.problems {
+        out += &match p {
+            Problem::NotFound => "Interface not found\n".to_string(),
+            Problem::NoAccess { device } => format!("{device}: no access to the interface; run `audient-desk udev install`\n"),
+            Problem::UsedBy { device, process, pid } => format!("{device}: interface is used by {process} (pid {pid})\n"),
+            Problem::InVirtualMachine { device } => format!("{device}: interface is in a virtual machine\n"),
+        };
+    }
+    for d in &s.devices {
+        out += &render_device(d);
+    }
+    out
+}
+
+fn render_device(d: &DeviceStatus) -> String {
+    let mut o = format!("{} ({}), firmware {}", d.name, d.id, d.firmware);
+    match &d.state {
+        CardState::Ok => {}
+        CardState::ReadOnly { reason } => o += &format!(" — read-only: {reason}"),
+        CardState::Halted { why } => o += &format!(" — stopped responding ({why}); replug its USB cable"),
+    }
+    o += "\n";
+    if !d.first_run_done {
+        o += "  first run not done: open the mixer or run `audient-desk setup`\n";
+    }
+    let m = &d.desk.monitor;
+    o += &format!(
+        "  speakers {}{}{}{}   headphones {}{}\n",
+        fmt_db(m.level),
+        if m.dim { ", quieter" } else { "" },
+        if m.cut { ", muted" } else { "" },
+        if m.alt { ", second speakers" } else { "" },
+        fmt_db(m.phones),
+        if m.phones_mute { ", muted" } else { "" },
+    );
+    for out in d.desk.outputs.iter().filter(|x| x.visible) {
+        let src = match &out.source {
+            OutSource::Mix(k) => d.desk.mix_name(k),
+            OutSource::Direct(p) => d.desk.pair(p).map(|x| x.name.clone()).unwrap_or_else(|| p.clone()),
+            OutSource::Split(a, b) => format!("{} left, {} right", d.desk.mix_name(a), d.desk.mix_name(b)),
+        };
+        o += &format!("  {:<16} {src}\n", out.key);
+    }
+    o += &format!(
+        "  record           {}\n",
+        d.desk.loopback.as_ref().map(|k| format!("mics + {}", d.desk.mix_name(k))).unwrap_or_else(|| "mics only".into())
+    );
+    for (k, mix) in d.desk.mixes.iter().enumerate() {
+        let open: Vec<String> = d
+            .desk
+            .inputs
+            .iter()
+            .filter(|i| i.sends[k].on && i.sends[k].level > OFF_DB)
+            .map(|i| {
+                format!(
+                    "{} {}{}",
+                    i.name,
+                    fmt_db(i.sends[k].level),
+                    if i.sends[k].pan != 0.0 { format!(" {}", fmt_pan(i.sends[k].pan)) } else { String::new() }
+                )
+            })
+            .collect();
+        o += &format!("  {:<16} {}\n", mix.name, if open.is_empty() { "empty".into() } else { open.join(", ") });
+    }
+    if let Some(p) = &d.preset {
+        o += &format!("  preset {p}{}\n", if d.preset_changed { " (changed)" } else { "" });
+    }
+    if let Some(c) = &d.changed_outside {
+        o += &format!("  changed outside audient-desk: {c} (restore or accept)\n");
+    }
+    if d.unverified_skipped > 0 {
+        o += &format!("  {} settings are not yet verified on this interface and were not sent\n", d.unverified_skipped);
+    }
+    o
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::profile::by_model;
+
+    #[test]
+    fn set_paths() {
+        assert_eq!(parse_set("mix.a.mic1.level", "-6", false).unwrap(), Op::SendLevel { input: "mic1".into(), mix: "a".into(), db: -6.0 });
+        assert_eq!(
+            parse_set("mix.a.mic1.level", "-inf", false).unwrap(),
+            Op::SendLevel { input: "mic1".into(), mix: "a".into(), db: OFF_DB }
+        );
+        assert_eq!(
+            parse_set("mix.main.mic1.pan", "L30", false).unwrap(),
+            Op::SendPan { input: "mic1".into(), mix: "main".into(), pan: -0.3 }
+        );
+        assert_eq!(
+            parse_set("output.phones.source", "a", false).unwrap(),
+            Op::OutputSource { output: "phones".into(), source: OutSource::Mix("a".into()), confirmed: false }
+        );
+        assert_eq!(
+            parse_set("output.phones.source", "a+b", true).unwrap(),
+            Op::OutputSource { output: "phones".into(), source: OutSource::Split("a".into(), "b".into()), confirmed: true }
+        );
+        assert_eq!(parse_set("record.source", "mics", false).unwrap(), Op::Loopback { mix: None });
+        assert!(parse_set("mix.a.mic1.level", "loud", false).is_err());
+        assert!(parse_set("nothing", "1", false).is_err());
+    }
+
+    #[test]
+    fn volume_steps_stay_in_range() {
+        let p = by_model("id14mk2").unwrap();
+        let mut d = Desk::factory(&p);
+        d.monitor.level = -1.0;
+        assert_eq!(volume(&d, VolumeTarget::Speakers, "+2").unwrap(), Op::MonitorLevel { db: 0.0 });
+        assert_eq!(volume(&d, VolumeTarget::Speakers, "-1").unwrap(), Op::MonitorLevel { db: -2.0 });
+        assert_eq!(volume(&d, VolumeTarget::Speakers, "-30.5dB").unwrap(), Op::MonitorLevel { db: -30.5 });
+        assert_eq!(volume(&d, VolumeTarget::Phones, "+10").unwrap(), Op::PhonesLevel { db: -60.0 });
+        assert_eq!(volume(&d, VolumeTarget::Speakers, "12").unwrap(), Op::MonitorLevel { db: 0.0 });
+    }
+}

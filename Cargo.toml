@@ -10,6 +10,7 @@ description = "Driver daemon and mixer for Audient iD USB audio interfaces"
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 nusb = "0.2"
+postcard = { version = "1", features = ["use-std"] }
 rustix = { version = "1", features = ["fs", "process"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

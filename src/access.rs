@@ -6,7 +6,7 @@ use crate::transport::Policy;
 use crate::transport::usb::CardInfo;
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case", tag = "kind")]
+#[serde(rename_all = "snake_case")]
 pub enum Standing {
     /// Verified profile, tested firmware, descriptor fits: full control.
     Ok,

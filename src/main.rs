@@ -1,7 +1,12 @@
-use anyhow::{Result, bail};
-use clap::{Parser, Subcommand};
+use anyhow::{Result, anyhow, bail};
+use clap::{Parser, Subcommand, ValueEnum};
 
+use audient_desk::cli::{self, VolumeTarget};
+use audient_desk::daemon;
+use audient_desk::desk::firstrun::{self, Connected, HearSelf};
+use audient_desk::ipc::{Client, Encoding, Event, Reply, Req, Status};
 use audient_desk::lab;
+use audient_desk::profile;
 use audient_desk::protocol::{Request, db_bytes, hex};
 
 #[derive(Parser)]
@@ -13,10 +18,128 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Run the driver (the systemd unit does this).
+    Daemon,
+    /// Show the interface, its outputs and mixes.
+    Status {
+        #[arg(long)]
+        json: bool,
+        #[arg(long)]
+        device: Option<String>,
+    },
+    /// Print every change as it happens.
+    Watch {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Change one setting, e.g. `set mix.a.mic1.level -6` or
+    /// `set output.phones.source a`.
+    Set {
+        path: String,
+        #[arg(allow_hyphen_values = true)]
+        value: String,
+        /// Confirm that a line output bypasses the volume knob.
+        #[arg(long)]
+        yes: bool,
+        #[arg(long)]
+        device: Option<String>,
+    },
+    /// Speakers or headphones volume: `+1`, `-1` or a level such as `-30dB`.
+    Volume {
+        #[arg(value_enum, default_value_t = Target::Speakers)]
+        target: Target,
+        #[arg(allow_hyphen_values = true)]
+        change: String,
+        #[arg(long)]
+        device: Option<String>,
+    },
+    /// Mute speakers.
+    Cut {
+        action: Switch,
+    },
+    /// Quieter.
+    Dim {
+        action: Switch,
+    },
+    /// Second speakers.
+    Alt {
+        action: Switch,
+    },
+    /// Presets: list, load NAME, save NAME, delete NAME.
+    Preset {
+        action: PresetAction,
+        name: Option<String>,
+        #[arg(long)]
+        device: Option<String>,
+    },
+    Undo,
+    Redo,
+    /// The first run without the window.
+    Setup {
+        #[arg(long)]
+        speakers: bool,
+        #[arg(long)]
+        second_speakers: bool,
+        #[arg(long)]
+        headphones: bool,
+        /// A microphone input in use, as `mic1` or `mic1=Name`.
+        #[arg(long = "mic")]
+        mics: Vec<String>,
+        #[arg(long, value_enum)]
+        hear: Option<Hear>,
+    },
+    /// Changed outside audient-desk: write the model back.
+    Restore,
+    /// Changed outside audient-desk: take the change into the model.
+    Accept,
+    /// Stop the driver.
+    Quit,
+    /// Install the udev rule that lets the logged-in user open the interface.
+    #[command(subcommand)]
+    Udev(UdevCmd),
     /// Protocol checks on the real card (spec §9).
     #[command(subcommand)]
     Lab(LabCmd),
 }
+
+#[derive(Clone, Copy, ValueEnum)]
+enum Target {
+    Speakers,
+    Phones,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum Switch {
+    Toggle,
+    On,
+    Off,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum PresetAction {
+    List,
+    Load,
+    Save,
+    Delete,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum Hear {
+    OwnMix,
+    MicEverywhere,
+    OnlyComputer,
+}
+
+#[derive(Subcommand)]
+enum UdevCmd {
+    /// Write the rule to /etc/udev/rules.d (run as root), or print it.
+    Install {
+        #[arg(long)]
+        print: bool,
+    },
+}
+
+const UDEV_RULE: &str = include_str!("../assets/udev/70-audient-desk.rules");
 
 #[derive(Subcommand)]
 enum LabCmd {
@@ -68,7 +191,158 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.cmd {
         Cmd::Lab(cmd) => run_lab(cmd),
+        Cmd::Daemon => daemon::main(false),
+        Cmd::Udev(UdevCmd::Install { print }) => udev_install(print),
+        other => run_client(other),
     }
+}
+
+fn connect(json: bool) -> Result<Client> {
+    Ok(daemon::connect(if json { Encoding::Json } else { Encoding::Binary })?)
+}
+
+fn status(c: &mut Client) -> Result<Status> {
+    match c.request(Req::Status)? {
+        Reply::Status(s) => Ok(s),
+        r => bail!("unexpected reply {r:?}"),
+    }
+}
+
+fn desk_of(c: &mut Client, device: &Option<String>) -> Result<audient_desk::desk::Desk> {
+    let s = status(c)?;
+    let d = match device {
+        Some(id) => s.devices.into_iter().find(|d| &d.id == id),
+        None if s.devices.len() > 1 => bail!("more than one interface; name one with --device"),
+        None => s.devices.into_iter().next(),
+    };
+    Ok(d.ok_or_else(|| anyhow!("no interface connected"))?.desk)
+}
+
+fn apply(c: &mut Client, device: Option<String>, op: audient_desk::desk::ops::Op) -> Result<()> {
+    c.request(Req::Apply { device, op })?;
+    Ok(())
+}
+
+fn run_client(cmd: Cmd) -> Result<()> {
+    match cmd {
+        Cmd::Status { json, device } => {
+            let mut c = connect(json)?;
+            let mut s = status(&mut c)?;
+            if let Some(id) = device {
+                s.devices.retain(|d| d.id == id);
+            }
+            if json {
+                println!("{}", serde_json::to_string_pretty(&s)?);
+            } else {
+                print!("{}", cli::render_status(&s));
+            }
+        }
+        Cmd::Watch { json } => {
+            let mut c = connect(json)?;
+            c.request(Req::Subscribe { meters: false })?;
+            loop {
+                match c.next_event()? {
+                    e if json => println!("{}", serde_json::to_string(&e)?),
+                    Event::Status(s) => println!("{}", cli::render_status(&s)),
+                    Event::Panel { device, what } => println!("{device}: {what} changed on the interface"),
+                    Event::Meters { .. } => {}
+                }
+            }
+        }
+        Cmd::Set { path, value, yes, device } => {
+            let mut c = connect(false)?;
+            apply(&mut c, device, cli::parse_set(&path, &value, yes)?)?;
+        }
+        Cmd::Volume { target, change, device } => {
+            let mut c = connect(false)?;
+            let desk = desk_of(&mut c, &device)?;
+            let t = match target {
+                Target::Speakers => VolumeTarget::Speakers,
+                Target::Phones => VolumeTarget::Phones,
+            };
+            apply(&mut c, device, cli::volume(&desk, t, &change)?)?;
+        }
+        Cmd::Cut { action } => switch(action, "cut")?,
+        Cmd::Dim { action } => switch(action, "dim")?,
+        Cmd::Alt { action } => switch(action, "alt")?,
+        Cmd::Preset { action, name, device } => {
+            let mut c = connect(false)?;
+            let need = || name.clone().ok_or_else(|| anyhow!("name the preset"));
+            match action {
+                PresetAction::List => {
+                    if let Reply::Presets(list) = c.request(Req::Presets { device })? {
+                        for p in list {
+                            println!("{}{}", p.name, if p.builtin { " (built in)" } else { "" });
+                        }
+                    }
+                }
+                PresetAction::Load => drop(c.request(Req::PresetLoad { device, name: need()? })?),
+                PresetAction::Save => drop(c.request(Req::PresetSave { device, name: need()? })?),
+                PresetAction::Delete => drop(c.request(Req::PresetDelete { device, name: need()? })?),
+            }
+        }
+        Cmd::Undo => drop(connect(false)?.request(Req::Undo { device: None })?),
+        Cmd::Redo => drop(connect(false)?.request(Req::Redo { device: None })?),
+        Cmd::Restore => drop(connect(false)?.request(Req::Restore { device: None })?),
+        Cmd::Accept => drop(connect(false)?.request(Req::Accept { device: None })?),
+        Cmd::Quit => match Client::connect(&audient_desk::runtime::socket_path(), Encoding::Binary) {
+            Ok(mut c) => drop(c.request(Req::Quit)?),
+            Err(_) => println!("the driver is not running"),
+        },
+        Cmd::Setup { speakers, second_speakers, headphones, mics, hear } => {
+            let mut c = connect(false)?;
+            let s = status(&mut c)?;
+            let d = s.devices.first().ok_or_else(|| anyhow!("no interface connected"))?;
+            let p = profile::by_model(&d.model).ok_or_else(|| anyhow!("unknown model {}", d.model))?;
+            let mics = mics
+                .iter()
+                .map(|m| {
+                    let (k, n) = m.split_once('=').unwrap_or((m, ""));
+                    let name = if n.is_empty() { p.input(k).map(|i| i.label.clone()).unwrap_or_default() } else { n.to_string() };
+                    p.input(k).map(|_| (k.to_string(), name)).ok_or_else(|| anyhow!("no input {k}"))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let conn = Connected { speakers, second_speakers, headphones, mics };
+            let hear = match hear {
+                Some(Hear::OwnMix) => HearSelf::OwnMix,
+                Some(Hear::MicEverywhere) => HearSelf::MicEverywhere,
+                Some(Hear::OnlyComputer) => HearSelf::OnlyComputer,
+                None => firstrun::suggest(&conn),
+            };
+            let desk = firstrun::desk(&p, &conn, hear);
+            c.request(Req::FirstRun { device: Some(d.id.clone()), desk })?;
+            println!("{}: written ({})", d.name, hear.label());
+        }
+        Cmd::Daemon | Cmd::Lab(_) | Cmd::Udev(_) => unreachable!(),
+    }
+    Ok(())
+}
+
+fn switch(action: Switch, what: &str) -> Result<()> {
+    use audient_desk::desk::ops::Op;
+    let mut c = connect(false)?;
+    let op = match (action, what) {
+        (Switch::Toggle, _) => cli::toggle(&desk_of(&mut c, &None)?, what)?,
+        (a, "cut") => Op::Cut { on: matches!(a, Switch::On) },
+        (a, "dim") => Op::Dim { on: matches!(a, Switch::On) },
+        (a, _) => Op::Alt { on: matches!(a, Switch::On) },
+    };
+    apply(&mut c, None, op)
+}
+
+fn udev_install(print: bool) -> Result<()> {
+    let path = std::path::Path::new("/etc/udev/rules.d/70-audient-desk.rules");
+    if print || !rustix::process::geteuid().is_root() {
+        print!("{UDEV_RULE}");
+        if !print {
+            eprintln!("Run as root to install it in {}, or add it to your system configuration.", path.display());
+        }
+        return Ok(());
+    }
+    std::fs::write(path, UDEV_RULE)?;
+    let ok = std::process::Command::new("udevadm").args(["control", "--reload"]).status()?.success();
+    println!("installed {}{}; replug the interface or log in again", path.display(), if ok { "" } else { " (udevadm reload failed)" });
+    Ok(())
 }
 
 fn run_lab(cmd: LabCmd) -> Result<()> {

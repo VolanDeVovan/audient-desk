@@ -31,6 +31,8 @@ pub enum Cmd {
     CheckPower,
     /// Re-read the monitor section now.
     Reread,
+    /// Read the registers the kernel's controls also write (spec §7).
+    ReadOutside,
     Stop,
 }
 
@@ -54,7 +56,7 @@ pub struct Meters {
 
 /// A register value read from the card, by what it means.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case", tag = "what", content = "value")]
+#[serde(rename_all = "snake_case")]
 pub enum Reading {
     MonitorLevel(f32),
     DimDepth(f32),
@@ -68,6 +70,20 @@ pub enum Reading {
     Polarity(bool),
     PhonesMute(bool),
     Rate(u32),
+    /// Bus master shadow by FU 12 channel.
+    BusMaster {
+        cn: u8,
+        db: f32,
+    },
+    /// Input boost and polarity by FU 11 channel.
+    InputBoost {
+        cn: u8,
+        on: bool,
+    },
+    InputPolarity {
+        cn: u8,
+        on: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -112,6 +128,35 @@ fn monitor_reads(p: &Profile) -> Vec<Read> {
     add(&m.polarity, |b| Reading::Polarity(b[0] != 0));
     if let Some(r) = p.reg_opt(&m.phones_mute) {
         v.push((Request::get(r.unit, r.cs, r.cn, 1), |b| Reading::PhonesMute(b[0] != 0)));
+    }
+    v
+}
+
+/// Registers that the kernel's ALSA controls write too. Their shadows hold
+/// the kernel's last write, which is what "Accept" takes.
+fn outside_reads(p: &Profile) -> Vec<Read> {
+    let mut v: Vec<Read> = Vec::new();
+    if let Some(m) = p.reg_opt(&p.file.bus_master) {
+        for cn in p.file.buses.iter().filter_map(|b| b.master.as_ref()).flat_map(|m| m.cn) {
+            let r = Request::get(m.unit, m.cs, cn, 2);
+            v.push((r, |b| Reading::BusMaster { cn: 0, db: i16_to_db(bytes_i16(b).unwrap_or(i16::MIN)) }));
+        }
+    }
+    let ic = &p.file.input_controls;
+    for (def, boost) in [(&ic.gain, true), (&ic.polarity, false)] {
+        if let Some(reg) = p.reg_opt(def) {
+            for i in p.file.inputs.iter().filter_map(|i| i.input_fu_cn) {
+                let r = Request::get(reg.unit, reg.cs, i, reg.enc.wire_len());
+                v.push((
+                    r,
+                    if boost {
+                        |b| Reading::InputBoost { cn: 0, on: bytes_i16(b).unwrap_or(0) > 0 }
+                    } else {
+                        |b| Reading::InputPolarity { cn: 0, on: b[0] != 0 }
+                    },
+                ));
+            }
+        }
     }
     v
 }
@@ -234,6 +279,12 @@ impl Worker {
                     }
                 },
                 Ok(Cmd::Reread) => next_reread = Instant::now(),
+                Ok(Cmd::ReadOutside) => {
+                    let reads = outside_reads(self.link.profile());
+                    if !self.read_all(reads) {
+                        return;
+                    }
+                }
                 Err(RecvTimeoutError::Timeout) => {}
             }
             let now = Instant::now();
@@ -327,7 +378,13 @@ impl Worker {
                 continue;
             }
             match self.link.send(&r) {
-                Ok(d) => out.push(f(&d)),
+                Ok(d) => out.push(match f(&d) {
+                    // The decoders are plain fns; the channel comes from the request.
+                    Reading::BusMaster { db, .. } => Reading::BusMaster { cn: r.cn, db },
+                    Reading::InputBoost { on, .. } => Reading::InputBoost { cn: r.cn, on },
+                    Reading::InputPolarity { on, .. } => Reading::InputPolarity { cn: r.cn, on },
+                    x => x,
+                }),
                 Err(e) => return self.fail(e),
             }
         }

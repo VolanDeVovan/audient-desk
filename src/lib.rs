@@ -1,10 +1,14 @@
 //! audient-desk: driver daemon and mixer for Audient iD interfaces.
 
 pub mod access;
+pub mod cli;
+pub mod daemon;
 pub mod descriptor;
 pub mod desk;
 pub mod device;
+pub mod ipc;
 pub mod lab;
+pub mod neighbours;
 pub mod profile;
 pub mod protocol;
 pub mod runtime;

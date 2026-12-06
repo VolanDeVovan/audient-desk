@@ -1,6 +1,8 @@
 //! The desk: the model of the mixer that UI and CLI work with (spec §5.3).
 //! It knows nothing about registers; [`image`] maps it onto the card.
 
+pub mod firstrun;
+pub mod history;
 pub mod image;
 pub mod ops;
 pub mod preset;
@@ -51,6 +53,13 @@ pub struct InputState {
     pub boost: bool,
     /// One per mix, in bus order.
     pub sends: Vec<Send>,
+    /// Shown in the window; the first run hides what is not connected.
+    #[serde(default = "shown")]
+    pub visible: bool,
+}
+
+fn shown() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -72,7 +81,7 @@ pub struct MixState {
 
 /// What a physical output plays.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case", tag = "kind", content = "of")]
+#[serde(rename_all = "snake_case")]
 pub enum OutSource {
     Mix(String),
     /// A computer pair straight to the output, without a mix.
@@ -208,7 +217,16 @@ impl Desk {
                 if i.kind == InputKind::Daw && i.pair.as_deref() == Some(first_daw_pair(p).as_str()) {
                     sends[0] = Send::open(0.0, 0.0);
                 }
-                InputState { key: i.key.clone(), name: i.label.clone(), mute: false, solo: false, polarity: false, boost: false, sends }
+                InputState {
+                    key: i.key.clone(),
+                    name: i.label.clone(),
+                    mute: false,
+                    solo: false,
+                    polarity: false,
+                    boost: false,
+                    sends,
+                    visible: true,
+                }
             })
             .collect();
         let pairs =

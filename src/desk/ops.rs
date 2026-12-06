@@ -6,7 +6,7 @@ use super::{Desk, FKey, Listen, OFF_DB, Optical, Origin, OutSource, SEND_MAX_DB,
 use crate::profile::{BusKind, InputKind, OutKind, Profile};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case", tag = "op")]
+#[serde(rename_all = "snake_case")]
 pub enum Op {
     SendLevel {
         input: String,
@@ -124,7 +124,7 @@ pub enum Op {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, thiserror::Error)]
-#[serde(rename_all = "snake_case", tag = "kind")]
+#[serde(rename_all = "snake_case")]
 pub enum OpError {
     #[error("unknown {what} {key}")]
     Unknown { what: String, key: String },

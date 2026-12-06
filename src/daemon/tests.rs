@@ -1,0 +1,250 @@
+use super::bus::SimBus;
+use super::*;
+use crate::desk::OutSource;
+use crate::desk::firstrun::{self, Connected, HearSelf};
+use crate::desk::ops::Op;
+use crate::ipc::{Client, ClientError};
+use crate::sim::SimCard;
+
+struct Rig {
+    dir: PathBuf,
+    card: SimCard,
+    handle: Option<Handle>,
+}
+
+impl Rig {
+    fn new(name: &str, card: SimCard) -> Rig {
+        let dir = std::env::temp_dir().join(format!("audient-desk-daemon-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut r = Rig { dir, card, handle: None };
+        r.start();
+        r
+    }
+
+    fn start(&mut self) {
+        let cfg = Config { socket: self.dir.join("sock"), store: Store::new(self.dir.join("config")), neighbours: false };
+        self.handle = Some(spawn(cfg, Box::new(SimBus::with(self.card.clone()))).unwrap());
+    }
+
+    fn restart(&mut self) {
+        self.handle.take().unwrap().stop().unwrap();
+        self.start();
+    }
+
+    fn client(&self, enc: Encoding) -> Client {
+        Client::connect(&self.dir.join("sock"), enc).unwrap()
+    }
+}
+
+impl Drop for Rig {
+    fn drop(&mut self) {
+        if let Some(h) = self.handle.take() {
+            let _ = h.stop();
+        }
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn wait(mut f: impl FnMut() -> bool) {
+    let start = Instant::now();
+    while !f() {
+        assert!(start.elapsed() < Duration::from_secs(5), "timed out");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn status(c: &mut Client) -> Status {
+    match c.request(Req::Status).unwrap() {
+        Reply::Status(s) => s,
+        r => panic!("{r:?}"),
+    }
+}
+
+fn first_run(c: &mut Client) {
+    let p = profile::by_model("id14mk2").unwrap();
+    let conn = Connected { speakers: true, second_speakers: false, headphones: true, mics: vec![("mic1".into(), "Voice".into())] };
+    let desk = firstrun::desk(&p, &conn, HearSelf::OwnMix);
+    c.request(Req::FirstRun { device: None, desk }).unwrap();
+}
+
+/// Headphones on Mix A, and mic 1's send to Mix A as the card holds it.
+fn phones_on_a(card: &SimCard) -> bool {
+    card.state().out_shadow[5] == 0x14
+}
+
+fn mic1_in_a(card: &SimCard) -> bool {
+    card.state().matrix[2] > i16::MIN
+}
+
+fn db(g: f32) -> f32 {
+    20.0 * g.log10()
+}
+
+#[test]
+fn nothing_is_written_before_the_first_run() {
+    let rig = Rig::new("first", SimCard::new());
+    let mut c = rig.client(Encoding::Binary);
+    wait(|| status(&mut c).devices.len() == 1);
+    let s = status(&mut c);
+    assert!(!s.devices[0].first_run_done);
+    let e = c.request(Req::Apply { device: None, op: Op::Mute { input: "mic1".into(), on: true } });
+    assert!(matches!(e, Err(ClientError::Daemon(DaemonError::FirstRunPending))));
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(rig.card.received().iter().all(|r| r.request_type == 0xa1), "only reads before the first run");
+    first_run(&mut c);
+    // Own mix: Mix A on the headphones carries mic 1 and Computer 1–2.
+    wait(|| phones_on_a(&rig.card) && mic1_in_a(&rig.card));
+    assert!(rig.card.gain(0, 0) == 0.0, "the mic stays out of the speakers");
+    assert!(status(&mut c).devices[0].first_run_done);
+}
+
+#[test]
+fn a_change_reaches_the_card_and_undo_takes_it_back() {
+    let rig = Rig::new("apply", SimCard::new());
+    let mut c = rig.client(Encoding::Json);
+    wait(|| status(&mut c).devices.len() == 1);
+    first_run(&mut c);
+    c.request(Req::Apply { device: None, op: Op::MonitorLevel { db: -20.0 } }).unwrap();
+    wait(|| (db(rig.card.gain(0, 10)) + 20.0).abs() < 0.1);
+    c.request(Req::Apply { device: None, op: Op::SendLevel { input: "computer1".into(), mix: "main".into(), db: -10.0 } }).unwrap();
+    wait(|| (db(rig.card.gain(0, 10)) + 30.0).abs() < 0.1);
+    let s = status(&mut c);
+    assert!(s.devices[0].undo.as_deref().unwrap().contains("computer1"));
+    c.request(Req::Undo { device: None }).unwrap();
+    wait(|| (db(rig.card.gain(0, 10)) + 20.0).abs() < 0.1);
+    // The volume was not an undo record and stays.
+    assert_eq!(status(&mut c).devices[0].desk.monitor.level, -20.0);
+    assert!(matches!(c.request(Req::Undo { device: None }), Err(ClientError::Daemon(DaemonError::Nothing(_)))));
+    c.request(Req::Redo { device: None }).unwrap();
+    wait(|| (db(rig.card.gain(0, 10)) + 30.0).abs() < 0.1);
+}
+
+#[test]
+fn bypassing_the_knob_asks_first() {
+    let rig = Rig::new("confirm", SimCard::new());
+    let mut c = rig.client(Encoding::Binary);
+    wait(|| status(&mut c).devices.len() == 1);
+    first_run(&mut c);
+    let op = |confirmed| Op::OutputSource { output: "speakers".into(), source: OutSource::Mix("a".into()), confirmed };
+    let e = c.request(Req::Apply { device: None, op: op(false) });
+    assert!(matches!(e, Err(ClientError::Daemon(DaemonError::Op(ops::OpError::NeedsConfirm { .. })))), "{e:?}");
+    c.request(Req::Apply { device: None, op: op(true) }).unwrap();
+}
+
+#[test]
+fn power_loss_is_noticed_and_the_state_written_again() {
+    let rig = Rig::new("power", SimCard::new());
+    let mut c = rig.client(Encoding::Binary);
+    wait(|| status(&mut c).devices.len() == 1);
+    first_run(&mut c);
+    wait(|| phones_on_a(&rig.card));
+    // Losing power without a new USB address: only the pattern tells.
+    rig.card.lose_power_keep_address();
+    assert!(!phones_on_a(&rig.card));
+    wait(|| phones_on_a(&rig.card) && mic1_in_a(&rig.card));
+}
+
+#[test]
+fn replug_writes_the_saved_state_and_restart_keeps_it() {
+    let mut rig = Rig::new("replug", SimCard::new());
+    let mut c = rig.client(Encoding::Binary);
+    wait(|| status(&mut c).devices.len() == 1);
+    first_run(&mut c);
+    c.request(Req::Apply { device: None, op: Op::Mute { input: "mic1".into(), on: true } }).unwrap();
+    wait(|| !mic1_in_a(&rig.card));
+    rig.card.unplug();
+    wait(|| status(&mut c).devices.is_empty());
+    assert_eq!(status(&mut c).problems, vec![Problem::NotFound]);
+    rig.card.power_cycle();
+    rig.card.plug();
+    wait(|| status(&mut c).devices.len() == 1);
+    // Written again from the saved state: mic still muted, Mix A on phones.
+    wait(|| phones_on_a(&rig.card));
+    assert!(!mic1_in_a(&rig.card));
+    drop(c);
+    rig.restart();
+    let mut c = rig.client(Encoding::Binary);
+    wait(|| status(&mut c).devices.len() == 1);
+    let d = &status(&mut c).devices[0];
+    assert!(d.first_run_done && d.desk.inputs[0].mute);
+}
+
+#[test]
+fn a_hang_stops_the_card_and_says_so() {
+    let rig = Rig::new("hang", SimCard::new());
+    let mut c = rig.client(Encoding::Binary);
+    wait(|| status(&mut c).devices.len() == 1);
+    first_run(&mut c);
+    rig.card.state().hung = Some("test".into());
+    wait(|| matches!(status(&mut c).devices[0].state, CardState::Halted { .. }));
+    let n = rig.card.received().len();
+    let e = c.request(Req::Apply { device: None, op: Op::Mute { input: "mic1".into(), on: true } });
+    assert!(matches!(e, Err(ClientError::Daemon(DaemonError::ReadOnly(_)))));
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(rig.card.received().len(), n, "nothing more is sent");
+}
+
+#[test]
+fn untested_firmware_is_left_alone() {
+    let rig = Rig::new("fw", SimCard::with_firmware(0x0110));
+    let mut c = rig.client(Encoding::Binary);
+    wait(|| status(&mut c).devices.len() == 1);
+    assert!(matches!(status(&mut c).devices[0].state, CardState::ReadOnly { .. }));
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(rig.card.received().is_empty());
+}
+
+#[test]
+fn subscribers_get_status_and_panel_events() {
+    let rig = Rig::new("sub", SimCard::new());
+    let mut c = rig.client(Encoding::Binary);
+    wait(|| status(&mut c).devices.len() == 1);
+    first_run(&mut c);
+    let mut w = rig.client(Encoding::Binary);
+    w.request(Req::Subscribe { meters: true }).unwrap();
+    rig.card.set_input_level(0, -20.0);
+    rig.card.select_knob(crate::sim::KnobRole::Monitor);
+    rig.card.turn_knob(10.0);
+    let (mut meters, mut panel, mut level) = (false, false, false);
+    let start = Instant::now();
+    while !(meters && panel && level) && start.elapsed() < Duration::from_secs(5) {
+        match w.next_event().unwrap() {
+            Event::Meters { meters: m, .. } => meters |= (m.inputs[0] + 20.0).abs() < 0.1,
+            Event::Panel { what, .. } => panel |= what == "speakers volume",
+            Event::Status(s) => level |= s.devices.first().is_some_and(|d| d.desk.monitor.level_origin == Origin::Knob),
+        }
+    }
+    assert!(meters && panel && level, "{meters} {panel} {level}");
+}
+
+#[test]
+fn presets_load_save_and_mark_changes() {
+    let rig = Rig::new("presets", SimCard::new());
+    let mut c = rig.client(Encoding::Binary);
+    wait(|| status(&mut c).devices.len() == 1);
+    first_run(&mut c);
+    c.request(Req::PresetLoad { device: None, name: "Everyday".into() }).unwrap();
+    wait(|| !phones_on_a(&rig.card));
+    assert!(!status(&mut c).devices[0].preset_changed);
+    c.request(Req::Apply { device: None, op: Op::Mute { input: "computer1".into(), on: true } }).unwrap();
+    assert!(status(&mut c).devices[0].preset_changed);
+    c.request(Req::PresetSave { device: None, name: "Quiet".into() }).unwrap();
+    let Reply::Presets(list) = c.request(Req::Presets { device: None }).unwrap() else { panic!() };
+    assert!(list.iter().any(|p| p.name == "Quiet" && !p.builtin));
+    assert!(c.request(Req::PresetSave { device: None, name: "Call".into() }).is_err());
+    let s = status(&mut c);
+    assert_eq!(s.devices[0].preset.as_deref(), Some("Quiet"));
+    assert!(!s.devices[0].preset_changed);
+}
+
+#[test]
+fn an_older_client_protocol_is_refused() {
+    let rig = Rig::new("proto", SimCard::new());
+    let mut s = UnixStream::connect(rig.dir.join("sock")).unwrap();
+    let hello = Hello { protocol: ipc::PROTOCOL + 1, version: "9".into(), encoding: Encoding::Json };
+    ipc::write_frame(&mut s, &serde_json::to_vec(&hello).unwrap()).unwrap();
+    let w: Welcome = serde_json::from_slice(&ipc::read_frame(&mut s).unwrap().unwrap()).unwrap();
+    assert!(w.refused.is_some());
+    assert!(ipc::read_frame(&mut s).unwrap().is_none(), "the daemon hangs up");
+}

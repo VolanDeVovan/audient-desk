@@ -1,0 +1,3 @@
+# audient-desk: the logged-in user may open Audient iD interfaces over USB
+# (control requests to the DFU interface; the audio stays with the kernel).
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="2708", TAG+="uaccess"
