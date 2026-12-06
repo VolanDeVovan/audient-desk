@@ -268,6 +268,8 @@ pub struct Knob<Message> {
     pub unit: String,
     pub big: bool,
     pub on_change: fn(f32) -> Message,
+    /// A wheel notch: a step the daemon resolves from what it knows.
+    pub on_step: fn(f32) -> Message,
 }
 
 #[derive(Default)]
@@ -305,13 +307,7 @@ impl<Message: Clone> canvas::Program<Message> for Knob<Message> {
             Event::Mouse(mouse::Event::WheelScrolled { delta }) => {
                 cursor.position_in(bounds)?;
                 let up = wheel_dir(delta, &mut state.wheel)?;
-                // Below the knob's range a step down would raise the level.
-                if !up && self.db <= KNOB_MIN {
-                    return None;
-                }
-                let base = if self.db <= OFF_DB { KNOB_MIN } else { self.db };
-                let db = (base + if up { 1.0 } else { -1.0 }).clamp(KNOB_MIN, 0.0);
-                Some(Action::publish((self.on_change)(db)).and_capture())
+                Some(Action::publish((self.on_step)(if up { 1.0 } else { -1.0 })).and_capture())
             }
             _ => None,
         }

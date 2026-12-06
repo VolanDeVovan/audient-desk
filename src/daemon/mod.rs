@@ -6,7 +6,7 @@ pub mod bus;
 mod firmware;
 mod pipewire;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
@@ -34,6 +34,8 @@ use crate::transport::Policy;
 use crate::transport::usb::{CardInfo, OpenError};
 use bus::Bus;
 
+/// How long a deferred write may wait before the wait is shown.
+const WAIT_SHOWN: Duration = Duration::from_secs(5);
 const SCAN: Duration = Duration::from_secs(1);
 /// Twelve reads; short enough that a lost power is put right before anyone
 /// notices.
@@ -201,6 +203,11 @@ struct Session {
     unapplied: BTreeSet<(u8, u8, u8)>,
     alsa_watch: bool,
     last_power_check: Instant,
+    /// When the session opened: a deferred write still waiting long after
+    /// is shown as waiting for the kernel's sound card.
+    opened: Instant,
+    /// The long wait for the kernel's sound card has been announced.
+    wait_shown: bool,
     last_neighbours: Instant,
     clock: ClockSeen,
     /// The loaded or saved preset, for the "changed" mark without reading
@@ -218,8 +225,14 @@ struct Session {
     /// A reading was dropped as stale: read again when the writes are out.
     /// The panel flags it held, whose registers are read only on a flag.
     reread_due: Option<Vec<Flag>>,
-    /// Panel flags whose reading has not come in yet.
-    panel_flags: Vec<Flag>,
+    /// The registers of each write handed to the worker and not yet done.
+    inflight: VecDeque<BTreeSet<(u8, u8)>>,
+    /// The panel registers read at connect have not come in: a first run
+    /// now would write over a Mute speakers it has not seen.
+    panel_read_pending: bool,
+    /// The panel read at connect after the first run is out: what it shows
+    /// on was set while another program had the card, and is kept.
+    handover_read: bool,
     standing: crate::access::Standing,
 }
 
@@ -541,6 +554,10 @@ impl Hub {
         if file.desk.monitor.phones_origin == Origin::App {
             file.desk.monitor.phones_origin = Origin::Unknown;
         }
+        // The speaker knob may have moved meanwhile: until the card is read
+        // the saved level is not known to play, and a step must not start
+        // from it.
+        file.desk.monitor.level_origin = Origin::Unknown;
         let mut s = Session {
             id,
             profile: p.clone(),
@@ -557,6 +574,8 @@ impl Hub {
             unapplied: BTreeSet::new(),
             alsa_watch: false,
             last_power_check: Instant::now(),
+            opened: Instant::now(),
+            wait_shown: false,
             last_neighbours: Instant::now(),
             clock: ClockSeen::default(),
             preset: None,
@@ -565,7 +584,9 @@ impl Hub {
             writes_pending: 0,
             power_rewritten: false,
             reread_due: None,
-            panel_flags: Vec::new(),
+            inflight: VecDeque::new(),
+            panel_read_pending: false,
+            handover_read: false,
             standing: standing.clone(),
         };
         s.preset = s.file.preset.as_ref().and_then(|n| find_preset(&self.cfg.store, &p, n));
@@ -590,7 +611,16 @@ impl Hub {
         // speakers, Quieter and the rest read is the panel's or the last
         // program's, which the first run keeps (spec §8.8).
         if policy == Policy::Full && !s.file.first_run_done {
-            let _ = cmd.send(Cmd::ReadPanel { flags: None, check_power: false });
+            let _ = cmd.send(Cmd::ReadPanel { flags: None });
+            s.panel_read_pending = true;
+        }
+        // After it, the state is written again (§6.2), but a mute set on the
+        // panel or by another program meanwhile is kept: quieter wins. Only
+        // what reads on is taken, since the read of these registers is not
+        // known to be truthful.
+        if policy == Policy::Full && s.file.first_run_done {
+            let _ = cmd.send(Cmd::ReadHandover);
+            s.handover_read = true;
         }
         s.cmd = Some(cmd);
         s.worker = Some(worker);
@@ -623,7 +653,15 @@ impl Hub {
                 });
             }
         }
-        if s.write_when_ready && alsa.is_some() {
+        // Subscribers learn of a long wait when it becomes one.
+        let mut shown = false;
+        if s.write_when_ready && !s.wait_shown && s.opened.elapsed() > WAIT_SHOWN {
+            s.wait_shown = true;
+            shown = true;
+        }
+        // Not before the read at connect is in: the write would lift a
+        // mute it is about to keep.
+        if s.write_when_ready && alsa.is_some() && !s.handover_read {
             s.write_when_ready = false;
             self.write_full(inst);
             return true;
@@ -634,7 +672,7 @@ impl Hub {
                 let _ = c.send(Cmd::CheckPower);
             }
         }
-        false
+        shown
     }
 
     fn write_full(&mut self, inst: &str) {
@@ -649,8 +687,10 @@ impl Hub {
         let img = image::build(&s.profile, &s.file.desk);
         let reqs = img.full(s.profile.unit("monitor").map(|u| (u, s.file.desk.monitor.cut)));
         track_unapplied(&mut s.unapplied, &s.profile, &reqs, real);
+        let regs = registers(&reqs);
         if cmd.send(Cmd::Write(reqs)).is_ok() {
             s.writes_pending += 1;
+            s.inflight.push_back(regs);
         }
         s.written = Some(img);
         if neighbours && let Some(pw) = &self.pipewire {
@@ -668,7 +708,8 @@ impl Hub {
         let d = &s.file.desk;
         self.dirty.insert(inst.to_string());
         // Nothing reaches the card before the first run, nor before the
-        // deferred full write that waits for the kernel's controls (§6.4).
+        // deferred full write that waits for the connect read and the
+        // kernel's controls (§6.4).
         if s.write_when_ready || (s.written.is_none() && !s.file.first_run_done) {
             return;
         }
@@ -690,8 +731,10 @@ impl Hub {
         if !reqs.is_empty()
             && let Some(c) = &s.cmd
         {
+            let regs = registers(&reqs);
             if c.send(Cmd::Write(reqs)).is_ok() {
                 s.writes_pending += 1;
+                s.inflight.push_back(regs);
             } else {
                 tracing::error!("{inst}: the USB worker is gone");
                 s.cmd = None;
@@ -712,21 +755,51 @@ impl Hub {
     }
 
     fn report(&mut self, inst: &str, r: Report) {
+        // A panel re-read that met the power-on pattern: the rest may be
+        // the firmware's defaults, so only a press it shows (Mute speakers
+        // or Quieter on) is taken, and written whatever else is queued.
+        if let Report::PowerLossRead { readings, flags } = r {
+            let Some(s) = self.sessions.get_mut(inst) else { return };
+            s.panel_read_pending = false;
+            // The kernel's mixer can make the pattern too: then the card
+            // did not lose power and this is an ordinary reading.
+            if s.changed_outside.is_some() {
+                return self.report(inst, Report::Read { readings, flags });
+            }
+            let before = s.file.desk.clone();
+            let pressed = take_presses(&mut s.file.desk.monitor, &readings, &flags);
+            if s.written.is_some() && !s.power_rewritten {
+                return self.report(inst, Report::PowerLoss(true));
+            }
+            if pressed {
+                self.commit(inst, &before);
+                self.broadcast();
+            }
+            return;
+        }
         let Some(s) = self.sessions.get_mut(inst) else { return };
         match r {
             Report::Wrote { refused, .. } => {
                 s.writes_pending = s.writes_pending.saturating_sub(1);
+                // This write ran after any reading reported before it: a
+                // flag waiting for a re-read whose register it set is
+                // answered, by a value the model holds.
+                // A refused write left the register as it was: its flag
+                // still waits.
+                let mut regs = s.inflight.pop_front().unwrap_or_default();
+                for (r, _) in &refused {
+                    regs.remove(&(r.unit, r.cs));
+                }
+                if let Some(due) = s.reread_due.as_mut() {
+                    due.retain(|f| !regs.contains(&(f.unit, f.cs)));
+                }
                 if s.writes_pending == 0
                     && let Some(flags) = s.reread_due.take()
                     && let Some(c) = &s.cmd
                 {
                     let _ = c.send(Cmd::Reread);
                     if !flags.is_empty() {
-                        // Skipped on the power-on pattern only if that
-                        // brings a rewrite; otherwise the press would be
-                        // lost with its spent flag.
-                        let check_power = s.changed_outside.is_none() && !s.power_rewritten;
-                        let _ = c.send(Cmd::ReadPanel { flags: Some(flags), check_power });
+                        let _ = c.send(Cmd::ReadPanel { flags: Some(flags) });
                     }
                 }
                 for (r, why) in refused {
@@ -734,14 +807,16 @@ impl Hub {
                 }
             }
             Report::Panel(flag) => {
-                s.panel_flags.push(flag);
                 let what = panel_change(&mut s.file.desk, flag);
                 let id = s.id.clone();
                 self.dirty.insert(inst.to_string());
                 self.event(Event::Panel { device: id, what });
                 self.broadcast();
             }
-            Report::Read(readings) => {
+            Report::Read { readings, flags } => {
+                if readings.iter().any(|r| matches!(r, Reading::Cut(_))) {
+                    s.panel_read_pending = false;
+                }
                 let clock_before = clock_status(&s.profile, &s.clock);
                 for r in &readings {
                     match *r {
@@ -759,15 +834,52 @@ impl Hub {
                 let before = s.file.desk.clone();
                 // Taken before a write still queued: read again once the
                 // writes are out, or a knob turn meanwhile would be lost.
-                let flags = std::mem::take(&mut s.panel_flags);
-                if s.writes_pending == 0 {
+                // Before the deferred full write, what reads may be the
+                // power-on defaults (no pattern check before our first
+                // write): it is read again after the write.
+                if s.writes_pending == 0 && !s.write_when_ready {
                     adopt(&s.profile, &mut s.file.desk, &readings, false);
                 } else {
                     // The panel flags behind this reading will not come
                     // again: their registers are read once the writes are
                     // out (spec §6.3).
                     let due = s.reread_due.get_or_insert_with(Vec::new);
-                    due.extend(flags);
+                    due.extend(flags.iter().copied());
+                    // The speaker level reads truthfully and no full write
+                    // carries it: unless a level write of ours is on its
+                    // way, it is what plays, and a step must start from it.
+                    let level = s.profile.reg_opt(&s.profile.file.monitor.level).map(|r| (r.unit, r.cs));
+                    if !s.inflight.iter().any(|b| level.is_some_and(|k| b.contains(&k))) {
+                        let lv: Vec<Reading> = readings.iter().filter(|r| matches!(r, Reading::MonitorLevel(_))).cloned().collect();
+                        adopt(&s.profile, &mut s.file.desk, &lv, false);
+                    } else if flags.iter().any(|f| level == Some((f.unit, f.cs))) {
+                        // The knob turned before our level write went out,
+                        // which then wrote over it. Quieter wins: a turn
+                        // down is written back after it.
+                        let m = &mut s.file.desk.monitor;
+                        for r in &readings {
+                            if let Reading::MonitorLevel(db) = *r
+                                && db < m.level
+                            {
+                                m.level = db;
+                                m.level_origin = Origin::App;
+                            }
+                        }
+                        if s.file.desk != before {
+                            self.commit(inst, &before);
+                            self.broadcast();
+                            return;
+                        }
+                    }
+                    // Quieter wins: Mute speakers or Quieter seen on goes
+                    // into the model and onto the card now, whatever the
+                    // queued writes do to it. At worst a mute the window
+                    // has just lifted comes back, which is quiet and seen.
+                    if take_presses(&mut s.file.desk.monitor, &readings, &flags) {
+                        self.commit(inst, &before);
+                        self.broadcast();
+                        return;
+                    }
                 }
                 if s.file.desk == before {
                     if clock_moved {
@@ -781,6 +893,51 @@ impl Hub {
                         s.written = Some(image::build(&s.profile, &s.file.desk));
                     }
                     self.dirty.insert(inst.to_string());
+                    self.broadcast();
+                }
+            }
+            Report::Handover { readings, power_on } => {
+                s.handover_read = false;
+                let before = s.file.desk.clone();
+                // What plays: a step must start from it (see Read).
+                let level = s.profile.reg_opt(&s.profile.file.monitor.level).map(|r| (r.unit, r.cs));
+                if !s.inflight.iter().any(|b| level.is_some_and(|k| b.contains(&k))) {
+                    let lv: Vec<Reading> = readings.iter().filter(|r| matches!(r, Reading::MonitorLevel(_))).cloned().collect();
+                    adopt(&s.profile, &mut s.file.desk, &lv, false);
+                }
+                // Only what reads on is taken: these registers are not
+                // known to read truthfully. The headphone mute counts too,
+                // as a read its flag would ask for.
+                let all = [Flag { unit: 0x0a, cs: 1, index: 4 }];
+                let mut changed = take_presses(&mut s.file.desk.monitor, &readings, &all);
+                // A deeper Quieter or a lower trim of the second speakers
+                // left by another program is kept: the deeper of the two.
+                // Not from a card that lost power: those are the firmware's
+                // defaults, not anybody's choice.
+                let m = &mut s.file.desk.monitor;
+                for r in readings.iter().filter(|_| !power_on) {
+                    match *r {
+                        Reading::DimDepth(db) if db < m.dim_depth => {
+                            m.dim_depth = db;
+                            changed = true;
+                        }
+                        Reading::AltTrim(db) if db < m.alt_trim => {
+                            m.alt_trim = db;
+                            changed = true;
+                        }
+                        _ => {}
+                    }
+                }
+                if changed || s.file.desk != before {
+                    if s.written.is_some() {
+                        self.commit(inst, &before);
+                    } else {
+                        self.dirty.insert(inst.to_string());
+                    }
+                    self.broadcast();
+                }
+                // The write it held back goes now, not at the next scan.
+                if self.housekeep(inst) {
                     self.broadcast();
                 }
             }
@@ -825,6 +982,8 @@ impl Hub {
                 self.write_full(inst);
             }
             Report::PowerLoss(false) => s.power_rewritten = false,
+            // Turned into one of the others above.
+            Report::PowerLossRead { .. } => {}
             Report::PowerLoss(true) => {}
             Report::Disconnected => {
                 // Until the scan drops it, nothing may pretend to reach it.
@@ -836,6 +995,8 @@ impl Hub {
                 tracing::error!("{inst} stopped responding: {why}");
                 s.state = CardState::Halted { why };
                 s.cmd = None;
+                s.panel_read_pending = false;
+                s.handover_read = false;
                 self.broadcast();
             }
         }
@@ -925,6 +1086,17 @@ impl Hub {
         if !s.file.first_run_done {
             return Err(DaemonError::FirstRunPending);
         }
+        // The saved state is about to be written (after the connect read
+        // and the kernel's controls): a change now would be lost, since
+        // the full write carries no volumes, and Restore would write before
+        // the read it waits for.
+        if s.write_when_ready {
+            return Err(DaemonError::Other(if s.opened.elapsed() > WAIT_SHOWN {
+                "waiting for the kernel's sound card before the saved state is written".into()
+            } else {
+                "the interface is still being read: try again in a moment".into()
+            }));
+        }
         Ok(inst)
     }
 
@@ -953,6 +1125,20 @@ impl Hub {
                 Ok(Reply::Status(self.status()))
             }
             Req::Apply { device, op } => {
+                // Quieter is taken while the saved state waits to be
+                // written: the full write carries the mute bits.
+                let quieter = matches!(op, ops::Op::Cut { on: true } | ops::Op::Dim { on: true } | ops::Op::PhonesMute { on: true });
+                if quieter
+                    && let Ok(inst) = self.pick(&device)
+                    && let Some(s) = self.sessions.get_mut(&inst)
+                    && s.write_when_ready
+                    && s.state == CardState::Ok
+                {
+                    ops::apply(&s.profile, &mut s.file.desk, &op)?;
+                    self.dirty.insert(inst);
+                    self.broadcast();
+                    return Ok(Reply::Done);
+                }
                 let inst = self.writable(&device)?;
                 let real = self.bus.real();
                 let s = self.sessions.get_mut(&inst).unwrap();
@@ -1047,6 +1233,11 @@ impl Hub {
                 }
                 desk.reconcile(&s.profile);
                 crate::desk::ops::clean_names(&mut desk).map_err(|e| DaemonError::Other(e.to_string()))?;
+                // A repeated first run in the wait before the deferred full
+                // write would set the bypass guard from a level not yet read.
+                if s.panel_read_pending || s.write_when_ready {
+                    return Err(DaemonError::Other("the interface is still being read: try again in a moment".into()));
+                }
                 // The monitor section stays as the card has it: the volume
                 // where the knob is, Mute speakers or Quieter if pressed on
                 // the panel (spec §8.8).
@@ -1176,7 +1367,11 @@ fn device_status(s: &Session, graph: Option<&crate::pwnodes::Graph>, pipewire: b
         model: s.profile.model().into(),
         name: s.profile.file.device.name.clone(),
         firmware: profile::firmware_from_bcd(s.info.bcd),
-        state: s.state.clone(),
+        state: if s.write_when_ready && s.state == CardState::Ok && s.opened.elapsed() > WAIT_SHOWN {
+            CardState::ReadOnly { reason: "waiting for the kernel's sound card".into() }
+        } else {
+            s.state.clone()
+        },
         desk: s.file.desk.clone(),
         first_run_done: s.file.first_run_done,
         preset: s.file.preset.clone(),
@@ -1406,6 +1601,38 @@ pub fn connect(enc: Encoding) -> Result<ipc::Client, ipc::ClientError> {
             other => return other,
         }
     }
+}
+
+/// Take Mute speakers and Quieter from readings where they show on and the
+/// model has them off, and the headphone mute from a reading its panel flag
+/// asked for (a periodic one would undo every unmute in the window);
+/// returns whether anything changed.
+fn take_presses(m: &mut crate::desk::MonitorState, readings: &[Reading], flags: &[Flag]) -> bool {
+    let phones_flag = flags.iter().any(|f| f.unit == 0x0a && f.cs == 1);
+    let mut changed = false;
+    for r in readings {
+        match r {
+            Reading::PhonesMute(true) if phones_flag && !m.phones_mute => {
+                m.phones_mute = true;
+                changed = true;
+            }
+            Reading::Cut(true) if !m.cut => {
+                m.cut = true;
+                changed = true;
+            }
+            Reading::Dim(true) if !m.dim => {
+                m.dim = true;
+                changed = true;
+            }
+            _ => {}
+        }
+    }
+    changed
+}
+
+/// The registers a batch of writes sets.
+fn registers(reqs: &[crate::protocol::Request]) -> BTreeSet<(u8, u8)> {
+    reqs.iter().map(|r| (r.unit, r.cs)).collect()
 }
 
 #[cfg(test)]

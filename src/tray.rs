@@ -390,7 +390,7 @@ fn commands(socket: &std::path::Path, rx: Receiver<Cmd>, handle: &ksni::blocking
                         } else {
                             VolumeTarget::Speakers
                         };
-                        match cli::volume(&d.desk, target, &format!("{n:+}")) {
+                        match cli::volume(target, &format!("{n:+}")) {
                             Ok(op) => c.request(Req::Apply { device: device.clone(), op }).map(drop),
                             Err(_) => Ok(()),
                         }

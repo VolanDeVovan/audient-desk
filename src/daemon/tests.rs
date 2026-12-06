@@ -77,7 +77,22 @@ fn first_run(c: &mut Client) {
     let p = profile::by_model("id14mk2").unwrap();
     let conn = Connected { speakers: true, second_speakers: false, headphones: true, mics: vec![("mic1".into(), "Voice".into())] };
     let desk = firstrun::desk(&p, &conn, HearSelf::OwnMix);
-    c.request(Req::FirstRun { device: None, desk }).unwrap();
+    first_run_desk(c, None, desk);
+}
+
+/// A first run as the window sends it, again while the daemon still reads
+/// the panel registers of a card that has just appeared.
+fn first_run_desk(c: &mut Client, device: Option<String>, desk: crate::desk::Desk) {
+    let start = Instant::now();
+    loop {
+        match c.request(Req::FirstRun { device: device.clone(), desk: desk.clone() }) {
+            Ok(_) => return,
+            Err(e) if start.elapsed() < Duration::from_secs(3) && e.to_string().contains("still being read") => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(e) => panic!("first run: {e}"),
+        }
+    }
 }
 
 /// Headphones on Mix A, and mic 1's send to Mix A as the card holds it.
@@ -160,7 +175,6 @@ fn power_loss_is_noticed_and_the_state_written_again() {
     // Losing power without a new USB address: only the pattern tells. The
     // simulated card starts a new request log then.
     rig.card.lose_power_keep_address();
-    let sent_before = 0;
     assert!(!phones_on_a(&rig.card));
     wait(|| phones_on_a(&rig.card) && mic1_in_a(&rig.card));
     // The rewrite leaves both volumes where the power-on put them.
@@ -168,7 +182,7 @@ fn power_loss_is_noticed_and_the_state_written_again() {
         let (unit, cs) = ((r.index >> 8) as u8, (r.value >> 8) as u8);
         r.request_type == 0x21 && ((unit == 0x36 && cs == 0x12) || (unit == 0x0a && cs == 2))
     };
-    assert!(!rig.card.received()[sent_before..].iter().any(volume), "a volume was written after the power loss");
+    assert!(!rig.card.received().iter().any(volume), "a volume was written after the power loss");
     let m = status(&mut c).devices.remove(0).desk.monitor;
     assert_eq!(m.phones, crate::desk::OFF_DB);
 }
@@ -196,6 +210,44 @@ fn replug_writes_the_saved_state_and_restart_keeps_it() {
     wait(|| status(&mut c).devices.len() == 1);
     let d = &status(&mut c).devices[0];
     assert!(d.first_run_done && d.desk.inputs[0].mute);
+}
+
+#[test]
+fn a_mute_set_while_another_program_had_the_card_is_kept() {
+    let rig = Rig::new("handover", SimCard::new());
+    let mut c = rig.client(Encoding::Binary);
+    wait(|| status(&mut c).devices.len() == 1);
+    first_run(&mut c);
+    // The first run's write is out to its last request, the mute restore.
+    wait(|| phones_on_a(&rig.card) && !rig.card.state().monitor_flag(4));
+    std::thread::sleep(Duration::from_millis(100));
+    rig.card.unplug();
+    wait(|| status(&mut c).devices.is_empty());
+    // Pressed while another program had the card; that program took the
+    // flags, so only a read shows the presses.
+    rig.card.select_knob(crate::sim::KnobRole::Monitor);
+    rig.card.press_knob();
+    rig.card.select_knob(crate::sim::KnobRole::Phones);
+    rig.card.press_knob();
+    rig.card.state().flags.clear();
+    rig.card.state().received.clear();
+    rig.card.plug();
+    wait(|| status(&mut c).devices.len() == 1);
+    wait(|| {
+        let m = status(&mut c).devices.remove(0).desk.monitor;
+        m.cut && m.phones_mute
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    let st = rig.card.state();
+    assert!(st.monitor_flag(4) && st.out_mute[4] != 0, "the card stays muted after the state is written again");
+    // The state is written only after the panel is read: never unmuted
+    // in between.
+    let log = &st.received;
+    let reg = |r: &crate::protocol::Setup| ((r.index >> 8) as u8, (r.value >> 8) as u8);
+    // One full write with the mutes kept: Mute speakers set on and back on,
+    // the headphone mute once; not lifted and set again after.
+    let sets = |u, c| log.iter().filter(|r| r.request_type == 0x21 && reg(r) == (u, c)).count();
+    assert_eq!((sets(0x36, 4), sets(0x0a, 1)), (2, 1));
 }
 
 #[test]
@@ -481,7 +533,7 @@ fn two_cards_are_told_apart() {
     let conn = Connected { speakers: true, second_speakers: false, headphones: true, mics: vec![] };
     let desk = firstrun::desk(&p, &conn, HearSelf::OwnMix);
     for id in &ids {
-        c.request(Req::FirstRun { device: Some(id.clone()), desk: desk.clone() }).unwrap();
+        first_run_desk(&mut c, Some(id.clone()), desk.clone());
     }
     let second = ids.iter().find(|id| id.starts_with("port-")).cloned().unwrap_or_else(|| ids[1].clone());
     c.request(Req::Apply { device: Some(second.clone()), op: Op::Mute { input: "mic2".into(), on: true } }).unwrap();
@@ -548,4 +600,286 @@ fn the_first_run_keeps_mute_speakers_whose_flag_was_spent() {
     wait(|| rig.card.state().received.len() > 50);
     std::thread::sleep(Duration::from_millis(300));
     assert!(rig.card.state().monitor_flag(0x04), "the card stays muted");
+}
+
+/// A hub driven by the test, its worker replaced by a channel the test
+/// reads, so that reports come in exactly the order a case needs.
+struct Bench {
+    hub: Hub,
+    inst: String,
+    cmds: Receiver<Cmd>,
+    dir: PathBuf,
+    level: f32,
+}
+
+const CUT: Flag = Flag { unit: 0x36, cs: 4, index: 0 };
+
+impl Bench {
+    fn new(name: &str) -> Bench {
+        let dir = std::env::temp_dir().join(format!("audient-desk-bench-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = Config { socket: dir.join("sock"), store: Store::new(dir.join("config")), neighbours: false, firmware_index: None };
+        let (tx, rx) = channel();
+        let mut hub = Hub::new(cfg, Box::new(SimBus::with(SimCard::new())), tx);
+        hub.scan();
+        let inst = hub.sessions.keys().next().unwrap().clone();
+        // The worker's connect read is not awaited here.
+        hub.sessions.get_mut(&inst).unwrap().panel_read_pending = false;
+        let p = profile::by_model("id14mk2").unwrap();
+        let conn = Connected { speakers: true, second_speakers: false, headphones: true, mics: vec![] };
+        hub.handle(0, Req::FirstRun { device: None, desk: firstrun::desk(&p, &conn, HearSelf::OwnMix) }).unwrap();
+        let s = hub.sessions.get_mut(&inst).unwrap();
+        let _ = s.cmd.take().unwrap().send(Cmd::Stop);
+        s.worker.take().unwrap().join().unwrap();
+        s.writes_pending = 0;
+        s.inflight.clear();
+        let (ctx, cmds) = channel();
+        s.cmd = Some(ctx);
+        drop(rx);
+        Bench { hub, inst, cmds, dir, level: -10.0 }
+    }
+
+    fn report(&mut self, r: Report) {
+        let inst = self.inst.clone();
+        self.hub.report(&inst, r);
+    }
+
+    fn sent(&self) -> Vec<Cmd> {
+        self.cmds.try_iter().collect()
+    }
+
+    fn cut(&self) -> bool {
+        self.hub.sessions[&self.inst].file.desk.monitor.cut
+    }
+
+    fn drag(&mut self) {
+        self.level -= 1.0;
+        let op = Op::MonitorLevel { db: self.level };
+        self.hub.handle(0, Req::Apply { device: None, op }).unwrap();
+        assert!(self.sent().iter().any(|c| matches!(c, Cmd::Write(_))));
+    }
+
+    fn wrote(&mut self) {
+        self.report(Report::Wrote { sent: 1, refused: vec![] });
+    }
+}
+
+impl Drop for Bench {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn panel_reread(cmds: &[Cmd]) -> Option<Vec<Flag>> {
+    cmds.iter().find_map(|c| match c {
+        Cmd::ReadPanel { flags: Some(f), .. } => Some(f.clone()),
+        _ => None,
+    })
+}
+
+#[test]
+fn a_panel_press_behind_a_write_is_read_again() {
+    // Second speakers: a press that is neither quieter nor louder, so it
+    // waits for its re-read (Mute speakers is written at once instead).
+    const ALT: Flag = Flag { unit: 0x36, cs: 0x0c, index: 0 };
+    let alt = |b: &Bench| b.hub.sessions[&b.inst].file.desk.monitor.alt;
+    let mut b = Bench::new("press-behind");
+    b.drag();
+    // The worker reads the flag's register, then reports the flag.
+    b.report(Report::Read { readings: vec![Reading::Alt(true)], flags: vec![ALT] });
+    b.report(Report::Panel(ALT));
+    b.wrote();
+    assert_eq!(panel_reread(&b.sent()), Some(vec![ALT]));
+    // That reading comes in behind the next write too: asked once more.
+    b.drag();
+    b.report(Report::Read { readings: vec![Reading::Alt(true)], flags: vec![ALT] });
+    b.wrote();
+    assert_eq!(panel_reread(&b.sent()), Some(vec![ALT]));
+    b.report(Report::Read { readings: vec![Reading::Alt(true)], flags: vec![ALT] });
+    assert!(alt(&b));
+}
+
+#[test]
+fn a_periodic_reading_behind_a_write_reads_no_panel_register() {
+    let mut b = Bench::new("periodic-behind");
+    b.report(Report::Read { readings: vec![Reading::Cut(true)], flags: vec![CUT] });
+    b.report(Report::Panel(CUT));
+    assert!(b.cut());
+    b.hub.handle(0, Req::Apply { device: None, op: Op::Cut { on: false } }).unwrap();
+    b.report(Report::Read { readings: vec![Reading::MonitorLevel(-30.0)], flags: vec![] });
+    b.wrote();
+    let sent = b.sent();
+    assert!(panel_reread(&sent).is_none(), "{sent:?}");
+    assert!(sent.iter().any(|c| matches!(c, Cmd::Reread)));
+}
+
+#[test]
+fn a_flag_whose_register_we_wrote_since_is_not_read_again() {
+    let mut b = Bench::new("written-since");
+    b.drag();
+    b.report(Report::Read { readings: vec![Reading::Cut(true)], flags: vec![CUT] });
+    b.report(Report::Panel(CUT));
+    // Mute speakers from the window: that write runs after the reading
+    // above, so the card holds it and the model knows it.
+    b.hub.handle(0, Req::Apply { device: None, op: Op::Cut { on: true } }).unwrap();
+    b.wrote();
+    b.wrote();
+    let sent = b.sent();
+    assert!(panel_reread(&sent).is_none(), "{sent:?}");
+}
+
+#[test]
+fn a_press_read_on_the_power_on_pattern_survives_the_rewrite() {
+    let mut b = Bench::new("press-power");
+    assert!(!b.cut());
+    // The worker's order: the periodic check finds the pattern first and
+    // the hub queues the rewrite; the panel re-read comes after it.
+    b.report(Report::PowerLoss(true));
+    assert!(b.sent().iter().any(|c| matches!(c, Cmd::Write(_))));
+    b.report(Report::PowerLossRead { readings: vec![Reading::Cut(true), Reading::Dim(false)], flags: vec![CUT] });
+    assert!(b.cut(), "the press is taken");
+    assert!(
+        b.sent().iter().any(|c| matches!(c, Cmd::Write(w) if w.iter().any(|r| r.unit == 0x36 && r.cs == 4 && r.data == [1]))),
+        "and written after the rewrite"
+    );
+}
+
+#[test]
+fn mute_speakers_seen_on_behind_a_write_is_written_at_once() {
+    let mut b = Bench::new("quieter-wins");
+    b.drag();
+    b.report(Report::Read { readings: vec![Reading::Cut(true)], flags: vec![CUT] });
+    assert!(b.cut());
+    assert!(b.sent().iter().any(|c| matches!(c, Cmd::Write(w) if w.iter().any(|r| r.unit == 0x36 && r.cs == 4 && r.data == [1]))));
+}
+
+#[test]
+fn a_refused_write_does_not_answer_a_flag() {
+    let mut b = Bench::new("refused");
+    const TALKBACK: Flag = Flag { unit: 0x36, cs: 7, index: 0 };
+    b.drag();
+    b.report(Report::Read { readings: vec![Reading::Talkback(true)], flags: vec![TALKBACK] });
+    // The full write lists talkback; the worker refuses the unverified code.
+    b.hub.handle(0, Req::Restore { device: None }).unwrap();
+    let full = b.sent().into_iter().find_map(|c| match c {
+        Cmd::Write(w) => Some(w),
+        _ => None,
+    });
+    let talkback =
+        full.unwrap().into_iter().filter(|r| r.unit == 0x36 && r.cs == 7).map(|r| (r, crate::profile::Refusal::NotVerified)).collect();
+    b.wrote();
+    b.report(Report::Wrote { sent: 1, refused: talkback });
+    assert_eq!(panel_reread(&b.sent()), Some(vec![TALKBACK]));
+}
+
+#[test]
+fn a_first_run_waits_for_the_panel_read_at_connect() {
+    let dir = std::env::temp_dir().join(format!("audient-desk-bench-{}-early", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let cfg = Config { socket: dir.join("sock"), store: Store::new(dir.join("config")), neighbours: false, firmware_index: None };
+    let (tx, _rx) = channel();
+    let mut hub = Hub::new(cfg, Box::new(SimBus::with(SimCard::new())), tx);
+    hub.scan();
+    let p = profile::by_model("id14mk2").unwrap();
+    let conn = Connected { speakers: true, second_speakers: false, headphones: true, mics: vec![] };
+    let r = hub.handle(0, Req::FirstRun { device: None, desk: firstrun::desk(&p, &conn, HearSelf::OwnMix) });
+    assert!(r.is_err(), "{r:?}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_headphone_mute_press_behind_a_write_is_kept() {
+    const PHONES_MUTE: Flag = Flag { unit: 0x0a, cs: 1, index: 4 };
+    let mut b = Bench::new("phones-mute");
+    b.drag();
+    b.report(Report::Read { readings: vec![Reading::PhonesMute(true)], flags: vec![PHONES_MUTE] });
+    assert!(b.hub.sessions[&b.inst].file.desk.monitor.phones_mute);
+    // A periodic reading does not: it would undo an unmute in the window.
+    b.hub.handle(0, Req::Apply { device: None, op: Op::PhonesMute { on: false } }).unwrap();
+    b.report(Report::Read { readings: vec![Reading::PhonesMute(true)], flags: vec![] });
+    assert!(!b.hub.sessions[&b.inst].file.desk.monitor.phones_mute);
+}
+
+#[test]
+fn a_pattern_the_kernels_mixer_made_is_an_ordinary_reading() {
+    const ALT: Flag = Flag { unit: 0x36, cs: 0x0c, index: 0 };
+    let mut b = Bench::new("pattern-outside");
+    b.hub.sessions.get_mut(&b.inst).unwrap().changed_outside = Some("Monitor Mix Playback Volume".into());
+    b.report(Report::PowerLossRead { readings: vec![Reading::Alt(true)], flags: vec![ALT] });
+    assert!(b.hub.sessions[&b.inst].file.desk.monitor.alt, "Second speakers from the panel are taken");
+    assert!(!b.sent().iter().any(|c| matches!(c, Cmd::Write(_))), "and nothing is rewritten");
+}
+
+#[test]
+fn before_the_deferred_full_write_nothing_is_taken_or_dropped() {
+    let mut b = Bench::new("deferred");
+    let s = b.hub.sessions.get_mut(&b.inst).unwrap();
+    s.write_when_ready = true;
+    let depth = s.file.desk.monitor.dim_depth;
+    // A change would be lost: the full write carries no volumes.
+    let e = b.hub.handle(0, Req::Apply { device: None, op: Op::PhonesLevel { db: -40.0 } });
+    assert!(e.unwrap_err().to_string().contains("still being read"));
+    assert!(b.hub.handle(0, Req::Restore { device: None }).is_err());
+    // A reading now may be the power-on defaults: not adopted, but for the
+    // speaker level, which reads truthfully and is what plays.
+    b.report(Report::Read { readings: vec![Reading::DimDepth(depth + 10.0), Reading::MonitorLevel(-60.0)], flags: vec![] });
+    let m = &b.hub.sessions[&b.inst].file.desk.monitor;
+    assert_eq!((m.dim_depth, m.level), (depth, -60.0));
+    // Quieter is taken meanwhile, to ride the full write.
+    b.hub.handle(0, Req::Apply { device: None, op: Op::Cut { on: true } }).unwrap();
+    assert!(b.cut());
+    // The connect read keeps a deeper Quieter, not a shallower one.
+    b.report(Report::Handover { readings: vec![Reading::DimDepth(depth - 10.0), Reading::AltTrim(5.0)], power_on: false });
+    let m = &b.hub.sessions[&b.inst].file.desk.monitor;
+    assert_eq!(m.dim_depth, depth - 10.0);
+    assert!(m.alt_trim <= 0.0);
+}
+
+#[test]
+fn the_connect_read_of_a_card_that_lost_power_keeps_the_saved_depth() {
+    let mut b = Bench::new("handover-power");
+    let s = b.hub.sessions.get_mut(&b.inst).unwrap();
+    s.write_when_ready = true;
+    s.file.desk.monitor.dim_depth = -6.0;
+    s.file.desk.monitor.alt_trim = 3.0;
+    b.report(Report::Handover {
+        readings: vec![Reading::DimDepth(-15.0), Reading::AltTrim(0.0), Reading::MonitorLevel(-128.0)],
+        power_on: true,
+    });
+    let m = &b.hub.sessions[&b.inst].file.desk.monitor;
+    assert_eq!((m.dim_depth, m.alt_trim, m.level), (-6.0, 3.0, -128.0));
+}
+
+#[test]
+fn a_step_is_resolved_from_what_the_daemon_knows_when_it_applies_it() {
+    let mut b = Bench::new("step");
+    // A client's status said -20; the knob was at -60 when the step came.
+    b.report(Report::Read { readings: vec![Reading::MonitorLevel(-60.0)], flags: vec![] });
+    b.hub.handle(0, Req::Apply { device: None, op: crate::cli::volume(crate::cli::VolumeTarget::Speakers, "-1").unwrap() }).unwrap();
+    assert_eq!(b.hub.sessions[&b.inst].file.desk.monitor.level, -61.0);
+}
+
+#[test]
+fn a_first_run_again_waits_for_the_deferred_write() {
+    let mut b = Bench::new("firstrun-wait");
+    b.hub.sessions.get_mut(&b.inst).unwrap().write_when_ready = true;
+    let desk = b.hub.sessions[&b.inst].file.desk.clone();
+    let e = b.hub.handle(0, Req::FirstRun { device: None, desk });
+    assert!(e.unwrap_err().to_string().contains("still being read"));
+}
+
+#[test]
+fn a_knob_turn_down_behind_a_step_is_written_back() {
+    let mut b = Bench::new("knob-behind-step");
+    b.report(Report::Read { readings: vec![Reading::MonitorLevel(-20.0)], flags: vec![] });
+    b.hub.handle(0, Req::Apply { device: None, op: Op::MonitorStep { by: -1.0 } }).unwrap();
+    // The worker's poll before that write read the knob at -60.
+    const LEVEL: Flag = Flag { unit: 0x36, cs: 0x12, index: 0 };
+    b.report(Report::Read { readings: vec![Reading::MonitorLevel(-60.0)], flags: vec![LEVEL] });
+    assert_eq!(b.hub.sessions[&b.inst].file.desk.monitor.level, -60.0);
+    let wrote_back = b.sent().into_iter().any(
+        |c| matches!(c, Cmd::Write(w) if w.iter().any(|r| r.unit == 0x36 && r.cs == 0x12 && r.data == crate::protocol::db_bytes(-60.0))),
+    );
+    assert!(wrote_back);
 }

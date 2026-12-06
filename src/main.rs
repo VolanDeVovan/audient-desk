@@ -368,8 +368,7 @@ fn run_client(cmd: Cmd, device: Option<String>) -> Result<()> {
                 _ => unreachable!("clap takes one or two"),
             };
             let mut c = connect(false)?;
-            let desk = desk_of(&mut c, &device)?;
-            apply(&mut c, device, cli::volume(&desk, t, change)?)?;
+            apply(&mut c, device, cli::volume(t, change)?)?;
         }
         Cmd::Cut { action } => switch(action, "cut", device)?,
         Cmd::Dim { action } => switch(action, "dim", device)?,

@@ -121,6 +121,15 @@ pub enum Op {
         output: String,
         on: bool,
     },
+    // New variants go last: the binary encoding numbers them in order.
+    /// A step of the speaker level from what the daemon knows when it
+    /// applies it, not from a client's copy, which may be behind the knob.
+    MonitorStep {
+        by: f32,
+    },
+    PhonesStep {
+        by: f32,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, thiserror::Error)]
@@ -141,7 +150,7 @@ fn unknown(what: &str, key: &str) -> OpError {
 impl Op {
     /// Volume belongs to the knob: such changes are not undo records.
     pub fn is_volume(&self) -> bool {
-        matches!(self, Op::MonitorLevel { .. } | Op::PhonesLevel { .. })
+        matches!(self, Op::MonitorLevel { .. } | Op::PhonesLevel { .. } | Op::MonitorStep { .. } | Op::PhonesStep { .. })
     }
 
     /// Text for the history list.
@@ -319,6 +328,21 @@ fn apply_inner(p: &Profile, d: &mut Desk, op: &Op) -> Result<(), OpError> {
             d.monitor.phones = level(*db, 0.0);
             d.monitor.phones_origin = Origin::App;
         }
+        Op::MonitorStep { by } => {
+            // Not read since the card opened: the saved level may not be
+            // what plays.
+            let now = if d.monitor.level_origin == Origin::Unknown { OFF_DB } else { d.monitor.level };
+            d.monitor.level = level(step_from(now, *by), 0.0);
+            d.monitor.level_origin = Origin::App;
+        }
+        Op::PhonesStep { by } => {
+            // The card does not report the headphone knob: after a turn the
+            // model's value is stale, and a step from it could jump by tens
+            // of dB.
+            let now = if matches!(d.monitor.phones_origin, Origin::Knob | Origin::Unknown) { OFF_DB } else { d.monitor.phones };
+            d.monitor.phones = level(step_from(now, *by), 0.0);
+            d.monitor.phones_origin = Origin::App;
+        }
         Op::PhonesMute { on } => d.monitor.phones_mute = *on,
         Op::Dim { on } => d.monitor.dim = *on,
         Op::DimDepth { db } => d.monitor.dim_depth = level(*db, 0.0),
@@ -439,4 +463,10 @@ fn validate_source(p: &Profile, kind: OutKind, source: &OutSource) -> Result<(),
         }
     }
     Ok(())
+}
+
+/// A volume step; from below −60 dB a step up starts at −60 dB.
+pub fn step_from(now: f32, by: f32) -> f32 {
+    // Below −60 dB (−126 after a power-on reads so) a step up starts there.
+    if now < -60.0 && by > 0.0 { -60.0 } else { (now + by).clamp(OFF_DB, 0.0) }
 }

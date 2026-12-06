@@ -88,6 +88,8 @@ pub enum Message {
     Master(usize, f32),
     Speakers(f32),
     Phones(f32),
+    SpeakersStep(f32),
+    PhonesStep(f32),
     /// Clear held clip lights: bus meters or input meters, by row.
     ClearClips(bool, Vec<usize>),
     Tick,
@@ -386,6 +388,8 @@ impl App {
             Message::Master(k, db) => return self.apply(Op::Master { mix: self.mix_key(k), db }),
             Message::Speakers(db) => return self.apply(Op::MonitorLevel { db }),
             Message::Phones(db) => return self.apply(Op::PhonesLevel { db }),
+            Message::SpeakersStep(by) => return self.apply(Op::MonitorStep { by }),
+            Message::PhonesStep(by) => return self.apply(Op::PhonesStep { by }),
             Message::Done(Ok(())) => {}
             Message::Done(Err(e)) => {
                 // A failed check answers here, not with Checked.

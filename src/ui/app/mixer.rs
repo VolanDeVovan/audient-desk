@@ -288,16 +288,30 @@ impl App {
         let phones_knob = if phones_known {
             // Set here and never read back (spec §8.3): marked.
             let unit = if m.phones_origin == crate::desk::Origin::App { "dB · set here" } else { "dB" };
-            Knob { db: m.phones, label: fmt_level(m.phones), unit: unit.into(), big: false, on_change: Message::Phones }
+            Knob {
+                db: m.phones,
+                label: fmt_level(m.phones),
+                unit: unit.into(),
+                big: false,
+                on_change: Message::Phones,
+                on_step: Message::PhonesStep,
+            }
         } else {
             let why = if m.phones_origin == crate::desk::Origin::Knob { "set on the interface" } else { "not known" };
-            Knob { db: OFF_DB, label: "?".into(), unit: why.into(), big: false, on_change: Message::Phones }
+            Knob { db: OFF_DB, label: "?".into(), unit: why.into(), big: false, on_change: Message::Phones, on_step: Message::PhonesStep }
         };
         let knobs = row![
             column![
-                canvas(Knob { db: m.level, label: spk_label, unit: spk_unit.into(), big: true, on_change: Message::Speakers })
-                    .width(130)
-                    .height(130),
+                canvas(Knob {
+                    db: m.level,
+                    label: spk_label,
+                    unit: spk_unit.into(),
+                    big: true,
+                    on_change: Message::Speakers,
+                    on_step: Message::SpeakersStep
+                })
+                .width(130)
+                .height(130),
                 text("Speakers").size(13),
                 knob_badge(m.knob_last.as_deref() == Some("speakers")),
             ]

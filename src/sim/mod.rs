@@ -73,7 +73,7 @@ pub struct State {
     pub sys_param2: u8,
     pub fkey: i16,
     pub optical: u8,
-    flags: BTreeSet<Key>,
+    pub(crate) flags: BTreeSet<Key>,
 
     // The panel.
     pub knob_role: KnobRole,
@@ -162,7 +162,7 @@ impl State {
         self.monitor[mon_param(cs).unwrap() as usize] != 0
     }
 
-    fn store_set(&mut self, key: Key, notify: bool) {
+    pub(crate) fn store_set(&mut self, key: Key, notify: bool) {
         if notify {
             self.flags.insert(key);
         }

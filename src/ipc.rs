@@ -15,7 +15,7 @@ use crate::desk::ops::{Op, OpError};
 use crate::device::Meters;
 
 /// Bumped on any change to the messages below.
-pub const PROTOCOL: u32 = 1;
+pub const PROTOCOL: u32 = 2;
 
 /// How long a request waits for its reply.
 pub const REPLY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
