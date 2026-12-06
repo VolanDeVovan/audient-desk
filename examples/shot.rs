@@ -1,6 +1,6 @@
 //! Render the mixer window to a PNG without a display: the daemon runs on
 //! a simulated card in-process.
-//! `cargo run --example shot -- out.png [mixer|matrix|inputs|device]`.
+//! `cargo run --example shot -- out.png [mixer|matrix|inputs|device|presets|firstrun1..4]`.
 
 use std::time::Duration;
 
@@ -39,7 +39,10 @@ fn main() -> anyhow::Result<()> {
         headphones: true,
         mics: vec![("mic1".into(), "MV7".into()), ("mic2".into(), "Mic 2".into())],
     };
-    c.request(Req::FirstRun { device: None, desk: firstrun::desk(&p, &conn, HearSelf::OwnMix) })?;
+    let first = page.starts_with("firstrun");
+    if !first {
+        c.request(Req::FirstRun { device: None, desk: firstrun::desk(&p, &conn, HearSelf::OwnMix) })?;
+    }
     for op in [
         Op::MonitorLevel { db: -24.0 },
         Op::PhonesLevel { db: -18.0 },
@@ -50,8 +53,12 @@ fn main() -> anyhow::Result<()> {
         Op::RenamePair { pair: "computer34".into(), name: "Game".into() },
         Op::RenamePair { pair: "computer56".into(), name: "Chat".into() },
     ] {
-        c.request(Req::Apply { device: None, op })?;
+        if !first {
+            c.request(Req::Apply { device: None, op })?;
+        }
     }
+    c.request(Req::PresetSave { device: None, name: "Streaming".into() })?;
+    let Reply::Presets(presets) = c.request(Req::Presets { device: None })? else { anyhow::bail!("no presets") };
     let mut w = Client::connect(&dir.join("sock"), Encoding::Binary)?;
     let Reply::Status(status) = w.request(Req::Subscribe { meters: true })? else { anyhow::bail!("no status") };
     let meters = loop {
@@ -61,6 +68,7 @@ fn main() -> anyhow::Result<()> {
     };
     let mut app = App::preview(status, Some(meters));
     app.select_mix(1);
+    app.set_presets(presets);
     app.show(&page);
     let mut sim = iced_test::simulator::Simulator::with_size(iced::Settings::default(), (1200.0, 760.0), app.view());
     let shot = sim.snapshot(&App::theme())?;

@@ -23,6 +23,9 @@ pub struct DeviceFile {
     #[serde(default)]
     pub preset: Option<String>,
     pub desk: Desk,
+    /// The desk the first run wrote: what Reset returns to (spec §8.5).
+    #[serde(default)]
+    pub first_run_desk: Option<Desk>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -219,7 +222,14 @@ mod tests {
             &Op::OutputSource { output: "phones".into(), source: crate::desk::OutSource::Split("a".into(), "b".into()), confirmed: true },
         )
         .unwrap();
-        let f = DeviceFile { schema: SCHEMA, model: p.model().into(), first_run_done: true, preset: Some("Call".into()), desk };
+        let f = DeviceFile {
+            schema: SCHEMA,
+            model: p.model().into(),
+            first_run_done: true,
+            preset: Some("Call".into()),
+            desk,
+            first_run_desk: None,
+        };
         s.save_device(&p, "default", &f).unwrap();
         let l = s.load_device(&p, "default");
         assert_eq!(l.value.unwrap(), f);
@@ -249,7 +259,14 @@ mod tests {
     fn newer_schema_is_not_trusted() {
         let p = by_model("id14mk2").unwrap();
         let s = Store::new(tmp("schema"));
-        let f = DeviceFile { schema: SCHEMA + 1, model: "id14mk2".into(), first_run_done: true, preset: None, desk: Desk::factory(&p) };
+        let f = DeviceFile {
+            schema: SCHEMA + 1,
+            model: "id14mk2".into(),
+            first_run_done: true,
+            preset: None,
+            desk: Desk::factory(&p),
+            first_run_desk: None,
+        };
         save(&s.device_path("id14mk2", "x"), &f).unwrap();
         assert!(s.load_device(&p, "x").value.is_none());
         let _ = std::fs::remove_dir_all(s.root());

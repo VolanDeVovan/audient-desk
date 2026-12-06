@@ -14,11 +14,17 @@ use super::widgets::{self, BG, DIM, Fader, Knob, LINE, MeterBar, PANEL, TEXT};
 use crate::desk::ops::{Op, OpError, fmt_pan};
 use crate::desk::{Desk, Listen, OFF_DB, OutSource};
 use crate::device::Meters;
-use crate::ipc::{CardState, Client, DaemonError, DeviceStatus, Encoding, Event, Problem, Req, Status};
+use crate::ipc::{CardState, Client, DaemonError, DeviceStatus, Encoding, Event, PresetInfo, Problem, Reply, Req, Status};
 use crate::profile::{self, Profile};
+use crate::ui::driver;
 
+mod device;
+mod inputs;
 mod matrix;
 mod mixer;
+mod sheets;
+
+use sheets::{Wizard, WizardMsg};
 
 const HOLD: Duration = Duration::from_secs(2);
 
@@ -35,6 +41,21 @@ pub enum Incoming {
     Meters(Meters),
     Panel(String),
     Lost(String),
+    /// The running driver speaks an older protocol; its version.
+    Older(String),
+}
+
+/// Keys that work outside text fields (spec §8.6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Hotkey {
+    Undo,
+    Redo,
+    Revert,
+    Save,
+    EditMix(usize),
+    Dim,
+    Cut,
+    Alt,
 }
 
 #[derive(Debug, Clone)]
@@ -54,6 +75,9 @@ pub enum Message {
     /// Typing a pan in the Matrix: input, mix, text (`L30`, `C`, `R100`).
     PanTyping(String, usize, String),
     PanDone,
+    /// Renaming an input or pair: key, is a pair, text.
+    Rename(String, bool, String),
+    RenameDone(bool),
     Menu(Option<String>),
     /// Open or fold a strip group (Digital 1–8 starts folded).
     Fold(&'static str),
@@ -66,6 +90,41 @@ pub enum Message {
     /// Clear held clip lights: bus meters or input meters, by row.
     ClearClips(bool, Vec<usize>),
     Tick,
+    Presets(Vec<PresetInfo>),
+    SaveAsName(String),
+    PresetSaveAs,
+    /// Load a preset; `true` once the user confirmed an output that
+    /// bypasses the knob.
+    PresetLoad(String, bool),
+    /// The preset being loaded sets this output to bypass the knob.
+    PresetConfirm(String),
+    PresetDelete(String),
+    PresetExport(String),
+    PresetImport,
+    SaveExport(String, String),
+    ImportText(String),
+    /// Reset; `false` asks first.
+    Reset(bool),
+    CancelSheet,
+    Unit(driver::Unit),
+    StartAtLogin(bool),
+    RestartDriver,
+    RestartPipeWire,
+    ShowLog,
+    Log(String),
+    CloseLog,
+    Wizard(WizardMsg),
+    MetersOnly,
+    GoUpdate,
+    PresetSave,
+    PresetRevert,
+    SaveAsOpen(bool),
+    Key(Hotkey),
+    Restore,
+    Accept,
+    Copy(String),
+    /// Ask the process with this pid to quit (BiD holding the card).
+    QuitProcess(u32),
 }
 
 pub struct App {
@@ -76,6 +135,19 @@ pub struct App {
     tab: Tab,
     typing: Option<(String, usize, String)>,
     typing_pan: Option<(String, usize, String)>,
+    renaming: Option<(String, String)>,
+    presets: Vec<PresetInfo>,
+    save_as: String,
+    /// The preset waiting for confirmation, and the output it concerns.
+    confirm_preset: Option<(String, String)>,
+    confirm_reset: bool,
+    pending_preset: Option<String>,
+    wizard: Option<Wizard>,
+    older: Option<String>,
+    meters_only: bool,
+    save_as_open: bool,
+    unit: Option<driver::Unit>,
+    log: Option<String>,
     menu: Option<String>,
     open_groups: Vec<&'static str>,
     matrix: bool,
@@ -110,6 +182,18 @@ impl App {
             tab: Tab::Mixer,
             typing: None,
             typing_pan: None,
+            renaming: None,
+            presets: Vec::new(),
+            save_as: String::new(),
+            confirm_preset: None,
+            confirm_reset: false,
+            pending_preset: None,
+            wizard: None,
+            older: None,
+            meters_only: false,
+            save_as_open: false,
+            unit: None,
+            log: None,
             menu: None,
             open_groups: vec!["Mics", "Computer"],
             matrix: false,
@@ -136,6 +220,10 @@ impl App {
         app
     }
 
+    pub fn set_presets(&mut self, v: Vec<PresetInfo>) {
+        self.presets = v;
+    }
+
     pub fn select_mix(&mut self, k: usize) {
         self.editing = k;
     }
@@ -144,6 +232,16 @@ impl App {
     /// `device`.
     pub fn show(&mut self, page: &str) {
         self.matrix = page == "matrix";
+        if page == "presets" {
+            self.menu = Some("preset".into());
+        }
+        if let Some(step) = page.strip_prefix("firstrun").and_then(|s| s.parse().ok())
+            && let Some(w) = &mut self.wizard
+        {
+            w.step = step;
+            w.mics[0].1 = true;
+            w.mics[0].2 = "MV7".into();
+        }
         self.tab = match page {
             "inputs" => Tab::Inputs,
             "device" => Tab::Device,
@@ -172,11 +270,16 @@ impl App {
     fn subscription(&self) -> Subscription<Message> {
         Subscription::batch([
             Subscription::run(daemon_events).map(Message::Daemon),
+            iced::event::listen_with(hotkey).map(Message::Key),
             iced::time::every(Duration::from_millis(100)).map(|_| Message::Tick),
         ])
     }
 
     fn send(&self, req: Req) -> Task<Message> {
+        self.send_then(req, |_| Message::Done(Ok(())))
+    }
+
+    fn send_then(&self, req: Req, ok: impl Fn(Reply) -> Message + Send + 'static) -> Task<Message> {
         let requests = self.requests.clone();
         let op = match &req {
             Req::Apply { op, .. } => Some(op.clone()),
@@ -193,20 +296,28 @@ impl App {
                     if matches!(r, Err(crate::ipc::ClientError::Io(_) | crate::ipc::ClientError::NotRunning)) {
                         *guard = None;
                     }
-                    r.map(|_| ())
+                    r
                 })
                 .await
                 .map_err(|e| crate::ipc::ClientError::Io(std::io::Error::other(e)))
                 .and_then(|r| r)
             },
             move |r| match r {
-                Ok(()) => Message::Done(Ok(())),
-                Err(crate::ipc::ClientError::Daemon(DaemonError::Op(OpError::NeedsConfirm { lowers_master_to, .. }))) => {
-                    Message::NeedsConfirm(op.clone().unwrap(), lowers_master_to)
-                }
+                Ok(reply) => ok(reply),
+                Err(crate::ipc::ClientError::Daemon(DaemonError::Op(OpError::NeedsConfirm { output, lowers_master_to }))) => match &op {
+                    Some(op) => Message::NeedsConfirm(op.clone(), lowers_master_to),
+                    None => Message::PresetConfirm(output),
+                },
                 Err(e) => Message::Done(Err(e.to_string())),
             },
         )
+    }
+
+    fn fetch_presets(&self) -> Task<Message> {
+        self.send_then(Req::Presets { device: None }, |r| match r {
+            Reply::Presets(v) => Message::Presets(v),
+            _ => Message::Done(Ok(())),
+        })
     }
 
     fn apply(&self, op: Op) -> Task<Message> {
@@ -224,7 +335,15 @@ impl App {
                 }
                 if let Some(d) = s.devices.first() {
                     self.editing = self.editing.min(d.desk.mixes.len().saturating_sub(1));
+                    if d.first_run_done {
+                        self.wizard = None;
+                    } else if self.wizard.is_none()
+                        && let Some(p) = &self.profile
+                    {
+                        self.wizard = Some(Wizard::new(p));
+                    }
                 }
+                self.older = None;
                 self.status = Some(s);
             }
             Message::Daemon(Incoming::Meters(m)) => {
@@ -239,6 +358,11 @@ impl App {
             Message::Daemon(Incoming::Lost(why)) => {
                 self.lost = Some(why);
                 self.meters = None;
+            }
+            Message::Daemon(Incoming::Older(v)) => {
+                self.lost = Some(format!("the driver is version {v}"));
+                self.older = Some(v);
+                self.status = None;
             }
             Message::Apply(op) => return self.apply(op),
             Message::Fader(input, mix, db) => return self.apply(Op::SendLevel { input, mix: self.mix_key(mix), db }),
@@ -256,7 +380,130 @@ impl App {
                 }
             }
             Message::Edit(k) => self.editing = k,
-            Message::Tab(t) => self.tab = t,
+            Message::Tab(t) => {
+                self.tab = t;
+                if t == Tab::Device {
+                    return Task::batch([self.fetch_presets(), fetch_unit()]);
+                }
+            }
+            Message::Presets(v) => self.presets = v,
+            Message::SaveAsName(t) => self.save_as = t,
+            Message::PresetSaveAs => {
+                let name = self.save_as.trim().to_string();
+                if !name.is_empty() {
+                    self.save_as.clear();
+                    self.save_as_open = false;
+                    return self.send(Req::PresetSave { device: None, name }).chain(self.fetch_presets());
+                }
+            }
+            Message::PresetLoad(name, confirmed) => {
+                self.confirm_preset = None;
+                self.pending_preset = Some(name.clone());
+                return self.send(Req::PresetLoad { device: None, name, confirmed });
+            }
+            Message::PresetConfirm(output) => {
+                if let Some(name) = self.pending_preset.take() {
+                    self.confirm_preset = Some((name, output));
+                }
+            }
+            Message::PresetDelete(name) => return self.send(Req::PresetDelete { device: None, name }).chain(self.fetch_presets()),
+            Message::PresetExport(name) => {
+                return self.send_then(Req::PresetExport { device: None, name: name.clone() }, move |r| match r {
+                    Reply::Text(t) => Message::SaveExport(name.clone(), t),
+                    _ => Message::Done(Ok(())),
+                });
+            }
+            Message::PresetImport => {
+                return Task::perform(
+                    async {
+                        let f = rfd::AsyncFileDialog::new().add_filter("Preset", &["toml"]).pick_file().await?;
+                        Some(String::from_utf8_lossy(&f.read().await).into_owned())
+                    },
+                    |t| t.map_or(Message::Done(Ok(())), Message::ImportText),
+                );
+            }
+            Message::Reset(false) => self.confirm_reset = true,
+            Message::Reset(true) => {
+                self.confirm_reset = false;
+                return self.send(Req::Reset { device: None });
+            }
+            Message::CancelSheet => {
+                self.confirm_reset = false;
+                self.confirm_preset = None;
+            }
+            Message::Unit(u) => self.unit = Some(u),
+            Message::StartAtLogin(on) => {
+                return Task::perform(
+                    async move { tokio::task::spawn_blocking(move || driver::set_enabled(on)).await.unwrap_or_else(|e| Err(e.to_string())) },
+                    Message::Done,
+                )
+                .chain(fetch_unit());
+            }
+            Message::RestartDriver => {
+                let u = self.unit.clone().unwrap_or_default();
+                return Task::perform(
+                    async move { tokio::task::spawn_blocking(move || driver::restart(&u)).await.unwrap_or_else(|e| Err(e.to_string())) },
+                    Message::Done,
+                )
+                .chain(fetch_unit());
+            }
+            Message::RestartPipeWire => return self.send(Req::RestartPipeWire),
+            Message::ShowLog => {
+                let u = self.unit.clone().unwrap_or_default();
+                return Task::perform(
+                    async move { tokio::task::spawn_blocking(move || driver::log(&u)).await.unwrap_or_default() },
+                    Message::Log,
+                );
+            }
+            Message::SaveExport(name, toml) => {
+                return Task::perform(
+                    async move {
+                        let Some(f) = rfd::AsyncFileDialog::new().set_file_name(format!("{name}.toml")).save_file().await else {
+                            return Ok(());
+                        };
+                        f.write(toml.as_bytes()).await.map_err(|e| e.to_string())
+                    },
+                    Message::Done,
+                );
+            }
+            Message::ImportText(toml) => return self.send(Req::PresetImport { device: None, toml }).chain(self.fetch_presets()),
+            Message::Log(t) => self.log = Some(t),
+            Message::CloseLog => self.log = None,
+            Message::Wizard(m) => return self.wizard_update(m),
+            Message::MetersOnly => self.meters_only = true,
+            Message::GoUpdate => {
+                self.meters_only = true;
+                self.tab = Tab::Device;
+            }
+            Message::PresetSave => {
+                self.menu = None;
+                if let Some(name) = self.device().and_then(|d| d.preset.clone()) {
+                    return self.send(Req::PresetSave { device: None, name }).chain(self.fetch_presets());
+                }
+            }
+            Message::PresetRevert => {
+                self.menu = None;
+                if let Some(name) = self.device().and_then(|d| d.preset.clone()) {
+                    return self.update(Message::PresetLoad(name, false));
+                }
+            }
+            Message::SaveAsOpen(on) => {
+                self.menu = None;
+                self.save_as_open = on;
+            }
+            Message::Key(k) => return self.hotkey(k),
+            Message::Restore => return self.send(Req::Restore { device: None }),
+            Message::Accept => return self.send(Req::Accept { device: None }),
+            Message::Copy(t) => return iced::clipboard::write(t),
+            Message::QuitProcess(pid) => {
+                let r = rustix::process::Pid::from_raw(pid as i32)
+                    .ok_or_else(|| "bad pid".to_string())
+                    .and_then(|p| rustix::process::kill_process(p, rustix::process::Signal::TERM).map_err(|e| e.to_string()));
+                if let Err(e) = r {
+                    self.error = Some((format!("could not quit process {pid}: {e}"), Instant::now()));
+                }
+                return self.send(Req::Rescan);
+            }
             Message::Undo => return self.send(Req::Undo { device: None }),
             Message::Redo => return self.send(Req::Redo { device: None }),
             Message::Rescan => return self.send(Req::Rescan),
@@ -287,7 +534,21 @@ impl App {
                     }
                 }
             }
-            Message::Menu(m) => self.menu = if self.menu == m { None } else { m },
+            Message::Rename(key, _, t) => self.renaming = Some((key, t)),
+            Message::RenameDone(pair) => {
+                if let Some((key, name)) = self.renaming.take() {
+                    let name = name.trim().to_string();
+                    if !name.is_empty() {
+                        return self.apply(if pair { Op::RenamePair { pair: key, name } } else { Op::RenameInput { input: key, name } });
+                    }
+                }
+            }
+            Message::Menu(m) => {
+                self.menu = if self.menu == m { None } else { m };
+                if self.menu.as_deref() == Some("preset") {
+                    return self.fetch_presets();
+                }
+            }
             Message::Matrix(on) => self.matrix = on,
             Message::Fold(g) => {
                 if let Some(i) = self.open_groups.iter().position(|x| *x == g) {
@@ -317,6 +578,29 @@ impl App {
         Task::none()
     }
 
+    fn hotkey(&mut self, k: Hotkey) -> Task<Message> {
+        // Nothing reaches the mixer under a sheet.
+        if self.sheet().is_some() {
+            return Task::none();
+        }
+        let Some(d) = self.device() else { return Task::none() };
+        let m = d.desk.monitor.clone();
+        let mixes = d.desk.mixes.len();
+        let own = d.preset.as_ref().is_some_and(|n| !crate::desk::preset::BUILTIN.contains(&n.as_str()));
+        match k {
+            Hotkey::Undo => self.update(Message::Undo),
+            Hotkey::Redo => self.update(Message::Redo),
+            Hotkey::Revert => self.update(Message::PresetRevert),
+            Hotkey::Save if own => self.update(Message::PresetSave),
+            Hotkey::Save => self.update(Message::SaveAsOpen(true)),
+            Hotkey::EditMix(i) if i < mixes => self.update(Message::Edit(i)),
+            Hotkey::EditMix(_) => Task::none(),
+            Hotkey::Dim => self.apply(Op::Dim { on: !m.dim }),
+            Hotkey::Cut => self.apply(Op::Cut { on: !m.cut }),
+            Hotkey::Alt => self.apply(Op::Alt { on: !m.alt }),
+        }
+    }
+
     fn mix_key(&self, k: usize) -> String {
         self.device().and_then(|d| d.desk.mixes.get(k)).map(|m| m.key.clone()).unwrap_or_default()
     }
@@ -328,7 +612,8 @@ impl App {
             (Some(d), Some(p)) => {
                 let page = match self.tab {
                     Tab::Mixer => self.mixer(p, d),
-                    Tab::Inputs | Tab::Device => center(text("This page is part of the next step.").color(DIM)).into(),
+                    Tab::Inputs => self.inputs_page(p, d),
+                    Tab::Device => self.device_page(p, d),
                 };
                 // Outputs and Volume stay on every page (spec §8.1).
                 row![page, self.right(p, d)].height(Length::Fill).into()
@@ -338,6 +623,18 @@ impl App {
         let main = column![self.header(), body, self.status_bar()];
         let base = container(main).style(|_| bg(BG)).width(Length::Fill).height(Length::Fill);
         let mut layers = stack![base];
+        if self.menu.as_deref() == Some("preset")
+            && let Some(d) = self.device()
+        {
+            layers =
+                layers.push(mouse_area(container(Space::new()).width(Length::Fill).height(Length::Fill)).on_press(Message::Menu(None)));
+            layers = layers.push(container(self.preset_menu(d)).align_right(Length::Fill).padding(iced::Padding {
+                top: 40.0,
+                right: 80.0,
+                bottom: 0.0,
+                left: 0.0,
+            }));
+        }
         if let Some(sheet) = self.sheet() {
             layers = layers.push(opaque(center(sheet).style(|_| bg(Color { a: 0.6, ..Color::BLACK }))));
         }
@@ -351,7 +648,11 @@ impl App {
         };
         let preset = self.device().map(|d| {
             let n = d.preset.clone().unwrap_or_else(|| "—".into());
-            if d.preset_changed { format!("{n} · changed") } else { n }
+            let mut r = row![text("Preset").color(DIM).size(13), text(n).size(13)].spacing(8).align_y(Alignment::Center);
+            if d.preset_changed {
+                r = r.push(text("●").size(9).color(widgets::AMBER));
+            }
+            button(r.push(text("▾").size(11).color(DIM))).style(|_, _| flat(TEXT)).on_press(Message::Menu(Some("preset".into())))
         });
         let undo = button(text("↶").size(16))
             .style(|_, _| flat(TEXT))
@@ -359,29 +660,42 @@ impl App {
         let redo = button(text("↷").size(16))
             .style(|_, _| flat(TEXT))
             .on_press_maybe(self.device().and_then(|d| d.redo.as_ref()).map(|_| Message::Redo));
-        container(
-            row![
-                text(name).size(15),
-                Space::new().width(24),
-                tab(Tab::Mixer, "Mixer"),
-                tab(Tab::Inputs, "Inputs"),
-                tab(Tab::Device, "Device"),
-                Space::new().width(Length::Fill),
-                text("Preset").color(DIM).size(13),
-                text(preset.unwrap_or_default()).size(13),
-                Space::new().width(16),
-                undo,
-                redo,
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center),
-        )
-        .padding([6, 12])
-        .style(|_| panel_style(PANEL))
-        .into()
+        let mut bar = row![
+            text(name).size(15),
+            Space::new().width(24),
+            tab(Tab::Mixer, "Mixer"),
+            tab(Tab::Inputs, "Inputs"),
+            tab(Tab::Device, "Device"),
+            Space::new().width(Length::Fill),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+        if let Some(p) = preset {
+            bar = bar.push(p);
+        }
+        container(bar.push(Space::new().width(16)).push(undo).push(redo)).padding([6, 12]).style(|_| panel_style(PANEL)).into()
     }
 
     fn status_bar(&self) -> Element<'_, Message> {
+        // Changed outside takes the status bar's place (spec §8.9).
+        if let Some(d) = self.device()
+            && let Some(what) = &d.changed_outside
+        {
+            return container(
+                row![
+                    text("●").color(widgets::AMBER).size(10),
+                    text(format!("Changed outside audient-desk: {what}")).size(12),
+                    Space::new().width(Length::Fill),
+                    button(text("Restore").size(12)).padding([2, 10]).on_press(Message::Restore),
+                    button(text("Accept").size(12)).padding([2, 10]).on_press(Message::Accept),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            )
+            .padding([5, 12])
+            .style(|_| panel_style(PANEL))
+            .into();
+        }
         let (dot, left) = match (&self.lost, self.device()) {
             (Some(why), _) => (widgets::RED, format!("Driver not reachable: {why}")),
             (None, Some(d)) => match &d.state {
@@ -427,6 +741,16 @@ impl App {
 
     fn no_device(&self) -> Element<'_, Message> {
         let problems = self.status.as_ref().map(|s| s.problems.clone()).unwrap_or_default();
+        let mut action = button(text("Scan again")).on_press(Message::Rescan);
+        match problems.first() {
+            Some(Problem::NoAccess { .. }) => {
+                action = button(text("Copy command")).on_press(Message::Copy("sudo audient-desk udev install".into()));
+            }
+            Some(Problem::UsedBy { process, pid, .. }) => {
+                action = button(text(format!("Quit {process}"))).on_press(Message::QuitProcess(*pid));
+            }
+            _ => {}
+        }
         let (title, what) = match problems.first() {
             None if self.lost.is_some() => {
                 ("Driver is not running".to_string(), "Start it with `systemctl --user start audient-desk`.".to_string())
@@ -440,16 +764,51 @@ impl App {
             }
             Some(Problem::InVirtualMachine { .. }) => ("Interface is in a virtual machine".into(), "Give it back to this computer.".into()),
         };
-        center(
-            column![text(title).size(20), text(what).color(DIM), button(text("Scan again")).on_press(Message::Rescan)]
-                .spacing(12)
-                .align_x(Alignment::Center),
-        )
-        .into()
+        center(column![text(title).size(20), text(what).color(DIM), action].spacing(12).align_x(Alignment::Center)).into()
     }
 
     fn sheet(&self) -> Option<Element<'_, Message>> {
+        if let Some(log) = &self.log {
+            return Some(device::sheet_log(log));
+        }
+        if let Some(s) = self.older_sheet() {
+            return Some(s);
+        }
         let d = self.device()?;
+        if let Some(s) = self.problem_sheet(d) {
+            return Some(s);
+        }
+        // The first run waits for a card audient-desk may write to.
+        if !d.first_run_done
+            && d.state == CardState::Ok
+            && let (Some(p), Some(w)) = (&self.profile, &self.wizard)
+        {
+            return Some(self.wizard_sheet(p, d, w));
+        }
+        if self.save_as_open {
+            return Some(self.save_as_sheet());
+        }
+        if self.confirm_reset {
+            return Some(card(column![
+                text("Reset to the first-run state?").size(18),
+                text("Mixes, outputs and names are cleared. Volume is left alone. Undo brings it back.").color(DIM),
+                row![button(text("Cancel")).on_press(Message::CancelSheet), button(text("Reset")).on_press(Message::Reset(true))]
+                    .spacing(8),
+            ]));
+        }
+        if let Some((name, output)) = &self.confirm_preset {
+            let p = self.profile.as_ref()?;
+            let out = p.output(output).map(|o| o.label.clone()).unwrap_or_else(|| output.clone());
+            return Some(card(column![
+                text(format!("{name}: {out} will bypass the volume knob")).size(18),
+                text("The knob on the interface will no longer change what it plays.").color(DIM),
+                row![
+                    button(text("Cancel")).on_press(Message::CancelSheet),
+                    button(text("Load")).on_press(Message::PresetLoad(name.clone(), true))
+                ]
+                .spacing(8),
+            ]));
+        }
         if let Some((Op::OutputSource { output, source, .. }, lowered)) = &self.confirm {
             let p = self.profile.as_ref()?;
             let name = p.output(output).map(|o| o.label.clone()).unwrap_or_default();
@@ -467,17 +826,37 @@ impl App {
                     .spacing(8),
             ]));
         }
-        match &d.state {
-            CardState::Halted { .. } => Some(card(column![
-                text("Interface stopped responding").size(18),
-                text("Replug its USB cable. audient-desk sends nothing to it until then.").color(DIM),
-            ])),
-            CardState::ReadOnly { reason } if !d.first_run_done || reason.contains("firmware") => {
-                Some(card(column![text("Read-only").size(18), text(reason.clone()).color(DIM)]))
-            }
-            _ => None,
-        }
+        None
     }
+}
+
+/// Keys outside text fields: a focused text input or fader captures what
+/// it uses, and only what nobody took reaches here.
+fn hotkey(e: iced::Event, status: iced::event::Status, _: iced::window::Id) -> Option<Hotkey> {
+    use iced::keyboard::{Event as K, Key};
+    let iced::Event::Keyboard(K::KeyPressed { key, modifiers: m, .. }) = e else { return None };
+    if status == iced::event::Status::Captured {
+        return None;
+    }
+    let Key::Character(c) = key.as_ref() else { return None };
+    let c = c.to_lowercase();
+    match (m.control(), m.shift(), m.alt(), c.as_str()) {
+        (true, false, false, "z") => Some(Hotkey::Undo),
+        (true, true, false, "z") | (true, false, false, "y") => Some(Hotkey::Redo),
+        (true, false, false, "r") => Some(Hotkey::Revert),
+        (true, false, false, "s") => Some(Hotkey::Save),
+        (true, false, false, "m") => Some(Hotkey::Cut),
+        (true, false, false, "a") => Some(Hotkey::Alt),
+        (false, false, false, "d") => Some(Hotkey::Dim),
+        (false, false, false, "1") => Some(Hotkey::EditMix(0)),
+        (false, false, false, "2") => Some(Hotkey::EditMix(1)),
+        (false, false, false, "3") => Some(Hotkey::EditMix(2)),
+        _ => None,
+    }
+}
+
+fn fetch_unit() -> Task<Message> {
+    Task::perform(async { tokio::task::spawn_blocking(driver::unit).await.unwrap_or_default() }, Message::Unit)
 }
 
 fn fmt_khz(hz: u32) -> String {
@@ -509,6 +888,10 @@ fn daemon_events() -> impl iced::futures::Stream<Item = Incoming> {
             let reader = tokio::task::spawn_blocking(move || {
                 let mut c = match crate::daemon::connect(Encoding::Binary) {
                     Ok(c) => c,
+                    Err(crate::ipc::ClientError::DaemonOlder { daemon, .. }) => {
+                        let _ = tx.send(Incoming::Older(daemon));
+                        return;
+                    }
                     Err(e) => {
                         let _ = tx.send(Incoming::Lost(e.to_string()));
                         return;
@@ -545,7 +928,7 @@ fn daemon_events() -> impl iced::futures::Stream<Item = Incoming> {
                 let next = tokio::task::spawn_blocking(move || rx2.lock().unwrap().recv()).await;
                 match next {
                     Ok(Ok(m)) => {
-                        let lost = matches!(m, Incoming::Lost(_));
+                        let lost = matches!(m, Incoming::Lost(_) | Incoming::Older(_));
                         if out.send(m).await.is_err() {
                             return;
                         }
@@ -616,5 +999,5 @@ fn knob_badge<'a>(on: bool) -> Element<'a, Message> {
 }
 
 fn card<'a>(content: iced::widget::Column<'a, Message>) -> Element<'a, Message> {
-    container(content.spacing(12).max_width(440)).padding(20).style(|_| panel_style(PANEL)).into()
+    container(content.spacing(12)).max_width(480).padding(20).style(|_| panel_style(PANEL)).into()
 }

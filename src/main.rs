@@ -93,6 +93,9 @@ enum Cmd {
         #[arg(long, value_enum)]
         hear: Option<Hear>,
     },
+    /// Back to the state of the first run: mixes, outputs and names are
+    /// cleared, volume is left alone.
+    Reset,
     /// Changed outside audient-desk: write the model back.
     Restore,
     /// Changed outside audient-desk: take the change into the model.
@@ -126,6 +129,10 @@ enum PresetAction {
     Load,
     Save,
     Delete,
+    /// Print the preset as TOML.
+    Export,
+    /// Add the preset in the file NAME.
+    Import,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -285,11 +292,21 @@ fn run_client(cmd: Cmd) -> Result<()> {
                 PresetAction::Load => drop(c.request(Req::PresetLoad { device, name: need()?, confirmed: yes })?),
                 PresetAction::Save => drop(c.request(Req::PresetSave { device, name: need()? })?),
                 PresetAction::Delete => drop(c.request(Req::PresetDelete { device, name: need()? })?),
+                PresetAction::Export => {
+                    if let Reply::Text(t) = c.request(Req::PresetExport { device, name: need()? })? {
+                        print!("{t}");
+                    }
+                }
+                PresetAction::Import => {
+                    let toml = std::fs::read_to_string(need()?)?;
+                    c.request(Req::PresetImport { device, toml })?;
+                }
             }
         }
         Cmd::Undo => drop(connect(false)?.request(Req::Undo { device: None })?),
         Cmd::Redo => drop(connect(false)?.request(Req::Redo { device: None })?),
         Cmd::Restore => drop(connect(false)?.request(Req::Restore { device: None })?),
+        Cmd::Reset => drop(connect(false)?.request(Req::Reset { device: None })?),
         Cmd::Accept => drop(connect(false)?.request(Req::Accept { device: None })?),
         Cmd::Quit => match Client::connect(&audient_desk::runtime::socket_path(), Encoding::Binary) {
             Ok(mut c) => drop(c.request(Req::Quit)?),

@@ -200,6 +200,7 @@ struct Session {
     broken_state: Option<String>,
     /// The PipeWire node config holds the model's names.
     names_written: bool,
+    standing: crate::access::Standing,
 }
 
 /// The clock as last read: selector pin, and rate and validity by source unit.
@@ -421,6 +422,7 @@ impl Hub {
             first_run_done: false,
             preset: None,
             desk: Desk::factory(&p),
+            first_run_desk: None,
         });
         // The card does not report the headphone level, and it may have
         // been power-cycled since the file was written: the saved value is
@@ -448,6 +450,7 @@ impl Hub {
             preset: None,
             broken_state,
             names_written: false,
+            standing: standing.clone(),
         };
         s.preset = s.file.preset.as_ref().and_then(|n| find_preset(&self.cfg.store, &p, n));
         if policy == Policy::Nothing {
@@ -847,6 +850,7 @@ impl Hub {
                 // The volume stays where the knob is (spec §8.8).
                 desk.monitor.level = s.file.desk.monitor.level;
                 desk.monitor.phones = s.file.desk.monitor.phones;
+                s.file.first_run_desk = Some(desk.clone());
                 s.file.desk = desk;
                 s.file.first_run_done = true;
                 self.cfg.store.save_device(&s.profile, &s.id, &s.file).map_err(|e| DaemonError::Other(e.to_string()))?;
@@ -877,6 +881,48 @@ impl Hub {
                     Ok(true) => tracing::info!("restarted PipeWire"),
                     r => tracing::warn!("restarting PipeWire: {r:?}"),
                 });
+                Ok(Reply::Done)
+            }
+            Req::Reset { device } => {
+                let inst = self.writable(&device)?;
+                let s = self.sessions.get_mut(&inst).unwrap();
+                let before = s.file.desk.clone();
+                let mut d = s.file.first_run_desk.clone().unwrap_or_else(|| Desk::factory(&s.profile));
+                d.reconcile(&s.profile);
+                // Volume belongs to the knob (spec §6.2).
+                let m = &before.monitor;
+                d.monitor.level = m.level;
+                d.monitor.level_origin = m.level_origin;
+                d.monitor.phones = m.phones;
+                d.monitor.phones_origin = m.phones_origin;
+                d.monitor.knob_last = m.knob_last.clone();
+                s.file.desk = d;
+                s.file.preset = None;
+                s.preset = None;
+                s.history.record("Reset".into(), before.clone(), s.file.desk.clone());
+                self.commit(&inst, &before);
+                self.broadcast();
+                Ok(Reply::Done)
+            }
+            Req::PresetExport { device, name } => {
+                let inst = self.pick(&device)?;
+                let s = &self.sessions[&inst];
+                let preset =
+                    find_preset(&self.cfg.store, &s.profile, &name).ok_or_else(|| DaemonError::Other(format!("no preset {name}")))?;
+                toml::to_string_pretty(&preset).map(Reply::Text).map_err(|e| DaemonError::Other(e.to_string()))
+            }
+            Req::PresetImport { device, toml } => {
+                let inst = self.pick(&device)?;
+                let s = &self.sessions[&inst];
+                let preset: Preset = toml::from_str(&toml).map_err(|e| DaemonError::Other(format!("not a preset: {e}")))?;
+                if preset.schema != preset::SCHEMA || preset.model != s.profile.model() {
+                    return Err(DaemonError::Other(format!("this preset is for {} (schema {})", preset.model, preset.schema)));
+                }
+                if preset.name.trim().is_empty() || preset::BUILTIN.contains(&preset.name.trim()) {
+                    return Err(DaemonError::Other(format!("a preset cannot be called {:?}", preset.name)));
+                }
+                self.cfg.store.save_preset(&preset).map_err(|e| DaemonError::Other(e.to_string()))?;
+                self.broadcast();
                 Ok(Reply::Done)
             }
             Req::Quit => Ok(Reply::Done),
@@ -917,6 +963,8 @@ fn device_status(s: &Session, graph: Option<&crate::pwnodes::Graph>, pipewire: b
         clock: clock_status(&s.profile, &s.clock),
         broken_state: s.broken_state.clone(),
         pipewire: pipewire.then(|| pipewire_status(s, graph)),
+        serial: s.info.serial.clone().filter(|x| !x.is_empty()),
+        standing: s.standing.clone(),
     }
 }
 

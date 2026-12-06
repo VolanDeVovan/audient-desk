@@ -97,6 +97,20 @@ pub enum Req {
     Rescan,
     /// Restart PipeWire so the nodes take the names in the config.
     RestartPipeWire,
+    /// Back to the state the first run wrote; volume stays (spec §8.5).
+    Reset {
+        device: Option<String>,
+    },
+    /// A preset as TOML, for Export.
+    PresetExport {
+        device: Option<String>,
+        name: String,
+    },
+    /// A preset file's text, for Import.
+    PresetImport {
+        device: Option<String>,
+        toml: String,
+    },
     Quit,
 }
 
@@ -113,6 +127,7 @@ pub enum Reply {
     Done,
     Status(Status),
     Presets(Vec<PresetInfo>),
+    Text(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, thiserror::Error)]
@@ -182,6 +197,12 @@ pub struct DeviceStatus {
     pub model: String,
     pub name: String,
     pub firmware: String,
+    /// The USB serial number, if the interface reports one.
+    #[serde(default)]
+    pub serial: Option<String>,
+    /// What audient-desk thinks of this card (spec §5.4); the window picks
+    /// its error sheet by it.
+    pub standing: crate::access::Standing,
     pub state: CardState,
     pub desk: Desk,
     pub first_run_done: bool,

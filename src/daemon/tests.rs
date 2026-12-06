@@ -270,3 +270,26 @@ fn accept_takes_the_kernels_masters_and_puts_main_back_to_0_db() {
     assert_eq!(d.desk.mixes[1].master, -20.0, "Mix A takes the kernel's value");
     assert_eq!(rig.card.state().bus_master[3], -20 * 256);
 }
+
+#[test]
+fn reset_returns_to_the_first_run_and_presets_travel_as_toml() {
+    let rig = Rig::new("reset", SimCard::new());
+    let mut c = rig.client(Encoding::Binary);
+    wait(|| status(&mut c).devices.len() == 1);
+    first_run(&mut c);
+    let first = status(&mut c).devices.remove(0).desk;
+    c.request(Req::Apply { device: None, op: Op::RenameMix { mix: "a".into(), name: "Band".into() } }).unwrap();
+    c.request(Req::Apply { device: None, op: Op::MonitorLevel { db: -33.0 } }).unwrap();
+    c.request(Req::PresetSave { device: None, name: "Mine".into() }).unwrap();
+    let Reply::Text(toml) = c.request(Req::PresetExport { device: None, name: "Mine".into() }).unwrap() else { panic!() };
+    c.request(Req::Reset { device: None }).unwrap();
+    let d = status(&mut c).devices.remove(0);
+    assert_eq!(d.desk.mixes[1].name, first.mixes[1].name);
+    assert_eq!(d.desk.monitor.level, -33.0, "volume stays");
+    c.request(Req::PresetDelete { device: None, name: "Mine".into() }).unwrap();
+    c.request(Req::PresetImport { device: None, toml: toml.clone() }).unwrap();
+    let Reply::Presets(list) = c.request(Req::Presets { device: None }).unwrap() else { panic!() };
+    assert!(list.iter().any(|p| p.name == "Mine" && !p.builtin));
+    let bad = toml.replace("id14mk2", "id44mk2");
+    assert!(c.request(Req::PresetImport { device: None, toml: bad }).is_err());
+}
