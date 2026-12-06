@@ -2,55 +2,102 @@
 //! One gesture is one record. Volume belongs to the knob and is never
 //! taken back by an undo.
 
+use serde_json::Value;
+
 use super::Desk;
 
 const LIMIT: usize = 200;
 
+/// One gesture: the desk before and right after it.
+#[derive(Debug, Clone)]
+struct Step {
+    what: String,
+    before: Desk,
+    after: Desk,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct History {
-    undo: Vec<(String, Desk)>,
-    redo: Vec<(String, Desk)>,
+    undo: Vec<Step>,
+    redo: Vec<Step>,
 }
 
 impl History {
-    /// Remember the desk as it was before the change named `what`.
-    pub fn record(&mut self, what: String, before: Desk) {
+    /// Remember the change named `what`, from `before` to `after`.
+    pub fn record(&mut self, what: String, before: Desk, after: Desk) {
         if self.undo.len() == LIMIT {
             self.undo.remove(0);
         }
-        self.undo.push((what, before));
+        self.undo.push(Step { what, before, after });
         self.redo.clear();
     }
 
     pub fn can_undo(&self) -> Option<&str> {
-        self.undo.last().map(|(w, _)| w.as_str())
+        self.undo.last().map(|s| s.what.as_str())
     }
 
     pub fn can_redo(&self) -> Option<&str> {
-        self.redo.last().map(|(w, _)| w.as_str())
+        self.redo.last().map(|s| s.what.as_str())
     }
 
     pub fn undo(&mut self, current: &Desk) -> Option<(String, Desk)> {
-        let (what, mut d) = self.undo.pop()?;
-        keep_volume(&mut d, current);
-        self.redo.push((what.clone(), current.clone()));
-        Some((what, d))
+        let step = self.undo.pop()?;
+        let d = step_back(current, &step.after, &step.before);
+        self.redo.push(step.clone());
+        Some((step.what, d))
     }
 
     pub fn redo(&mut self, current: &Desk) -> Option<(String, Desk)> {
-        let (what, mut d) = self.redo.pop()?;
-        keep_volume(&mut d, current);
-        self.undo.push((what.clone(), current.clone()));
-        Some((what, d))
+        let step = self.redo.pop()?;
+        let d = step_back(current, &step.before, &step.after);
+        self.undo.push(step.clone());
+        Some((step.what, d))
     }
 }
 
-fn keep_volume(d: &mut Desk, current: &Desk) {
+/// Move `current` from `from` to `to`, but only in the fields the gesture
+/// changed and nobody changed since: what the panel or the kernel set in
+/// the meantime (Mute speakers on the knob, a master from ALSA) stays.
+/// Volume belongs to the knob and always stays.
+fn step_back(current: &Desk, from: &Desk, to: &Desk) -> Desk {
+    let (c, f, t) = (json(current), json(from), json(to));
+    let merged = merge(&c, &f, &t);
+    let mut d: Desk = serde_json::from_value(merged).unwrap_or_else(|_| current.clone());
     d.monitor.level = current.monitor.level;
     d.monitor.level_origin = current.monitor.level_origin;
     d.monitor.phones = current.monitor.phones;
     d.monitor.phones_origin = current.monitor.phones_origin;
     d.monitor.knob_last = current.monitor.knob_last.clone();
+    d
+}
+
+fn json(d: &Desk) -> Value {
+    serde_json::to_value(d).unwrap_or(Value::Null)
+}
+
+fn merge(cur: &Value, from: &Value, to: &Value) -> Value {
+    match (cur, from, to) {
+        (Value::Object(c), Value::Object(f), Value::Object(t)) => Value::Object(
+            c.iter()
+                .map(|(k, cv)| {
+                    (
+                        k.clone(),
+                        match (f.get(k), t.get(k)) {
+                            (Some(fv), Some(tv)) => merge(cv, fv, tv),
+                            _ => cv.clone(),
+                        },
+                    )
+                })
+                .collect(),
+        ),
+        (Value::Array(c), Value::Array(f), Value::Array(t)) if c.len() == f.len() && f.len() == t.len() => {
+            Value::Array(c.iter().zip(f).zip(t).map(|((cv, fv), tv)| merge(cv, fv, tv)).collect())
+        }
+        // A leaf, or a list whose length changed: take the gesture's side
+        // only if nothing moved it since.
+        _ if cur == from => to.clone(),
+        _ => cur.clone(),
+    }
 }
 
 #[cfg(test)]
@@ -67,7 +114,7 @@ mod tests {
         let op = Op::SendLevel { input: "mic1".into(), mix: "a".into(), db: -6.0 };
         let before = d.clone();
         apply(&p, &mut d, &op).unwrap();
-        h.record(op.describe(), before.clone());
+        h.record(op.describe(), before.clone(), d.clone());
         apply(&p, &mut d, &Op::MonitorLevel { db: -20.0 }).unwrap();
         let (what, undone) = h.undo(&d).unwrap();
         assert!(what.contains("mic1"));
@@ -78,7 +125,29 @@ mod tests {
         assert!(h.redo(&redone).is_none());
         // A new change after an undo drops the redo branch.
         h.undo(&redone).unwrap();
-        h.record("x".into(), redone.clone());
+        h.record("x".into(), redone.clone(), redone.clone());
         assert!(h.can_redo().is_none());
+    }
+
+    #[test]
+    fn undo_leaves_what_the_panel_changed_since() {
+        let p = by_model("id14mk2").unwrap();
+        let mut h = History::default();
+        let mut d = Desk::factory(&p);
+        let before = d.clone();
+        apply(&p, &mut d, &Op::Mute { input: "mic2".into(), on: true }).unwrap();
+        h.record("mute".into(), before, d.clone());
+        // Mute speakers pressed on the interface.
+        d.monitor.cut = true;
+        let (_, undone) = h.undo(&d).unwrap();
+        assert!(!undone.inputs[1].mute);
+        assert!(undone.monitor.cut, "the panel's mute stays");
+        // An explicit Cut is undone.
+        let mut h = History::default();
+        let before = undone.clone();
+        let mut d = undone.clone();
+        apply(&p, &mut d, &Op::Cut { on: false }).unwrap();
+        h.record("cut".into(), before, d.clone());
+        assert!(h.undo(&d).unwrap().1.monitor.cut, "an explicit Cut is undone");
     }
 }

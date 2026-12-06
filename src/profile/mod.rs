@@ -194,6 +194,9 @@ pub struct DeviceInfo {
     pub sample_rates: Vec<u32>,
     pub control_interface: Known<u8>,
     pub verified: bool,
+    /// The card's name in PipeWire, without the `alsa_card.` prefix.
+    #[serde(default)]
+    pub pipewire_card: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize)]

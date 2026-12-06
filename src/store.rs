@@ -132,10 +132,20 @@ impl Store {
     }
 }
 
-/// A file name from a preset name: no separators, no leading dots.
+/// A file name from a preset name: separators, control characters and a
+/// leading dot are escaped as `%XX`, so two names never share a file.
 fn file_stem(name: &str) -> String {
-    let s: String = name.chars().map(|c| if c == '/' || c == '\\' || c.is_control() { '_' } else { c }).collect();
-    s.trim_start_matches('.').to_string()
+    let mut s = String::new();
+    for (i, c) in name.chars().enumerate() {
+        if c == '/' || c == '\\' || c == '%' || c.is_control() || (i == 0 && c == '.') {
+            for b in c.to_string().bytes() {
+                s += &format!("%{b:02X}");
+            }
+        } else {
+            s.push(c);
+        }
+    }
+    s
 }
 
 /// Load a TOML file. A missing file is `None`; a file that does not parse
@@ -260,6 +270,8 @@ mod tests {
     #[test]
     fn preset_names_cannot_escape_the_directory() {
         let s = Store::new(PathBuf::from("/x"));
-        assert_eq!(s.preset_path("id14mk2", "../../etc/passwd"), PathBuf::from("/x/presets/id14mk2/_.._etc_passwd.toml"));
+        assert_eq!(s.preset_path("id14mk2", "../../etc/passwd"), PathBuf::from("/x/presets/id14mk2/%2E.%2F..%2Fetc%2Fpasswd.toml"));
+        // Distinct names stay distinct files.
+        assert_ne!(s.preset_path("id14mk2", "a/b"), s.preset_path("id14mk2", "a_b"));
     }
 }

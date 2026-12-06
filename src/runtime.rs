@@ -21,8 +21,14 @@ pub fn config_dir() -> PathBuf {
     base.join("audient-desk")
 }
 
+/// `AUDIENT_DESK_SIM=1` runs the daemon on a simulated card, for working
+/// on the window and the CLI without touching hardware.
+pub fn simulated() -> bool {
+    std::env::var_os("AUDIENT_DESK_SIM").is_some_and(|v| v == "1")
+}
+
 pub fn socket_path() -> PathBuf {
-    runtime_dir().join("audient-desk.sock")
+    runtime_dir().join(if simulated() { "audient-desk-sim.sock" } else { "audient-desk.sock" })
 }
 
 pub fn lock_path() -> PathBuf {

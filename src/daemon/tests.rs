@@ -90,7 +90,11 @@ fn nothing_is_written_before_the_first_run() {
     assert!(!s.devices[0].first_run_done);
     let e = c.request(Req::Apply { device: None, op: Op::Mute { input: "mic1".into(), on: true } });
     assert!(matches!(e, Err(ClientError::Daemon(DaemonError::FirstRunPending))));
-    std::thread::sleep(Duration::from_millis(300));
+    // A reading that differs from the model (a knob turn) must not start
+    // the power check and its rewrite either.
+    rig.card.select_knob(crate::sim::KnobRole::Monitor);
+    rig.card.turn_knob(10.0);
+    std::thread::sleep(POWER_CHECK + Duration::from_millis(1500));
     assert!(rig.card.received().iter().all(|r| r.request_type == 0xa1), "only reads before the first run");
     first_run(&mut c);
     // Own mix: Mix A on the headphones carries mic 1 and Computer 1–2.
@@ -224,7 +228,7 @@ fn presets_load_save_and_mark_changes() {
     let mut c = rig.client(Encoding::Binary);
     wait(|| status(&mut c).devices.len() == 1);
     first_run(&mut c);
-    c.request(Req::PresetLoad { device: None, name: "Everyday".into() }).unwrap();
+    c.request(Req::PresetLoad { device: None, name: "Everyday".into(), confirmed: false }).unwrap();
     wait(|| !phones_on_a(&rig.card));
     assert!(!status(&mut c).devices[0].preset_changed);
     c.request(Req::Apply { device: None, op: Op::Mute { input: "computer1".into(), on: true } }).unwrap();
@@ -239,7 +243,7 @@ fn presets_load_save_and_mark_changes() {
 }
 
 #[test]
-fn an_older_client_protocol_is_refused() {
+fn another_client_protocol_is_refused() {
     let rig = Rig::new("proto", SimCard::new());
     let mut s = UnixStream::connect(rig.dir.join("sock")).unwrap();
     let hello = Hello { protocol: ipc::PROTOCOL + 1, version: "9".into(), encoding: Encoding::Json };
@@ -247,4 +251,22 @@ fn an_older_client_protocol_is_refused() {
     let w: Welcome = serde_json::from_slice(&ipc::read_frame(&mut s).unwrap().unwrap()).unwrap();
     assert!(w.refused.is_some());
     assert!(ipc::read_frame(&mut s).unwrap().is_none(), "the daemon hangs up");
+}
+
+#[test]
+fn accept_takes_the_kernels_masters_and_puts_main_back_to_0_db() {
+    let rig = Rig::new("accept", SimCard::new());
+    let mut c = rig.client(Encoding::Binary);
+    wait(|| status(&mut c).devices.len() == 1);
+    first_run(&mut c);
+    wait(|| rig.card.state().bus_master[1] == 0 && rig.card.state().bus_master[3] == 0);
+    // What `alsactl restore` would do: Main and Mix A masters at −20 dB.
+    for cn in 1..=4 {
+        rig.card.state().bus_master[cn] = -20 * 256;
+    }
+    c.request(Req::Accept { device: None }).unwrap();
+    wait(|| rig.card.state().bus_master[1] == 0 && rig.card.state().bus_master[2] == 0);
+    let d = status(&mut c).devices.remove(0);
+    assert_eq!(d.desk.mixes[1].master, -20.0, "Mix A takes the kernel's value");
+    assert_eq!(rig.card.state().bus_master[3], -20 * 256);
 }

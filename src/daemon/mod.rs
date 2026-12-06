@@ -3,12 +3,14 @@
 //! socket.
 
 pub mod bus;
+mod pipewire;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, channel, sync_channel};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -21,8 +23,8 @@ use crate::desk::preset::{self, Preset};
 use crate::desk::{Desk, Listen, Origin};
 use crate::device::{Cmd, Flag, Reading, Report, Worker};
 use crate::ipc::{
-    self, CardState, ClientMsg, DaemonError, DeviceStatus, Encoding, Event, Hello, PresetInfo, Problem, Reply, Req, ServerMsg, Status,
-    Welcome,
+    self, CardState, ClientMsg, ClockStatus, DaemonError, DeviceStatus, Encoding, Event, Hello, PresetInfo, Problem, Reply, Req, ServerMsg,
+    Status, Welcome,
 };
 use crate::neighbours;
 use crate::profile::{self, Profile};
@@ -35,6 +37,7 @@ const SCAN: Duration = Duration::from_secs(1);
 /// Twelve reads; short enough that a lost power is put right before anyone
 /// notices.
 const POWER_CHECK: Duration = Duration::from_secs(2);
+const NEIGHBOURS_CHECK: Duration = Duration::from_secs(5);
 const SAVE: Duration = Duration::from_secs(1);
 
 pub struct Config {
@@ -45,11 +48,12 @@ pub struct Config {
 }
 
 enum Msg {
-    Joined(u64, Sender<ServerMsg>),
+    Joined(u64, SyncSender<ServerMsg>),
     Left(u64),
     Client(u64, ClientMsg),
     Report(String, Report),
     Outside(String, String),
+    Graph(crate::pwnodes::Graph),
     Stop,
 }
 
@@ -92,16 +96,37 @@ fn bind(path: &PathBuf) -> Result<UnixListener> {
 }
 
 fn accept(listener: UnixListener, tx: Sender<Msg>) {
-    for (id, stream) in (1u64..).zip(listener.incoming().flatten()) {
+    let mut id = 0u64;
+    for stream in listener.incoming() {
+        let stream = match stream {
+            Ok(s) => s,
+            Err(e) => {
+                // Out of file descriptors and the like: do not spin.
+                tracing::warn!("accepting a client: {e}");
+                std::thread::sleep(Duration::from_millis(200));
+                continue;
+            }
+        };
+        id += 1;
         let tx = tx.clone();
         let _ = std::thread::Builder::new().name(format!("client-{id}")).spawn(move || serve(id, stream, tx));
     }
 }
 
+/// Messages a client may have waiting; a client that stops reading loses
+/// what does not fit instead of growing the daemon (meters come at 20 Hz).
+const CLIENT_QUEUE: usize = 256;
+
 fn serve(id: u64, mut stream: UnixStream, tx: Sender<Msg>) {
     let Ok(Some(b)) = ipc::read_frame(&mut stream) else { return };
-    let Ok(hello) = serde_json::from_slice::<Hello>(&b) else { return };
     let mut welcome = Welcome { protocol: ipc::PROTOCOL, version: env!("CARGO_PKG_VERSION").into(), refused: None };
+    let Ok(hello) = serde_json::from_slice::<Hello>(&b) else {
+        welcome.refused = Some("the first message is not a hello".into());
+        if let Ok(w) = serde_json::to_vec(&welcome) {
+            let _ = ipc::write_frame(&mut stream, &w);
+        }
+        return;
+    };
     if hello.protocol != ipc::PROTOCOL {
         welcome.refused = Some(format!("protocol {} is not {}", hello.protocol, ipc::PROTOCOL));
     }
@@ -110,7 +135,7 @@ fn serve(id: u64, mut stream: UnixStream, tx: Sender<Msg>) {
         return;
     }
     let enc = hello.encoding;
-    let (otx, orx) = channel::<ServerMsg>();
+    let (otx, orx) = sync_channel::<ServerMsg>(CLIENT_QUEUE);
     let Ok(mut out) = stream.try_clone() else { return };
     std::thread::spawn(move || {
         for m in orx {
@@ -130,14 +155,19 @@ fn serve(id: u64, mut stream: UnixStream, tx: Sender<Msg>) {
                     return;
                 }
             }
-            Err(e) => tracing::warn!("client {id}: bad message: {e}"),
+            Err(e) => {
+                // Without an id there is nothing to answer: hang up, so the
+                // client gets an error instead of waiting forever.
+                tracing::warn!("client {id}: bad message: {e}");
+                break;
+            }
         }
     }
     let _ = tx.send(Msg::Left(id));
 }
 
 struct Client {
-    tx: Sender<ServerMsg>,
+    tx: SyncSender<ServerMsg>,
     subscribed: bool,
     meters: bool,
 }
@@ -156,10 +186,28 @@ struct Session {
     /// Waiting for the kernel's ALSA card before the first write (§6.4).
     write_when_ready: bool,
     changed_outside: Option<String>,
-    accepting: bool,
-    skipped: usize,
+    /// Registers the model wants that the card has not received because
+    /// their code is not verified on real hardware.
+    unapplied: BTreeSet<(u8, u8, u8)>,
     alsa_watch: bool,
     last_power_check: Instant,
+    last_neighbours: Instant,
+    clock: ClockSeen,
+    /// The loaded or saved preset, for the "changed" mark without reading
+    /// preset files on every broadcast.
+    preset: Option<Preset>,
+    /// Where an unreadable state file was moved (spec §5.5).
+    broken_state: Option<String>,
+    /// The PipeWire node config holds the model's names.
+    names_written: bool,
+}
+
+/// The clock as last read: selector pin, and rate and validity by source unit.
+#[derive(Default)]
+struct ClockSeen {
+    pin: Option<u8>,
+    rate: BTreeMap<u8, u32>,
+    valid: BTreeMap<u8, bool>,
 }
 
 struct Hub {
@@ -171,11 +219,30 @@ struct Hub {
     problems: Vec<Problem>,
     dirty: BTreeSet<String>,
     watching: bool,
+    pipewire: Option<pipewire::PipeWire>,
+    graph: Option<crate::pwnodes::Graph>,
 }
 
 impl Hub {
     fn new(cfg: Config, bus: Box<dyn Bus>, tx: Sender<Msg>) -> Self {
-        Hub { cfg, bus, tx, clients: BTreeMap::new(), sessions: BTreeMap::new(), problems: vec![], dirty: BTreeSet::new(), watching: false }
+        let pipewire = (cfg.neighbours && bus.real()).then(|| {
+            let tx = tx.clone();
+            pipewire::PipeWire::spawn(move |g| {
+                let _ = tx.send(Msg::Graph(g));
+            })
+        });
+        Hub {
+            cfg,
+            bus,
+            tx,
+            clients: BTreeMap::new(),
+            sessions: BTreeMap::new(),
+            problems: vec![],
+            dirty: BTreeSet::new(),
+            watching: false,
+            pipewire,
+            graph: None,
+        }
     }
 
     fn run(mut self, rx: Receiver<Msg>) -> Result<()> {
@@ -211,6 +278,10 @@ impl Hub {
                     self.reply(id, m.id, result);
                 }
                 Ok(Msg::Report(inst, r)) => self.report(&inst, r),
+                Ok(Msg::Graph(g)) => {
+                    self.graph = Some(g);
+                    self.broadcast();
+                }
                 Ok(Msg::Outside(inst, what)) => {
                     if let Some(s) = self.sessions.get_mut(&inst) {
                         s.changed_outside = Some(what);
@@ -232,7 +303,7 @@ impl Hub {
 
     fn reply(&mut self, client: u64, id: u64, result: Result<Reply, DaemonError>) {
         if let Some(c) = self.clients.get(&client) {
-            let _ = c.tx.send(ServerMsg::Reply { id, result });
+            let _ = c.tx.try_send(ServerMsg::Reply { id, result });
         }
     }
 
@@ -249,41 +320,51 @@ impl Hub {
     // ---- cards ------------------------------------------------------------
 
     fn scan(&mut self) {
-        let found = self.bus.scan();
+        let Some(found) = self.bus.scan() else { return };
         let gone: Vec<String> = self.sessions.keys().filter(|k| !found.iter().any(|f| &f.instance() == *k)).cloned().collect();
         let mut changed = !gone.is_empty();
         for inst in gone {
-            if let Some(s) = self.sessions.remove(&inst) {
-                if let Some(c) = &s.cmd {
-                    let _ = c.send(Cmd::Stop);
-                }
-                if let Err(e) = self.cfg.store.save_device(&s.profile, &s.id, &s.file) {
-                    tracing::error!("saving the state: {e}");
-                }
-                self.dirty.remove(&inst);
-                tracing::info!("{} disconnected", s.info.instance());
-            }
+            self.close(&inst);
+            tracing::info!("{inst} disconnected");
         }
         let mut problems = Vec::new();
+        let check_neighbours = self.bus.real() && self.cfg.neighbours;
         for info in &found {
             let inst = info.instance();
-            if self.sessions.contains_key(&inst) {
-                continue;
+            if let Some(s) = self.sessions.get_mut(&inst) {
+                // A writer that starts later, or a VM that takes the card,
+                // must stop us too (§6.2); /proc is scanned every few seconds.
+                if !check_neighbours || s.last_neighbours.elapsed() < NEIGHBOURS_CHECK {
+                    continue;
+                }
+                s.last_neighbours = Instant::now();
             }
             let Some(p) = profile::for_usb(info.vendor, info.product) else { continue };
-            if self.bus.real() && self.cfg.neighbours {
-                if neighbours::in_vm(info) {
-                    problems.push(Problem::InVirtualMachine { device: inst });
+            if check_neighbours {
+                let problem = if neighbours::in_vm(info) {
+                    Some(Problem::InVirtualMachine { device: inst.clone() })
+                } else {
+                    neighbours::other_writer(info).map(|(process, pid)| Problem::UsedBy { device: inst.clone(), process, pid })
+                };
+                if let Some(problem) = problem {
+                    if self.sessions.contains_key(&inst) {
+                        tracing::warn!("{inst}: {problem:?}; letting go of the card");
+                        self.close(&inst);
+                        changed = true;
+                    }
+                    problems.push(problem);
                     continue;
                 }
-                if let Some((process, pid)) = neighbours::other_writer(info) {
-                    problems.push(Problem::UsedBy { device: inst, process, pid });
-                    continue;
-                }
+            }
+            if self.sessions.contains_key(&inst) {
+                continue;
             }
             match self.open(info.clone(), Arc::new(p)) {
                 Ok(s) => {
                     tracing::info!("{} connected: {:?}", inst, s.state);
+                    if let (Some(pw), Some(card)) = (&self.pipewire, &s.profile.file.device.pipewire_card) {
+                        pw.card(card);
+                    }
                     self.sessions.insert(inst, s);
                     changed = true;
                 }
@@ -309,20 +390,44 @@ impl Hub {
         }
     }
 
+    /// Stop the worker, keep the state on disk and forget the session.
+    fn close(&mut self, inst: &str) {
+        if let Some(s) = self.sessions.remove(inst) {
+            if let Some(c) = &s.cmd {
+                let _ = c.send(Cmd::Stop);
+            }
+            if let Err(e) = self.cfg.store.save_device(&s.profile, &s.id, &s.file) {
+                tracing::error!("saving the state: {e}");
+            }
+            self.dirty.remove(inst);
+        }
+    }
+
     fn open(&mut self, info: CardInfo, p: Arc<Profile>) -> Result<Session, OpenError> {
         let (standing, policy) = access::decide(Some(&p), &info);
-        let id = info.serial.clone().filter(|s| !s.is_empty()).unwrap_or_else(|| "default".into());
+        // A card without a serial number is "default"; a second one is
+        // told apart by its USB port, so the two never share a state file.
+        let id = info.serial.clone().filter(|s| !s.is_empty()).unwrap_or_else(|| {
+            if self.sessions.values().any(|s| s.id == "default") { format!("port-{}", info.instance()) } else { "default".into() }
+        });
         let loaded = self.cfg.store.load_device(&p, &id);
-        if let Some(b) = &loaded.broken {
+        let broken_state = loaded.broken.as_ref().map(|b| {
             tracing::warn!("the saved state was unreadable and is kept as {}", b.display());
-        }
-        let file = loaded.value.unwrap_or_else(|| DeviceFile {
+            b.display().to_string()
+        });
+        let mut file = loaded.value.unwrap_or_else(|| DeviceFile {
             schema: SCHEMA,
             model: p.model().into(),
             first_run_done: false,
             preset: None,
             desk: Desk::factory(&p),
         });
+        // The card does not report the headphone level, and it may have
+        // been power-cycled since the file was written: the saved value is
+        // no longer known to be on the card.
+        if file.desk.monitor.phones_origin == Origin::App {
+            file.desk.monitor.phones_origin = Origin::Unknown;
+        }
         let mut s = Session {
             id,
             profile: p.clone(),
@@ -335,11 +440,16 @@ impl Hub {
             written: None,
             write_when_ready: false,
             changed_outside: None,
-            accepting: false,
-            skipped: 0,
+            unapplied: BTreeSet::new(),
             alsa_watch: false,
             last_power_check: Instant::now(),
+            last_neighbours: Instant::now(),
+            clock: ClockSeen::default(),
+            preset: None,
+            broken_state,
+            names_written: false,
         };
+        s.preset = s.file.preset.as_ref().and_then(|n| find_preset(&self.cfg.store, &p, n));
         if policy == Policy::Nothing {
             s.state = CardState::ReadOnly { reason: reason(&standing) };
             return Ok(s);
@@ -402,21 +512,30 @@ impl Hub {
     }
 
     fn write_full(&mut self, inst: &str) {
-        let neighbours = self.cfg.neighbours && self.bus.real();
+        let real = self.bus.real();
+        let neighbours = self.cfg.neighbours && real;
         let Some(s) = self.sessions.get_mut(inst) else { return };
+        // The card keeps its factory state until the first run (§6.2).
+        if !s.file.first_run_done {
+            return;
+        }
         let Some(cmd) = &s.cmd else { return };
         let img = image::build(&s.profile, &s.file.desk);
         let monitor = s.profile.unit("monitor").unwrap_or(0);
-        let _ = cmd.send(Cmd::Write(img.full(Some((monitor, s.file.desk.monitor.cut)))));
+        let reqs = img.full(Some((monitor, s.file.desk.monitor.cut)));
+        track_unapplied(&mut s.unapplied, &s.profile, &reqs, real);
+        let _ = cmd.send(Cmd::Write(reqs));
         s.written = Some(img);
-        if neighbours {
-            mute_mix_recording(s.file.desk.loopback.is_none());
+        if neighbours && let Some(pw) = &self.pipewire {
+            pw.mute_mix_recording(s.file.desk.loopback.is_none());
+            s.names_written = write_names(&s.profile, &s.file.desk);
         }
     }
 
     /// Write what changed between `before` and the desk now.
     fn commit(&mut self, inst: &str, before: &Desk) {
-        let neighbours = self.cfg.neighbours && self.bus.real();
+        let real = self.bus.real();
+        let neighbours = self.cfg.neighbours && real;
         let Some(s) = self.sessions.get_mut(inst) else { return };
         let p = s.profile.clone();
         let d = &s.file.desk;
@@ -431,14 +550,24 @@ impl Hub {
         if d.monitor.phones != before.monitor.phones && d.monitor.phones_origin == Origin::App {
             reqs.extend(image::phones_level(&p, d.monitor.phones));
         }
+        track_unapplied(&mut s.unapplied, &p, &reqs, real);
         if let Some(c) = &s.cmd
             && !reqs.is_empty()
+            && c.send(Cmd::Write(reqs)).is_err()
         {
-            let _ = c.send(Cmd::Write(reqs));
+            tracing::error!("{inst}: the USB worker is gone");
+            s.cmd = None;
+            s.state = CardState::ReadOnly { reason: "the USB worker stopped; replug the interface".into() };
         }
         s.written = Some(img);
-        if neighbours && d.loopback.is_none() != before.loopback.is_none() {
-            mute_mix_recording(d.loopback.is_none());
+        if neighbours && let Some(pw) = &self.pipewire {
+            if d.loopback.is_none() != before.loopback.is_none() {
+                pw.mute_mix_recording(d.loopback.is_none());
+            }
+            // Renames reach the node config at once (spec §7).
+            if crate::pwnodes::nodes(&p, d) != crate::pwnodes::nodes(&p, before) || !s.names_written {
+                s.names_written = write_names(&p, d);
+            }
         }
         self.dirty.insert(inst.to_string());
     }
@@ -447,9 +576,8 @@ impl Hub {
         let Some(s) = self.sessions.get_mut(inst) else { return };
         match r {
             Report::Wrote { refused, .. } => {
-                if refused.len() != s.skipped {
-                    s.skipped = refused.len();
-                    self.broadcast();
+                for (r, why) in refused {
+                    tracing::debug!("{inst}: not sent {r:?}: {why:?}");
                 }
             }
             Report::Panel(flag) => {
@@ -460,35 +588,70 @@ impl Hub {
                 self.broadcast();
             }
             Report::Read(readings) => {
+                let clock_before = clock_status(&s.profile, &s.clock);
+                for r in &readings {
+                    match *r {
+                        Reading::ClockSource(pin) => s.clock.pin = Some(pin),
+                        Reading::SourceRate { unit, hz } => {
+                            s.clock.rate.insert(unit, hz);
+                        }
+                        Reading::SourceValid { unit, ok } => {
+                            s.clock.valid.insert(unit, ok);
+                        }
+                        _ => {}
+                    }
+                }
+                let clock_moved = clock_status(&s.profile, &s.clock) != clock_before;
                 let before = s.file.desk.clone();
-                let accepting = std::mem::take(&mut s.accepting);
-                adopt(&s.profile, &mut s.file.desk, &readings, accepting);
-                if accepting {
-                    s.changed_outside = None;
-                    // The kernel's values are on the card; Main's master goes
-                    // back to 0 dB through the normal diff.
-                    self.commit(inst, &before);
-                    self.broadcast();
-                } else if s.file.desk != before {
-                    // The card already holds what was read.
-                    s.written = Some(image::build(&s.profile, &s.file.desk));
+                adopt(&s.profile, &mut s.file.desk, &readings, false);
+                if s.file.desk == before {
+                    if clock_moved {
+                        self.broadcast();
+                    }
+                } else {
+                    // The card already holds what was read. Before the first
+                    // write there is no image, and reading must not make one:
+                    // it would arm the power check and its rewrite (§6.2).
+                    if s.written.is_some() {
+                        s.written = Some(image::build(&s.profile, &s.file.desk));
+                    }
                     self.dirty.insert(inst.to_string());
                     self.broadcast();
                 }
             }
+            Report::Outside(readings) => {
+                let before = s.file.desk.clone();
+                adopt(&s.profile, &mut s.file.desk, &readings, true);
+                s.changed_outside = None;
+                // The card holds the kernel's values, not our last write:
+                // forget those registers so the diff writes all of them,
+                // Main's master back to 0 dB included (§7).
+                let outside: Vec<_> = crate::device::outside_reads(&s.profile).into_iter().map(|(r, _)| (r.unit, r.cs, r.cn)).collect();
+                if let Some(w) = &mut s.written {
+                    w.regs.retain(|k, _| !outside.contains(&(k.unit, k.cs, k.cn)));
+                }
+                self.commit(inst, &before);
+                self.broadcast();
+            }
             Report::Meters(m) => {
                 let device = s.id.clone();
                 for c in self.clients.values().filter(|c| c.meters) {
-                    let _ = c.tx.send(ServerMsg::Event(Event::Meters { device: device.clone(), meters: m.clone() }));
+                    let _ = c.tx.try_send(ServerMsg::Event(Event::Meters { device: device.clone(), meters: m.clone() }));
                 }
             }
-            Report::PowerLoss(true) => {
+            Report::PowerLoss(true) if s.written.is_some() => {
                 tracing::info!("{inst} lost power; writing the state again");
+                // A power-on leaves the headphones at −128 dB (protocol §12).
+                s.file.desk.monitor.phones = crate::desk::OFF_DB;
+                s.file.desk.monitor.phones_origin = Origin::Hardware;
                 self.write_full(inst);
             }
-            Report::PowerLoss(false) => {}
+            Report::PowerLoss(_) => {}
             Report::Disconnected => {
+                // Until the scan drops it, nothing may pretend to reach it.
                 s.cmd = None;
+                s.state = CardState::ReadOnly { reason: "the interface was disconnected".into() };
+                self.broadcast();
             }
             Report::Halted(why) => {
                 tracing::error!("{inst} stopped responding: {why}");
@@ -515,7 +678,7 @@ impl Hub {
 
     fn event(&self, e: Event) {
         for c in self.clients.values().filter(|c| c.subscribed) {
-            let _ = c.tx.send(ServerMsg::Event(e.clone()));
+            let _ = c.tx.try_send(ServerMsg::Event(e.clone()));
         }
     }
 
@@ -528,7 +691,7 @@ impl Hub {
     fn status(&self) -> Status {
         Status {
             version: env!("CARGO_PKG_VERSION").into(),
-            devices: self.sessions.values().map(|s| device_status(&self.cfg.store, s)).collect(),
+            devices: self.sessions.values().map(|s| device_status(s, self.graph.as_ref(), self.pipewire.is_some())).collect(),
             problems: self.problems.clone(),
         }
     }
@@ -589,14 +752,25 @@ impl Hub {
             }
             Req::Apply { device, op } => {
                 let inst = self.writable(&device)?;
+                let real = self.bus.real();
                 let s = self.sessions.get_mut(&inst).unwrap();
                 let before = s.file.desk.clone();
                 ops::apply(&s.profile, &mut s.file.desk, &op)?;
                 if s.file.desk == before {
                     return Ok(Reply::Done);
                 }
+                // On the real card a single change that needs an unverified
+                // code is refused whole: the model must not claim what the
+                // card never got.
+                if real && let Some(old) = &s.written {
+                    let reqs = image::build(&s.profile, &s.file.desk).diff(old);
+                    if reqs.iter().any(|r| !crate::transport::write_verified(&s.profile, r)) {
+                        s.file.desk = before;
+                        return Err(DaemonError::Unverified(op.describe()));
+                    }
+                }
                 if !op.is_volume() {
-                    s.history.record(op.describe(), before.clone());
+                    s.history.record(op.describe(), before.clone(), s.file.desk.clone());
                 }
                 self.commit(&inst, &before);
                 self.broadcast();
@@ -615,31 +789,37 @@ impl Hub {
                 v.extend(self.cfg.store.presets(p.model()).into_iter().map(|x| PresetInfo { name: x.name, builtin: false }));
                 Ok(Reply::Presets(v))
             }
-            Req::PresetLoad { device, name } => {
+            Req::PresetLoad { device, name, confirmed } => {
                 let inst = self.writable(&device)?;
                 let s = self.sessions.get_mut(&inst).unwrap();
                 let preset =
                     find_preset(&self.cfg.store, &s.profile, &name).ok_or_else(|| DaemonError::Other(format!("no preset {name}")))?;
+                if !confirmed && let Some(output) = preset.needs_confirm(&s.profile, &s.file.desk) {
+                    return Err(DaemonError::Op(ops::OpError::NeedsConfirm { output, lowers_master_to: None }));
+                }
                 let before = s.file.desk.clone();
                 s.file.desk = preset.apply_to(&s.profile, &before);
                 s.file.preset = Some(name.clone());
-                s.history.record(format!("Load preset {name}"), before.clone());
+                s.preset = Some(preset);
+                s.history.record(format!("Load preset {name}"), before.clone(), s.file.desk.clone());
                 self.commit(&inst, &before);
                 self.broadcast();
                 Ok(Reply::Done)
             }
             Req::PresetSave { device, name } => {
                 let inst = self.pick(&device)?;
+                let name = name.trim().to_string();
                 if preset::BUILTIN.contains(&name.as_str()) {
                     return Err(DaemonError::Other(format!("{name} is built in; save under another name")));
                 }
                 let s = self.sessions.get_mut(&inst).unwrap();
-                let preset = Preset::capture(&s.profile, &s.file.desk, name.trim());
+                let preset = Preset::capture(&s.profile, &s.file.desk, &name);
                 if preset.name.is_empty() {
                     return Err(DaemonError::Other("a preset needs a name".into()));
                 }
                 self.cfg.store.save_preset(&preset).map_err(|e| DaemonError::Other(e.to_string()))?;
-                s.file.preset = Some(preset.name);
+                s.file.preset = Some(preset.name.clone());
+                s.preset = Some(preset);
                 self.dirty.insert(inst);
                 self.broadcast();
                 Ok(Reply::Done)
@@ -651,6 +831,7 @@ impl Hub {
                 let s = self.sessions.get_mut(&inst).unwrap();
                 if s.file.preset.as_deref() == Some(name.as_str()) {
                     s.file.preset = None;
+                    s.preset = None;
                     self.dirty.insert(inst);
                 }
                 self.broadcast();
@@ -683,22 +864,23 @@ impl Hub {
             Req::Accept { device } => {
                 let inst = self.writable(&device)?;
                 let s = self.sessions.get_mut(&inst).unwrap();
-                s.accepting = true;
                 if let Some(c) = &s.cmd {
                     let _ = c.send(Cmd::ReadOutside);
                 }
                 Ok(Reply::Done)
             }
+            Req::RestartPipeWire => {
+                if self.pipewire.is_none() {
+                    return Err(DaemonError::Other("PipeWire is not managed here".into()));
+                }
+                std::thread::spawn(|| match neighbours::restart_pipewire() {
+                    Ok(true) => tracing::info!("restarted PipeWire"),
+                    r => tracing::warn!("restarting PipeWire: {r:?}"),
+                });
+                Ok(Reply::Done)
+            }
             Req::Quit => Ok(Reply::Done),
         }
-    }
-}
-
-fn mute_mix_recording(on: bool) {
-    match neighbours::set_node_mute(neighbours::MIX_RECORDING_NODE, on) {
-        Ok(true) => {}
-        Ok(false) => tracing::debug!("no {} node to mute", neighbours::MIX_RECORDING_NODE),
-        Err(e) => tracing::warn!("muting {}: {e}", neighbours::MIX_RECORDING_NODE),
     }
 }
 
@@ -716,9 +898,8 @@ fn find_preset(store: &Store, p: &Profile, name: &str) -> Option<Preset> {
     preset::builtin(p, name).or_else(|| store.presets(p.model()).into_iter().find(|x| x.name == name))
 }
 
-fn device_status(store: &Store, s: &Session) -> DeviceStatus {
-    let preset_changed =
-        s.file.preset.as_ref().and_then(|n| find_preset(store, &s.profile, n)).is_some_and(|x| x.differs(&s.profile, &s.file.desk));
+fn device_status(s: &Session, graph: Option<&crate::pwnodes::Graph>, pipewire: bool) -> DeviceStatus {
+    let preset_changed = s.preset.as_ref().is_some_and(|x| x.differs(&s.profile, &s.file.desk));
     DeviceStatus {
         id: s.id.clone(),
         model: s.profile.model().into(),
@@ -732,8 +913,70 @@ fn device_status(store: &Store, s: &Session) -> DeviceStatus {
         undo: s.history.can_undo().map(str::to_string),
         redo: s.history.can_redo().map(str::to_string),
         changed_outside: s.changed_outside.clone(),
-        unverified_skipped: s.skipped,
+        unverified_skipped: s.unapplied.len(),
+        clock: clock_status(&s.profile, &s.clock),
+        broken_state: s.broken_state.clone(),
+        pipewire: pipewire.then(|| pipewire_status(s, graph)),
     }
+}
+
+fn track_unapplied(set: &mut BTreeSet<(u8, u8, u8)>, p: &Profile, reqs: &[crate::protocol::Request], real: bool) {
+    for r in reqs {
+        if real && !crate::transport::write_verified(p, r) {
+            set.insert((r.unit, r.cs, r.cn));
+        } else {
+            set.remove(&(r.unit, r.cs, r.cn));
+        }
+    }
+}
+
+fn pipewire_status(s: &Session, graph: Option<&crate::pwnodes::Graph>) -> ipc::PipeWireStatus {
+    let nodes = crate::pwnodes::nodes(&s.profile, &s.file.desk)
+        .into_iter()
+        .map(|n| {
+            let seen = graph.and_then(|g| g.nodes.get(&n.name));
+            ipc::PipeWireNode {
+                running: seen.map(|x| x.description.clone()),
+                apps: seen.map(|x| x.apps.clone()).unwrap_or_default(),
+                name: n.name,
+                wanted: n.description,
+            }
+        })
+        .collect();
+    ipc::PipeWireStatus { profile: graph.and_then(|g| g.profile.clone()), config_current: s.names_written, nodes }
+}
+
+/// Write the node config if the names in it are not the model's. Returns
+/// whether the file on disk is now current.
+fn write_names(p: &Profile, d: &Desk) -> bool {
+    let (Some(path), Some(text)) = (crate::pwnodes::config_path(), crate::pwnodes::render(p, &crate::pwnodes::nodes(p, d))) else {
+        return false;
+    };
+    if std::fs::read_to_string(&path).is_ok_and(|t| t == text) {
+        return true;
+    }
+    let tmp = path.with_extension("conf.tmp");
+    let r = path
+        .parent()
+        .map_or(Ok(()), std::fs::create_dir_all)
+        .and_then(|_| std::fs::write(&tmp, &text))
+        .and_then(|_| std::fs::rename(&tmp, &path));
+    match r {
+        Ok(()) => {
+            tracing::info!("wrote {}", path.display());
+            true
+        }
+        Err(e) => {
+            tracing::warn!("writing {}: {e}", path.display());
+            false
+        }
+    }
+}
+
+fn clock_status(p: &Profile, c: &ClockSeen) -> Option<ClockStatus> {
+    let src = p.file.clock_sources.get(usize::from(c.pin?).checked_sub(1)?)?;
+    let unit = src.id.get()?;
+    Some(ClockStatus { source: src.name.clone(), rate: *c.rate.get(&unit)?, locked: c.valid.get(&unit).copied().unwrap_or(false) })
 }
 
 /// What a panel flag means for the model, as text for the window.
@@ -741,6 +984,7 @@ fn panel_change(d: &mut Desk, f: Flag) -> String {
     match (f.unit, f.cs, f.index) {
         (0x36, 0x12, _) => {
             d.monitor.knob_last = Some("speakers".into());
+            d.monitor.level_origin = Origin::Knob;
             "speakers volume".into()
         }
         (0x0a, 2, 4) => {
@@ -749,9 +993,10 @@ fn panel_change(d: &mut Desk, f: Flag) -> String {
             d.monitor.phones_origin = Origin::Knob;
             "headphones volume".into()
         }
+        (0x0a, 1, 4) => "headphones mute".into(),
         (0x36, 4, _) => "mute speakers".into(),
-        (0x36, 5, _) => "second speakers".into(),
-        (0x36, 0x0c, _) => "quieter".into(),
+        (0x36, 5, _) => "quieter".into(),
+        (0x36, 0x0c, _) => "second speakers".into(),
         (0x36, 0, _) | (0x36, 1, _) => "listen mode".into(),
         (0x36, 7, _) | (0x36, 8, _) => "talkback".into(),
         (u, c, i) => format!("unit 0x{u:02x} control 0x{c:02x} #{i}"),
@@ -764,9 +1009,10 @@ fn adopt(p: &Profile, d: &mut Desk, readings: &[Reading], outside: bool) {
     let mut mode = None;
     for r in readings {
         match *r {
-            Reading::MonitorLevel(db) if (db - d.monitor.level).abs() > 0.01 => {
+            Reading::MonitorLevel(db) => {
+                // Read back truthfully (protocol §4): what the card plays.
                 d.monitor.level = db;
-                d.monitor.level_origin = Origin::Knob;
+                d.monitor.level_origin = Origin::Hardware;
             }
             Reading::DimDepth(db) => d.monitor.dim_depth = db,
             Reading::AltTrim(db) => d.monitor.alt_trim = db,
@@ -778,9 +1024,8 @@ fn adopt(p: &Profile, d: &mut Desk, readings: &[Reading], outside: bool) {
             Reading::Talkback(b) => d.monitor.talkback = b,
             Reading::Polarity(b) => d.monitor.polarity = b,
             Reading::PhonesMute(b) => d.monitor.phones_mute = b,
-            Reading::Rate(_) => {}
             Reading::BusMaster { cn, db } if outside => {
-                if let Some(k) = p.file.buses.iter().position(|b| b.master.as_ref().is_some_and(|m| m.audible && m.cn[0] == cn)) {
+                if let Some(k) = p.file.buses.iter().position(|b| b.master.as_ref().is_some_and(|m| m.audible && m.cn.contains(&cn))) {
                     d.mixes[k].master = db.clamp(crate::desk::OFF_DB, 0.0);
                 }
             }
@@ -812,11 +1057,24 @@ fn adopt(p: &Profile, d: &mut Desk, readings: &[Reading], outside: bool) {
 }
 
 /// Run the daemon in this process until it is told to quit.
-pub fn main(json_logs: bool) -> Result<()> {
-    let _ = json_logs;
-    let lock = crate::runtime::Lock::try_acquire()?.ok_or_else(|| anyhow::anyhow!("another audient-desk daemon or lab run is active"))?;
-    let cfg = Config { socket: crate::runtime::socket_path(), store: Store::default_location(), neighbours: true };
-    let h = spawn(cfg, Box::new(bus::UsbBus))?;
+pub fn main() -> Result<()> {
+    let (lock, cfg, bus): (_, _, Box<dyn Bus>) = if crate::runtime::simulated() {
+        let card = crate::sim::SimCard::new();
+        for (ch, db) in [(0, -18.0), (1, -40.0), (10, -12.0), (11, -14.0), (12, -20.0), (13, -22.0)] {
+            card.set_input_level(ch, db);
+        }
+        let store = Store::new(std::env::temp_dir().join(format!("audient-desk-sim-{}", rustix::process::getuid().as_raw())));
+        (None, Config { socket: crate::runtime::socket_path(), store, neighbours: false }, Box::new(bus::SimBus::with(card)))
+    } else {
+        let lock =
+            crate::runtime::Lock::try_acquire()?.ok_or_else(|| anyhow::anyhow!("another audient-desk daemon or lab run is active"))?;
+        (
+            Some(lock),
+            Config { socket: crate::runtime::socket_path(), store: Store::default_location(), neighbours: true },
+            Box::new(bus::UsbBus),
+        )
+    };
+    let h = spawn(cfg, bus)?;
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     for sig in [signal_hook::consts::SIGINT, signal_hook::consts::SIGTERM] {
         signal_hook::flag::register(sig, stop.clone())?;
@@ -838,11 +1096,15 @@ pub fn connect(enc: Encoding) -> Result<ipc::Client, ipc::ClientError> {
         other => return other,
     }
     let exe = std::env::current_exe()?;
+    // Its own process group, so Ctrl-C in `watch` does not take it down,
+    // and a log next to the socket, since no journal collects it.
+    let log = std::fs::OpenOptions::new().create(true).append(true).open(crate::runtime::runtime_dir().join("audient-desk.log"))?;
     std::process::Command::new(exe)
         .arg("daemon")
         .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
+        .stdout(log.try_clone()?)
+        .stderr(log)
+        .process_group(0)
         .spawn()?;
     let start = Instant::now();
     loop {

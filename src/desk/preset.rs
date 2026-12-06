@@ -103,7 +103,18 @@ impl Preset {
         if self.loopback.as_ref().is_none_or(|m| d.mix_idx(m).is_some()) {
             d.loopback = self.loopback.clone();
         }
+        d.link_pairs(p);
         d
+    }
+
+    /// The first output this preset would switch to a computer pair that
+    /// bypasses the volume knob: loading it needs the same confirmation as
+    /// the switch itself (§6.2), since nothing can lower a pair.
+    pub fn needs_confirm(&self, p: &Profile, desk: &Desk) -> Option<String> {
+        desk.outputs.iter().find_map(|o| {
+            let src = self.outputs.get(&o.key)?;
+            (*src != o.source && matches!(src, OutSource::Direct(_)) && Desk::bypasses_knob(p, &o.key, src)).then(|| o.key.clone())
+        })
     }
 
     /// Does the desk differ from this preset in any preset field?

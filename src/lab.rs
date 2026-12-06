@@ -33,7 +33,7 @@ pub struct Bench {
 /// Open the one iD14 MKII on the bus for lab work.
 pub fn open() -> Result<Bench> {
     let lock = Lock::try_acquire()?.ok_or_else(|| anyhow!("the daemon or another lab run holds the card; stop it first"))?;
-    let cards: Vec<CardInfo> = usb::enumerate().into_iter().filter(|c| profile::for_usb(c.vendor, c.product).is_some()).collect();
+    let cards: Vec<CardInfo> = usb::enumerate()?.into_iter().filter(|c| profile::for_usb(c.vendor, c.product).is_some()).collect();
     runtime::clear_stale_halt_markers(&cards.iter().map(CardInfo::instance).collect::<Vec<_>>());
     let info = match cards.as_slice() {
         [one] => one.clone(),

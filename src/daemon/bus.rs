@@ -9,7 +9,8 @@ use crate::transport::{Link, Policy};
 
 pub trait Bus: Send {
     /// Audient cards present now.
-    fn scan(&mut self) -> Vec<CardInfo>;
+    /// `None` when the bus could not be listed this time.
+    fn scan(&mut self) -> Option<Vec<CardInfo>>;
     fn open(&mut self, info: &CardInfo, profile: Arc<Profile>, policy: Policy) -> Result<Link, OpenError>;
     /// A real bus: other programs, virtual machines and the kernel's ALSA
     /// card matter.
@@ -19,10 +20,16 @@ pub trait Bus: Send {
 pub struct UsbBus;
 
 impl Bus for UsbBus {
-    fn scan(&mut self) -> Vec<CardInfo> {
-        let cards: Vec<CardInfo> = usb::enumerate().into_iter().filter(|c| c.vendor == crate::profile::AUDIENT_VENDOR).collect();
+    fn scan(&mut self) -> Option<Vec<CardInfo>> {
+        let cards: Vec<CardInfo> = match usb::enumerate() {
+            Ok(c) => c.into_iter().filter(|c| c.vendor == crate::profile::AUDIENT_VENDOR).collect(),
+            Err(e) => {
+                tracing::warn!("listing USB devices: {e}");
+                return None;
+            }
+        };
         crate::runtime::clear_stale_halt_markers(&cards.iter().map(CardInfo::instance).collect::<Vec<_>>());
-        cards
+        Some(cards)
     }
 
     fn open(&mut self, info: &CardInfo, profile: Arc<Profile>, policy: Policy) -> Result<Link, OpenError> {
@@ -52,8 +59,8 @@ impl SimBus {
 }
 
 impl Bus for SimBus {
-    fn scan(&mut self) -> Vec<CardInfo> {
-        self.cards.lock().unwrap().iter().filter(|c| c.plugged()).map(SimCard::info).collect()
+    fn scan(&mut self) -> Option<Vec<CardInfo>> {
+        Some(self.cards.lock().unwrap().iter().filter(|c| c.plugged()).map(SimCard::info).collect())
     }
 
     fn open(&mut self, info: &CardInfo, profile: Arc<Profile>, policy: Policy) -> Result<Link, OpenError> {

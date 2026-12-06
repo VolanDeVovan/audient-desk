@@ -70,6 +70,8 @@ pub enum Req {
     PresetLoad {
         device: Option<String>,
         name: String,
+        /// The user agreed to outputs that bypass the volume knob.
+        confirmed: bool,
     },
     PresetSave {
         device: Option<String>,
@@ -93,6 +95,8 @@ pub enum Req {
     },
     /// Look for cards again now.
     Rescan,
+    /// Restart PipeWire so the nodes take the names in the config.
+    RestartPipeWire,
     Quit,
 }
 
@@ -126,6 +130,8 @@ pub enum DaemonError {
     FirstRunPending,
     #[error("nothing to {0}")]
     Nothing(String),
+    #[error("{0}: not yet verified on this interface, so nothing was sent")]
+    Unverified(String),
     #[error(transparent)]
     Op(#[from] OpError),
     #[error("{0}")]
@@ -187,6 +193,41 @@ pub struct DeviceStatus {
     pub changed_outside: Option<String>,
     /// Codes the model writes on the simulator but not yet on this card.
     pub unverified_skipped: usize,
+    pub clock: Option<ClockStatus>,
+    /// The saved state could not be read and was moved here; the card
+    /// starts from the factory state.
+    pub broken_state: Option<String>,
+    /// The named PipeWire nodes; `None` where the daemon does not manage
+    /// PipeWire (the simulator).
+    pub pipewire: Option<PipeWireStatus>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PipeWireStatus {
+    /// The card's PipeWire profile; audient-desk needs `pro-audio`.
+    pub profile: Option<String>,
+    /// The node config on disk holds the names in the model.
+    pub config_current: bool,
+    pub nodes: Vec<PipeWireNode>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PipeWireNode {
+    pub name: String,
+    /// The name in the model.
+    pub wanted: String,
+    /// The name PipeWire runs it with; `None` if the node is not there.
+    pub running: Option<String>,
+    /// Applications playing into it or recording from it.
+    pub apps: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ClockStatus {
+    pub source: String,
+    pub rate: u32,
+    /// The selected source has a valid clock.
+    pub locked: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

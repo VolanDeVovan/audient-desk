@@ -1,0 +1,620 @@
+//! The mixer window: state, messages and the Mixer view (spec §8.1–§8.3).
+
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use iced::futures::SinkExt;
+use iced::widget::{
+    Space, button, canvas, center, column, container, mouse_area, opaque, row, scrollable, slider, stack, text, text_input,
+};
+use iced::{Alignment, Background, Border, Color, Element, Length, Subscription, Task, Theme};
+
+use super::model::{self, Led, OutputRow, fmt_level, parse_level};
+use super::widgets::{self, BG, DIM, Fader, Knob, LINE, MeterBar, PANEL, TEXT};
+use crate::desk::ops::{Op, OpError, fmt_pan};
+use crate::desk::{Desk, Listen, OFF_DB, OutSource};
+use crate::device::Meters;
+use crate::ipc::{CardState, Client, DaemonError, DeviceStatus, Encoding, Event, Problem, Req, Status};
+use crate::profile::{self, Profile};
+
+mod matrix;
+mod mixer;
+
+const HOLD: Duration = Duration::from_secs(2);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tab {
+    Mixer,
+    Inputs,
+    Device,
+}
+
+#[derive(Debug, Clone)]
+pub enum Incoming {
+    Status(Status),
+    Meters(Meters),
+    Panel(String),
+    Lost(String),
+}
+
+#[derive(Debug, Clone)]
+pub enum Message {
+    Daemon(Incoming),
+    Apply(Op),
+    Done(Result<(), String>),
+    NeedsConfirm(Op, Option<f32>),
+    Confirm(bool),
+    Edit(usize),
+    Tab(Tab),
+    Undo,
+    Redo,
+    Rescan,
+    Typing(String, usize, String),
+    TypeDone,
+    /// Typing a pan in the Matrix: input, mix, text (`L30`, `C`, `R100`).
+    PanTyping(String, usize, String),
+    PanDone,
+    Menu(Option<String>),
+    /// Open or fold a strip group (Digital 1–8 starts folded).
+    Fold(&'static str),
+    /// Strips or the Matrix table (spec §8.2).
+    Matrix(bool),
+    Fader(String, usize, f32),
+    Master(usize, f32),
+    Speakers(f32),
+    Phones(f32),
+    /// Clear held clip lights: bus meters or input meters, by row.
+    ClearClips(bool, Vec<usize>),
+    Tick,
+}
+
+pub struct App {
+    status: Option<Status>,
+    profile: Option<Arc<Profile>>,
+    lost: Option<String>,
+    editing: usize,
+    tab: Tab,
+    typing: Option<(String, usize, String)>,
+    typing_pan: Option<(String, usize, String)>,
+    menu: Option<String>,
+    open_groups: Vec<&'static str>,
+    matrix: bool,
+    confirm: Option<(Op, Option<f32>)>,
+    error: Option<(String, Instant)>,
+    panel: Option<(String, Instant)>,
+    meters: Option<Meters>,
+    holds_in: Vec<(f32, Instant)>,
+    holds_bus: Vec<(f32, Instant)>,
+    /// Clip lights stay on until clicked: the firmware clears its own flag.
+    clip_in: Vec<bool>,
+    clip_bus: Vec<bool>,
+    requests: Arc<Mutex<Option<Client>>>,
+}
+
+pub fn run() -> iced::Result {
+    iced::application(App::new, App::update, App::view)
+        .title("audient-desk")
+        .theme(|_: &App| App::theme())
+        .subscription(App::subscription)
+        .window_size((1200.0, 760.0))
+        .run()
+}
+
+impl App {
+    fn new() -> (App, Task<Message>) {
+        let app = App {
+            status: None,
+            profile: None,
+            lost: None,
+            editing: 0,
+            tab: Tab::Mixer,
+            typing: None,
+            typing_pan: None,
+            menu: None,
+            open_groups: vec!["Mics", "Computer"],
+            matrix: false,
+            confirm: None,
+            error: None,
+            panel: None,
+            meters: None,
+            holds_in: vec![],
+            holds_bus: vec![],
+            clip_in: vec![],
+            clip_bus: vec![],
+            requests: Arc::new(Mutex::new(None)),
+        };
+        (app, Task::none())
+    }
+
+    /// A window with a given status, for rendering without a daemon.
+    pub fn preview(status: Status, meters: Option<Meters>) -> App {
+        let mut app = App::new().0;
+        let _ = app.update(Message::Daemon(Incoming::Status(status)));
+        if let Some(m) = meters {
+            let _ = app.update(Message::Daemon(Incoming::Meters(m)));
+        }
+        app
+    }
+
+    pub fn select_mix(&mut self, k: usize) {
+        self.editing = k;
+    }
+
+    /// Show a page by name, for screenshots: `mixer`, `matrix`, `inputs`,
+    /// `device`.
+    pub fn show(&mut self, page: &str) {
+        self.matrix = page == "matrix";
+        self.tab = match page {
+            "inputs" => Tab::Inputs,
+            "device" => Tab::Device,
+            _ => Tab::Mixer,
+        };
+    }
+
+    pub fn theme() -> Theme {
+        Theme::custom(
+            "audient-desk",
+            iced::theme::Palette {
+                background: BG,
+                text: TEXT,
+                primary: widgets::TEAL,
+                success: widgets::GREEN,
+                warning: widgets::AMBER,
+                danger: widgets::RED,
+            },
+        )
+    }
+
+    fn device(&self) -> Option<&DeviceStatus> {
+        self.status.as_ref()?.devices.first()
+    }
+
+    fn subscription(&self) -> Subscription<Message> {
+        Subscription::batch([
+            Subscription::run(daemon_events).map(Message::Daemon),
+            iced::time::every(Duration::from_millis(100)).map(|_| Message::Tick),
+        ])
+    }
+
+    fn send(&self, req: Req) -> Task<Message> {
+        let requests = self.requests.clone();
+        let op = match &req {
+            Req::Apply { op, .. } => Some(op.clone()),
+            _ => None,
+        };
+        Task::perform(
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    let mut guard = requests.lock().unwrap();
+                    if guard.is_none() {
+                        *guard = Some(crate::daemon::connect(Encoding::Binary)?);
+                    }
+                    let r = guard.as_mut().unwrap().request(req);
+                    if matches!(r, Err(crate::ipc::ClientError::Io(_) | crate::ipc::ClientError::NotRunning)) {
+                        *guard = None;
+                    }
+                    r.map(|_| ())
+                })
+                .await
+                .map_err(|e| crate::ipc::ClientError::Io(std::io::Error::other(e)))
+                .and_then(|r| r)
+            },
+            move |r| match r {
+                Ok(()) => Message::Done(Ok(())),
+                Err(crate::ipc::ClientError::Daemon(DaemonError::Op(OpError::NeedsConfirm { lowers_master_to, .. }))) => {
+                    Message::NeedsConfirm(op.clone().unwrap(), lowers_master_to)
+                }
+                Err(e) => Message::Done(Err(e.to_string())),
+            },
+        )
+    }
+
+    fn apply(&self, op: Op) -> Task<Message> {
+        self.send(Req::Apply { device: None, op })
+    }
+
+    fn update(&mut self, m: Message) -> Task<Message> {
+        match m {
+            Message::Daemon(Incoming::Status(s)) => {
+                self.lost = None;
+                if let Some(d) = s.devices.first()
+                    && self.profile.as_ref().is_none_or(|p| p.model() != d.model)
+                {
+                    self.profile = profile::by_model(&d.model).map(Arc::new);
+                }
+                if let Some(d) = s.devices.first() {
+                    self.editing = self.editing.min(d.desk.mixes.len().saturating_sub(1));
+                }
+                self.status = Some(s);
+            }
+            Message::Daemon(Incoming::Meters(m)) => {
+                let now = Instant::now();
+                hold(&mut self.holds_in, &m.inputs, now);
+                hold(&mut self.holds_bus, &m.buses, now);
+                latch(&mut self.clip_in, &m.in_clip);
+                latch(&mut self.clip_bus, &m.bus_clip);
+                self.meters = Some(m);
+            }
+            Message::Daemon(Incoming::Panel(what)) => self.panel = Some((format!("{what} changed on the interface"), Instant::now())),
+            Message::Daemon(Incoming::Lost(why)) => {
+                self.lost = Some(why);
+                self.meters = None;
+            }
+            Message::Apply(op) => return self.apply(op),
+            Message::Fader(input, mix, db) => return self.apply(Op::SendLevel { input, mix: self.mix_key(mix), db }),
+            Message::Master(k, db) => return self.apply(Op::Master { mix: self.mix_key(k), db }),
+            Message::Speakers(db) => return self.apply(Op::MonitorLevel { db }),
+            Message::Phones(db) => return self.apply(Op::PhonesLevel { db }),
+            Message::Done(Ok(())) => {}
+            Message::Done(Err(e)) => self.error = Some((e, Instant::now())),
+            Message::NeedsConfirm(op, lowered) => self.confirm = Some((op, lowered)),
+            Message::Confirm(yes) => {
+                if let Some((Op::OutputSource { output, source, .. }, _)) = self.confirm.take()
+                    && yes
+                {
+                    return self.apply(Op::OutputSource { output, source, confirmed: true });
+                }
+            }
+            Message::Edit(k) => self.editing = k,
+            Message::Tab(t) => self.tab = t,
+            Message::Undo => return self.send(Req::Undo { device: None }),
+            Message::Redo => return self.send(Req::Redo { device: None }),
+            Message::Rescan => return self.send(Req::Rescan),
+            Message::Typing(input, mix, t) => self.typing = Some((input, mix, t)),
+            Message::TypeDone => {
+                if let Some((_, _, t)) = &self.typing
+                    && parse_level(t).is_none()
+                {
+                    self.error = Some((format!("{t}: type a level such as -6 or -inf"), Instant::now()));
+                }
+                if let Some((input, mix, t)) = self.typing.take()
+                    && let Some(db) = parse_level(&t)
+                {
+                    let op = if input.is_empty() {
+                        Op::Master { mix: self.mix_key(mix), db }
+                    } else {
+                        Op::SendLevel { input, mix: self.mix_key(mix), db }
+                    };
+                    return self.apply(op);
+                }
+            }
+            Message::PanTyping(input, mix, t) => self.typing_pan = Some((input, mix, t)),
+            Message::PanDone => {
+                if let Some((input, mix, t)) = self.typing_pan.take() {
+                    match crate::desk::ops::parse_pan(&t) {
+                        Some(pan) => return self.apply(Op::SendPan { input, mix: self.mix_key(mix), pan }),
+                        None => self.error = Some((format!("{t}: pan is L100 … C … R100"), Instant::now())),
+                    }
+                }
+            }
+            Message::Menu(m) => self.menu = if self.menu == m { None } else { m },
+            Message::Matrix(on) => self.matrix = on,
+            Message::Fold(g) => {
+                if let Some(i) = self.open_groups.iter().position(|x| *x == g) {
+                    self.open_groups.remove(i);
+                } else {
+                    self.open_groups.push(g);
+                }
+            }
+            Message::ClearClips(buses, rows) => {
+                let latched = if buses { &mut self.clip_bus } else { &mut self.clip_in };
+                for r in rows {
+                    if let Some(c) = latched.get_mut(r) {
+                        *c = false;
+                    }
+                }
+            }
+            Message::Tick => {
+                let now = Instant::now();
+                if self.error.as_ref().is_some_and(|(_, t)| now.duration_since(*t) > Duration::from_secs(6)) {
+                    self.error = None;
+                }
+                if self.panel.as_ref().is_some_and(|(_, t)| now.duration_since(*t) > Duration::from_secs(3)) {
+                    self.panel = None;
+                }
+            }
+        }
+        Task::none()
+    }
+
+    fn mix_key(&self, k: usize) -> String {
+        self.device().and_then(|d| d.desk.mixes.get(k)).map(|m| m.key.clone()).unwrap_or_default()
+    }
+
+    // ---- view ---------------------------------------------------------------
+
+    pub fn view(&self) -> Element<'_, Message> {
+        let body: Element<'_, Message> = match (self.device(), &self.profile) {
+            (Some(d), Some(p)) => {
+                let page = match self.tab {
+                    Tab::Mixer => self.mixer(p, d),
+                    Tab::Inputs | Tab::Device => center(text("This page is part of the next step.").color(DIM)).into(),
+                };
+                // Outputs and Volume stay on every page (spec §8.1).
+                row![page, self.right(p, d)].height(Length::Fill).into()
+            }
+            _ => self.no_device(),
+        };
+        let main = column![self.header(), body, self.status_bar()];
+        let base = container(main).style(|_| bg(BG)).width(Length::Fill).height(Length::Fill);
+        let mut layers = stack![base];
+        if let Some(sheet) = self.sheet() {
+            layers = layers.push(opaque(center(sheet).style(|_| bg(Color { a: 0.6, ..Color::BLACK }))));
+        }
+        layers.into()
+    }
+
+    fn header(&self) -> Element<'_, Message> {
+        let name = self.device().map(|d| d.name.clone()).unwrap_or_else(|| "audient-desk".into());
+        let tab = |t: Tab, label: &'static str| {
+            button(text(label).size(14)).style(move |_, _| flat(if self.tab == t { TEXT } else { DIM })).on_press(Message::Tab(t))
+        };
+        let preset = self.device().map(|d| {
+            let n = d.preset.clone().unwrap_or_else(|| "—".into());
+            if d.preset_changed { format!("{n} · changed") } else { n }
+        });
+        let undo = button(text("↶").size(16))
+            .style(|_, _| flat(TEXT))
+            .on_press_maybe(self.device().and_then(|d| d.undo.as_ref()).map(|_| Message::Undo));
+        let redo = button(text("↷").size(16))
+            .style(|_, _| flat(TEXT))
+            .on_press_maybe(self.device().and_then(|d| d.redo.as_ref()).map(|_| Message::Redo));
+        container(
+            row![
+                text(name).size(15),
+                Space::new().width(24),
+                tab(Tab::Mixer, "Mixer"),
+                tab(Tab::Inputs, "Inputs"),
+                tab(Tab::Device, "Device"),
+                Space::new().width(Length::Fill),
+                text("Preset").color(DIM).size(13),
+                text(preset.unwrap_or_default()).size(13),
+                Space::new().width(16),
+                undo,
+                redo,
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        )
+        .padding([6, 12])
+        .style(|_| panel_style(PANEL))
+        .into()
+    }
+
+    fn status_bar(&self) -> Element<'_, Message> {
+        let (dot, left) = match (&self.lost, self.device()) {
+            (Some(why), _) => (widgets::RED, format!("Driver not reachable: {why}")),
+            (None, Some(d)) => match &d.state {
+                CardState::Ok => (
+                    widgets::GREEN,
+                    match &d.clock {
+                        Some(c) => format!(
+                            "Driver running  |  {} kHz · {} clock{}",
+                            fmt_khz(c.rate),
+                            c.source,
+                            if c.locked { "" } else { " · not locked" }
+                        ),
+                        None => "Driver running".to_string(),
+                    },
+                ),
+                CardState::ReadOnly { reason } => (widgets::AMBER, format!("Read-only: {reason}")),
+                CardState::Halted { .. } => (widgets::RED, "Interface stopped responding".to_string()),
+            },
+            (None, None) => (widgets::AMBER, "No interface".to_string()),
+        };
+        let right = if let Some((e, _)) = &self.error {
+            text(e.clone()).color(widgets::RED)
+        } else if let Some((p, _)) = &self.panel {
+            text(p.clone()).color(DIM)
+        } else if let (Some(d), Some(p)) = (self.device(), &self.profile) {
+            let mut h = model::hint(p, &d.desk, self.editing);
+            if d.unverified_skipped > 0 {
+                h = format!("{h} · {} settings not yet verified on this interface", d.unverified_skipped);
+            }
+            text(h).color(DIM)
+        } else {
+            text("")
+        };
+        container(
+            row![text("●").color(dot).size(10), text(left).size(12), Space::new().width(Length::Fill), right.size(12)]
+                .spacing(8)
+                .align_y(Alignment::Center),
+        )
+        .padding([5, 12])
+        .style(|_| panel_style(PANEL))
+        .into()
+    }
+
+    fn no_device(&self) -> Element<'_, Message> {
+        let problems = self.status.as_ref().map(|s| s.problems.clone()).unwrap_or_default();
+        let (title, what) = match problems.first() {
+            None if self.lost.is_some() => {
+                ("Driver is not running".to_string(), "Start it with `systemctl --user start audient-desk`.".to_string())
+            }
+            None | Some(Problem::NotFound) => ("Interface not found".into(), "Connect the iD14 MKII by USB.".into()),
+            Some(Problem::NoAccess { .. }) => {
+                ("No access to the interface".into(), "Run `audient-desk udev install` as root, then replug the interface.".into())
+            }
+            Some(Problem::UsedBy { process, pid, .. }) => {
+                (format!("Interface is used by {process}"), format!("Quit {process} (pid {pid}); audient-desk takes over then."))
+            }
+            Some(Problem::InVirtualMachine { .. }) => ("Interface is in a virtual machine".into(), "Give it back to this computer.".into()),
+        };
+        center(
+            column![text(title).size(20), text(what).color(DIM), button(text("Scan again")).on_press(Message::Rescan)]
+                .spacing(12)
+                .align_x(Alignment::Center),
+        )
+        .into()
+    }
+
+    fn sheet(&self) -> Option<Element<'_, Message>> {
+        let d = self.device()?;
+        if let Some((Op::OutputSource { output, source, .. }, lowered)) = &self.confirm {
+            let p = self.profile.as_ref()?;
+            let name = p.output(output).map(|o| o.label.clone()).unwrap_or_default();
+            let what = match (source, lowered) {
+                (OutSource::Mix(m), Some(db)) => {
+                    format!("{} master, lowered to the current volume ({})", d.desk.mix_name(m), fmt_level(*db))
+                }
+                _ => "Nothing lowers it for you.".into(),
+            };
+            return Some(card(column![
+                text(format!("{name} will bypass the volume knob")).size(18),
+                text("The knob on the interface will no longer change what it plays.").color(DIM),
+                text(what).color(DIM),
+                row![button(text("Cancel")).on_press(Message::Confirm(false)), button(text("Switch")).on_press(Message::Confirm(true))]
+                    .spacing(8),
+            ]));
+        }
+        match &d.state {
+            CardState::Halted { .. } => Some(card(column![
+                text("Interface stopped responding").size(18),
+                text("Replug its USB cable. audient-desk sends nothing to it until then.").color(DIM),
+            ])),
+            CardState::ReadOnly { reason } if !d.first_run_done || reason.contains("firmware") => {
+                Some(card(column![text("Read-only").size(18), text(reason.clone()).color(DIM)]))
+            }
+            _ => None,
+        }
+    }
+}
+
+fn fmt_khz(hz: u32) -> String {
+    let k = hz as f32 / 1000.0;
+    if k.fract() == 0.0 { format!("{k:.0}") } else { format!("{k:.1}") }
+}
+
+fn latch(latched: &mut Vec<bool>, flags: &[bool]) {
+    latched.resize(flags.len(), false);
+    for (l, f) in latched.iter_mut().zip(flags) {
+        *l |= *f;
+    }
+}
+
+fn hold(holds: &mut Vec<(f32, Instant)>, levels: &[f32], now: Instant) {
+    holds.resize(levels.len(), (OFF_DB, now));
+    for (h, &l) in holds.iter_mut().zip(levels) {
+        if l >= h.0 || now.duration_since(h.1) > HOLD {
+            *h = (l, now);
+        }
+    }
+}
+
+/// Events from the daemon, reconnecting when it goes away.
+fn daemon_events() -> impl iced::futures::Stream<Item = Incoming> {
+    iced::stream::channel(64, async |mut out: iced::futures::channel::mpsc::Sender<Incoming>| {
+        loop {
+            let (tx, rx) = std::sync::mpsc::channel::<Incoming>();
+            let reader = tokio::task::spawn_blocking(move || {
+                let mut c = match crate::daemon::connect(Encoding::Binary) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        let _ = tx.send(Incoming::Lost(e.to_string()));
+                        return;
+                    }
+                };
+                match c.request(Req::Subscribe { meters: true }) {
+                    Ok(crate::ipc::Reply::Status(s)) => {
+                        let _ = tx.send(Incoming::Status(s));
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        let _ = tx.send(Incoming::Lost(e.to_string()));
+                        return;
+                    }
+                }
+                loop {
+                    let msg = match c.next_event() {
+                        Ok(Event::Status(s)) => Incoming::Status(s),
+                        Ok(Event::Meters { meters, .. }) => Incoming::Meters(meters),
+                        Ok(Event::Panel { what, .. }) => Incoming::Panel(what),
+                        Err(e) => {
+                            let _ = tx.send(Incoming::Lost(e.to_string()));
+                            return;
+                        }
+                    };
+                    if tx.send(msg).is_err() {
+                        return;
+                    }
+                }
+            });
+            let rx = Arc::new(Mutex::new(rx));
+            loop {
+                let rx2 = rx.clone();
+                let next = tokio::task::spawn_blocking(move || rx2.lock().unwrap().recv()).await;
+                match next {
+                    Ok(Ok(m)) => {
+                        let lost = matches!(m, Incoming::Lost(_));
+                        if out.send(m).await.is_err() {
+                            return;
+                        }
+                        if lost {
+                            break;
+                        }
+                    }
+                    _ => break,
+                }
+            }
+            let _ = reader.await;
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    })
+}
+
+// ---- styles -----------------------------------------------------------------
+
+fn bg(c: Color) -> container::Style {
+    container::Style { background: Some(Background::Color(c)), text_color: Some(TEXT), ..Default::default() }
+}
+
+fn panel_style(c: Color) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(c)),
+        border: Border { color: LINE, width: 0.0, radius: 4.0.into() },
+        text_color: Some(TEXT),
+        ..Default::default()
+    }
+}
+
+fn flat(c: Color) -> button::Style {
+    button::Style { background: None, text_color: c, border: Border::default(), ..Default::default() }
+}
+
+fn value_style() -> button::Style {
+    button::Style {
+        background: Some(Background::Color(BG)),
+        text_color: TEXT,
+        border: Border { color: LINE, width: 1.0, radius: 3.0.into() },
+        ..Default::default()
+    }
+}
+
+fn pill(on: bool, c: Color, edited: bool) -> button::Style {
+    button::Style {
+        background: Some(Background::Color(if on { c } else { Color::from_rgb(0.16, 0.165, 0.18) })),
+        text_color: if on { BG } else { DIM },
+        border: Border { color: if edited { c } else { Color::TRANSPARENT }, width: 1.0, radius: 3.0.into() },
+        ..Default::default()
+    }
+}
+
+fn toggle_btn<'a>(label: &'a str, on: bool, c: Color, msg: Message) -> button::Button<'a, Message> {
+    button(text(label).size(12).align_x(Alignment::Center).width(Length::Fill))
+        .width(30)
+        .padding([3, 4])
+        .style(move |_, _| pill(on, c, false))
+        .on_press(msg)
+}
+
+fn knob_badge<'a>(on: bool) -> Element<'a, Message> {
+    if on {
+        container(text("knob").size(10).color(DIM)).padding([0, 6]).style(|_| panel_style(BG)).into()
+    } else {
+        text("").size(10).into()
+    }
+}
+
+fn card<'a>(content: iced::widget::Column<'a, Message>) -> Element<'a, Message> {
+    container(content.spacing(12).max_width(440)).padding(20).style(|_| panel_style(PANEL)).into()
+}

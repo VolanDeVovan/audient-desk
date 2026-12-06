@@ -15,6 +15,10 @@ pub enum Phase {
     Matrix,
     Masters,
     Routing,
+    /// In a diff, a master that goes up is written after the routing: an
+    /// output leaving a mix that bypasses the knob must not play it louder
+    /// for the moment between the two writes.
+    MastersUp,
     Record,
     Monitor,
     Inputs,
@@ -59,7 +63,10 @@ impl Image {
             .regs
             .iter()
             .filter(|(k, (_, d))| old.regs.get(k).is_none_or(|(_, od)| od != d))
-            .map(|(k, (ph, d))| (*ph, Request::set(k.unit, k.cs, k.cn, d.clone())))
+            .map(|(k, (ph, d))| {
+                let up = *ph == Phase::Masters && old.regs.get(k).is_some_and(|(_, od)| level(d) > level(od));
+                (if up { Phase::MastersUp } else { *ph }, Request::set(k.unit, k.cs, k.cn, d.clone()))
+            })
             .collect();
         v.sort_by_key(|(ph, _)| *ph);
         v.into_iter().map(|(_, r)| r).collect()
@@ -71,6 +78,11 @@ impl Image {
 }
 
 const CUT_CS: u8 = 0x04;
+
+/// A level register's value, for comparing louder and quieter.
+fn level(d: &[u8]) -> i16 {
+    d.get(..2).map(|b| i16::from_le_bytes([b[0], b[1]])).unwrap_or(i16::MIN)
+}
 
 /// The app's pan law (protocol §7), p ∈ [0, 1], in dB.
 pub fn pan_law(p: f32) -> (f32, f32) {

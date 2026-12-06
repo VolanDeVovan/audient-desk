@@ -10,7 +10,7 @@ use std::sync::mpsc::Sender;
 use crate::transport::usb::CardInfo;
 
 /// Programs that write to the card themselves.
-const WRITERS: [&str; 2] = ["bid", "MixiD"];
+const WRITERS: [&str; 2] = ["bid", "mixid"];
 
 /// The first process that writes to Audient cards or holds this card's
 /// device node, by name and pid.
@@ -23,7 +23,7 @@ pub fn other_writer(info: &CardInfo) -> Option<(String, u32)> {
             continue;
         }
         let comm = std::fs::read_to_string(e.path().join("comm")).unwrap_or_default().trim().to_string();
-        if WRITERS.contains(&comm.as_str()) {
+        if WRITERS.contains(&comm.to_ascii_lowercase().as_str()) {
             return Some((comm, pid));
         }
         if let Ok(fds) = std::fs::read_dir(e.path().join("fd"))
@@ -58,8 +58,16 @@ pub fn owned_control(name: &str) -> bool {
 /// Run `alsactl monitor` on the card and send the names of changed
 /// controls the model owns. Ends with the card.
 pub fn watch_alsa(card: u32, tx: Sender<String>) -> std::io::Result<std::thread::JoinHandle<()>> {
-    let mut child =
-        Command::new("alsactl").args(["monitor", &format!("hw:{card}")]).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
+    let mut cmd = Command::new("alsactl");
+    cmd.args(["monitor", &format!("hw:{card}")]).stdout(Stdio::piped()).stderr(Stdio::null());
+    // Outside systemd nothing else reaps it when the daemon dies.
+    // SAFETY: prctl is async-signal-safe and touches no memory of the parent.
+    unsafe {
+        std::os::unix::process::CommandExt::pre_exec(&mut cmd, || {
+            rustix::process::set_parent_process_death_signal(Some(rustix::process::Signal::KILL)).map_err(std::io::Error::from)
+        });
+    }
+    let mut child = cmd.spawn()?;
     let out = child.stdout.take().unwrap();
     std::thread::Builder::new().name("alsa-monitor".into()).spawn(move || {
         for line in std::io::BufReader::new(out).lines().map_while(Result::ok) {
@@ -88,21 +96,30 @@ pub fn parse_alsa_event(line: &str) -> Option<String> {
 /// PipeWire node names the packaged config creates (spec §7).
 pub const MIX_RECORDING_NODE: &str = "audient_desk.mix_recording";
 
-/// Mute or unmute a PipeWire node by name. A missing node is not an error:
-/// the config may not be installed.
-pub fn set_node_mute(node: &str, on: bool) -> std::io::Result<bool> {
-    let Some(id) = node_id(node)? else { return Ok(false) };
-    let st = Command::new("wpctl").args(["set-mute", &id.to_string(), if on { "1" } else { "0" }]).status()?;
+/// Mute or unmute a PipeWire node by id.
+pub fn set_mute(id: u64, on: bool) -> std::io::Result<bool> {
+    let st = Command::new("wpctl").args(["set-mute", &id.to_string(), if on { "1" } else { "0" }]).stderr(Stdio::null()).status()?;
     Ok(st.success())
 }
 
-fn node_id(name: &str) -> std::io::Result<Option<u64>> {
+/// The PipeWire graph as `pw-dump` prints it.
+pub fn pw_dump() -> std::io::Result<serde_json::Value> {
     let out = Command::new("pw-dump").stderr(Stdio::null()).output()?;
-    let v: serde_json::Value = serde_json::from_slice(&out.stdout).map_err(std::io::Error::other)?;
-    Ok(v.as_array()
-        .into_iter()
-        .flatten()
-        .find_map(|o| (o.pointer("/info/props/node.name")?.as_str()? == name).then(|| o.get("id")?.as_u64()).flatten()))
+    serde_json::from_slice(&out.stdout).map_err(std::io::Error::other)
+}
+
+pub fn node_id_in(dump: &serde_json::Value, name: &str) -> Option<u64> {
+    dump.as_array()?.iter().find_map(|o| (o.pointer("/info/props/node.name")?.as_str()? == name).then(|| o.get("id")?.as_u64()).flatten())
+}
+
+/// Restart the user's PipeWire, so it creates the nodes with the names in
+/// the config. Every stream is interrupted: only on the user's request.
+pub fn restart_pipewire() -> std::io::Result<bool> {
+    let st = Command::new("systemctl")
+        .args(["--user", "restart", "pipewire.service", "pipewire-pulse.service", "wireplumber.service"])
+        .stderr(Stdio::null())
+        .status()?;
+    Ok(st.success())
 }
 
 #[cfg(test)]

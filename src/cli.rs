@@ -91,9 +91,14 @@ pub enum VolumeTarget {
 
 /// `volume [speakers|phones] (+1|-1|<dB>)` against the current desk.
 pub fn volume(desk: &Desk, target: VolumeTarget, change: &str) -> Result<Op> {
+    let m = &desk.monitor;
     let now = match target {
-        VolumeTarget::Speakers => desk.monitor.level,
-        VolumeTarget::Phones => desk.monitor.phones,
+        VolumeTarget::Speakers => m.level,
+        // The card does not report the headphone knob: after a turn the
+        // model's value is stale, and a step from it could jump by tens of
+        // dB. Step from silence instead.
+        VolumeTarget::Phones if matches!(m.phones_origin, crate::desk::Origin::Knob | crate::desk::Origin::Unknown) => OFF_DB,
+        VolumeTarget::Phones => m.phones,
     };
     let absolute =
         change.ends_with("dB") || change.ends_with("db") || change.contains("inf") || !(change.starts_with('+') || change.starts_with('-'));
@@ -238,6 +243,12 @@ mod tests {
         assert_eq!(volume(&d, VolumeTarget::Speakers, "-1").unwrap(), Op::MonitorLevel { db: -2.0 });
         assert_eq!(volume(&d, VolumeTarget::Speakers, "-30.5dB").unwrap(), Op::MonitorLevel { db: -30.5 });
         assert_eq!(volume(&d, VolumeTarget::Phones, "+10").unwrap(), Op::PhonesLevel { db: -60.0 });
+        // A knob turn makes the saved headphone level stale.
+        d.monitor.phones = -10.0;
+        d.monitor.phones_origin = crate::desk::Origin::Knob;
+        assert_eq!(volume(&d, VolumeTarget::Phones, "+1").unwrap(), Op::PhonesLevel { db: -60.0 });
+        d.monitor.phones_origin = crate::desk::Origin::App;
+        assert_eq!(volume(&d, VolumeTarget::Phones, "+1").unwrap(), Op::PhonesLevel { db: -9.0 });
         assert_eq!(volume(&d, VolumeTarget::Speakers, "12").unwrap(), Op::MonitorLevel { db: 0.0 });
     }
 }

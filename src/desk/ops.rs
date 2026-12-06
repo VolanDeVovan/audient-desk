@@ -239,6 +239,8 @@ fn apply_inner(p: &Profile, d: &mut Desk, op: &Op) -> Result<(), OpError> {
                 for s in &mut d.inputs[li].sends {
                     s.pan = 0.0;
                 }
+                d.inputs[ri].mute = d.inputs[li].mute;
+                d.inputs[ri].solo = d.inputs[li].solo;
             } else {
                 // Split into two mono channels that sound the same as before.
                 let left = d.inputs[li].clone();

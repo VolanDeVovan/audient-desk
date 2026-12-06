@@ -69,7 +69,17 @@ pub enum Reading {
     Talkback(bool),
     Polarity(bool),
     PhonesMute(bool),
-    Rate(u32),
+    /// Clock selector pin, 1-based into the profile's clock sources.
+    ClockSource(u8),
+    /// Sample rate and validity of one clock source, by unit.
+    SourceRate {
+        unit: u8,
+        hz: u32,
+    },
+    SourceValid {
+        unit: u8,
+        ok: bool,
+    },
     /// Bus master shadow by FU 12 channel.
     BusMaster {
         cn: u8,
@@ -95,6 +105,8 @@ pub enum Report {
     /// A flag that is not explained by our own write: the panel.
     Panel(Flag),
     Read(Vec<Reading>),
+    /// The registers the kernel writes too, read for Accept.
+    Outside(Vec<Reading>),
     Meters(Meters),
     PowerLoss(bool),
     Disconnected,
@@ -106,12 +118,15 @@ pub enum Report {
 type Read = (Request, fn(&[u8]) -> Reading);
 
 /// Registers whose reads mean something, from the profile.
-fn monitor_reads(p: &Profile) -> Vec<Read> {
+/// Monitor registers to read. `unknown` adds the ones whose read-back is
+/// not known to be the truth (protocol §4): only a panel flag justifies
+/// trusting them, never a periodic read or our own write.
+fn monitor_reads(p: &Profile, unknown: bool) -> Vec<Read> {
     let m = &p.file.monitor;
     let mut v: Vec<Read> = Vec::new();
     let mut add = |def: &Option<crate::profile::RegDef>, f: fn(&[u8]) -> Reading| {
         if let Some(r) = p.reg_opt(def)
-            && matches!(r.read, Readable::Truth | Readable::Unknown)
+            && (r.read == Readable::Truth || (unknown && r.read == Readable::Unknown))
         {
             v.push((Request::get(r.unit, r.cs, r.cn, r.enc.wire_len()), f));
         }
@@ -129,12 +144,23 @@ fn monitor_reads(p: &Profile) -> Vec<Read> {
     if let Some(r) = p.reg_opt(&m.phones_mute) {
         v.push((Request::get(r.unit, r.cs, r.cn, 1), |b| Reading::PhonesMute(b[0] != 0)));
     }
+    // The clock, for the status line; read only, the kernel owns it.
+    if let Some(sel) = p.file.entities.get("clock_select").and_then(|e| e.id.get()) {
+        v.push((Request::get(sel, 1, 0, 1), |b| Reading::ClockSource(b[0])));
+    }
+    for src in p.file.clock_sources.iter().filter_map(|c| c.id.get()) {
+        v.push((Request::get(src, 1, 0, 4), |b| Reading::SourceRate {
+            unit: 0,
+            hz: u32::from_le_bytes(b[..4].try_into().unwrap_or([0; 4])),
+        }));
+        v.push((Request::get(src, 2, 0, 1), |b| Reading::SourceValid { unit: 0, ok: b[0] != 0 }));
+    }
     v
 }
 
 /// Registers that the kernel's ALSA controls write too. Their shadows hold
 /// the kernel's last write, which is what "Accept" takes.
-fn outside_reads(p: &Profile) -> Vec<Read> {
+pub fn outside_reads(p: &Profile) -> Vec<Read> {
     let mut v: Vec<Read> = Vec::new();
     if let Some(m) = p.reg_opt(&p.file.bus_master) {
         for cn in p.file.buses.iter().filter_map(|b| b.master.as_ref()).flat_map(|m| m.cn) {
@@ -163,7 +189,7 @@ fn outside_reads(p: &Profile) -> Vec<Read> {
 
 /// The read to repeat after a flag, if the register reads the truth.
 fn reread_for(p: &Profile, flag: Flag) -> Vec<Read> {
-    monitor_reads(p).into_iter().filter(|(r, _)| r.unit == flag.unit && r.cs == flag.cs).collect()
+    monitor_reads(p, true).into_iter().filter(|(r, _)| r.unit == flag.unit && r.cs == flag.cs).collect()
 }
 
 pub fn decode_meters(blocks: [&[u8]; 4]) -> Meters {
@@ -183,26 +209,38 @@ pub fn decode_meters(blocks: [&[u8]; 4]) -> Meters {
     }
 }
 
-/// Is the card showing the shadow pattern of a fresh power-on (protocol
-/// §12)? Our own writes never produce it: no source plays output e from
-/// code e + 1.
+/// Has the card been through a power-on since our last write (protocol
+/// §12)? Either half of the power-on shadow pattern is enough, because a
+/// write of ours between the loss and this check may have broken the
+/// other half. Our writes produce neither: no source plays output e from
+/// code e + 1, and Main's master is held at 0 dB, never at 0x8000.
 pub fn power_on_pattern(link: &mut Link) -> Result<bool, LinkError> {
     let p = link.profile().clone();
-    let Some(out) = p.reg_opt(&p.file.routing.out_reg) else { return Ok(false) };
-    let n = p.file.outputs.iter().map(|o| o.channels().len()).sum::<usize>() as u8;
-    for cn in 0..n {
-        if link.send(&Request::get(out.unit, out.cs, cn, 1))?[0] != cn + 1 {
-            return Ok(false);
+    if let Some(out) = p.reg_opt(&p.file.routing.out_reg) {
+        let n = p.file.outputs.iter().map(|o| o.channels().len()).sum::<usize>() as u8;
+        let mut all = n > 0;
+        for cn in 0..n {
+            if link.send(&Request::get(out.unit, out.cs, cn, 1))?[0] != cn + 1 {
+                all = false;
+                break;
+            }
+        }
+        if all {
+            return Ok(true);
         }
     }
     if let Some(m) = p.reg_opt(&p.file.bus_master) {
-        for cn in p.file.buses.iter().filter_map(|b| b.master.as_ref()).flat_map(|m| m.cn) {
+        let cns: Vec<u8> = p.file.buses.iter().filter_map(|b| b.master.as_ref()).flat_map(|m| m.cn).collect();
+        let mut all = !cns.is_empty();
+        for cn in cns {
             if link.send(&Request::get(m.unit, m.cs, cn, 2))? != [0x00, 0x80] {
-                return Ok(false);
+                all = false;
+                break;
             }
         }
+        return Ok(all);
     }
-    Ok(true)
+    Ok(false)
 }
 
 pub struct Worker {
@@ -211,11 +249,13 @@ pub struct Worker {
     reports: Box<dyn FnMut(Report) + Send>,
     watching: bool,
     own: VecDeque<(u8, u8, Instant)>,
+    /// Something of ours is on the card: a power loss would undo it.
+    wrote: bool,
 }
 
 impl Worker {
     pub fn new(link: Link, cmds: Receiver<Cmd>, reports: impl FnMut(Report) + Send + 'static) -> Self {
-        Worker { link, cmds, reports: Box::new(reports), watching: false, own: VecDeque::new() }
+        Worker { link, cmds, reports: Box::new(reports), watching: false, own: VecDeque::new(), wrote: false }
     }
 
     pub fn spawn(link: Link, reports: impl FnMut(Report) + Send + 'static) -> (Sender<Cmd>, std::thread::JoinHandle<()>) {
@@ -254,7 +294,11 @@ impl Worker {
         let mut next_reread = Instant::now();
         loop {
             let now = Instant::now();
-            let mut wake = next_events.min(next_reread);
+            // Nothing due: a read-only worker idles until a command comes.
+            let mut wake = now + Duration::from_secs(3600);
+            if policy == Policy::Full {
+                wake = wake.min(next_events).min(next_reread);
+            }
             if self.watching {
                 wake = wake.min(next_meters);
             }
@@ -281,7 +325,7 @@ impl Worker {
                 Ok(Cmd::Reread) => next_reread = Instant::now(),
                 Ok(Cmd::ReadOutside) => {
                     let reads = outside_reads(self.link.profile());
-                    if !self.read_all(reads) {
+                    if !self.read_all_as(reads, Report::Outside) {
                         return;
                     }
                 }
@@ -296,7 +340,24 @@ impl Worker {
             }
             if policy == Policy::Full && now >= next_reread {
                 next_reread = now + MONITOR_REREAD;
-                let reads = monitor_reads(self.link.profile());
+                // After a power loss the monitor section reads the firmware's
+                // defaults; adopting them would overwrite the saved state.
+                if self.wrote {
+                    match power_on_pattern(&mut self.link) {
+                        Ok(true) => {
+                            self.report(Report::PowerLoss(true));
+                            continue;
+                        }
+                        Ok(false) => {}
+                        Err(e) => {
+                            if !self.fail(e) {
+                                return;
+                            }
+                            continue;
+                        }
+                    }
+                }
+                let reads = monitor_reads(self.link.profile(), false);
                 if !self.read_all(reads) {
                     return;
                 }
@@ -321,6 +382,7 @@ impl Worker {
             match self.link.send(&r) {
                 Ok(_) => {
                     sent += 1;
+                    self.wrote = true;
                     if self.own.len() > 256 {
                         self.own.pop_front();
                     }
@@ -359,19 +421,26 @@ impl Worker {
                 break;
             }
             let flag = Flag { unit: d[3], cs: d[0], index: d[1] };
+            // Our own write raised it: we know the value, and a read-back of
+            // a register that does not report the truth would undo it.
+            if self.is_own(flag) {
+                continue;
+            }
             // A flag carries no value: re-read what it names (§6.3).
             let reads = reread_for(&p, flag);
             if !self.read_all(reads) {
                 return false;
             }
-            if !self.is_own(flag) {
-                self.report(Report::Panel(flag));
-            }
+            self.report(Report::Panel(flag));
         }
         true
     }
 
     fn read_all(&mut self, reads: Vec<Read>) -> bool {
+        self.read_all_as(reads, Report::Read)
+    }
+
+    fn read_all_as(&mut self, reads: Vec<Read>, as_report: fn(Vec<Reading>) -> Report) -> bool {
         let mut out = Vec::new();
         for (r, f) in reads {
             if self.link.check(&r).is_err() {
@@ -383,13 +452,15 @@ impl Worker {
                     Reading::BusMaster { db, .. } => Reading::BusMaster { cn: r.cn, db },
                     Reading::InputBoost { on, .. } => Reading::InputBoost { cn: r.cn, on },
                     Reading::InputPolarity { on, .. } => Reading::InputPolarity { cn: r.cn, on },
+                    Reading::SourceRate { hz, .. } => Reading::SourceRate { unit: r.unit, hz },
+                    Reading::SourceValid { ok, .. } => Reading::SourceValid { unit: r.unit, ok },
                     x => x,
                 }),
                 Err(e) => return self.fail(e),
             }
         }
         if !out.is_empty() {
-            self.report(Report::Read(out));
+            self.report(as_report(out));
         }
         true
     }
@@ -438,8 +509,8 @@ mod tests {
         assert!(w.write(vec![Request::set(0x36, 0x17, 1, db_bytes(-3.0))]));
         assert!(w.poll_events());
         assert!(!reports.lock().unwrap().iter().any(|r| matches!(r, Report::Panel(_))));
-        // The re-read after our own flag still updates the truth.
-        assert!(reports.lock().unwrap().iter().any(|r| matches!(r, Report::Read(v) if v.contains(&Reading::AltTrim(-3.0)))));
+        // Nor re-read: we know what we wrote.
+        assert!(!reports.lock().unwrap().iter().any(|r| matches!(r, Report::Read(_))));
         card.select_knob(KnobRole::Monitor);
         card.turn_knob(30.0);
         reports.lock().unwrap().clear();

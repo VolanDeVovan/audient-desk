@@ -293,3 +293,21 @@ fn builtins_exist_for_the_model() {
     }
     assert_eq!(builtin(&p, "Call").unwrap().loopback, None);
 }
+
+#[test]
+fn leaving_a_knob_bypassing_mix_moves_the_routing_before_raising_the_master() {
+    let p = p();
+    let mut d = Desk::factory(&p);
+    d.monitor.level = -40.0;
+    let before = d.clone();
+    op(&p, &mut d, Op::OutputSource { output: "speakers".into(), source: OutSource::Mix("a".into()), confirmed: true });
+    let on_a = image::build(&p, &d);
+    let into = on_a.diff(&image::build(&p, &before));
+    let master = |r: &crate::protocol::Request| r.unit == 0x0c;
+    let route = |r: &crate::protocol::Request| r.unit == 0x33;
+    // Going in, the master is lowered first.
+    assert!(into.iter().position(master).unwrap() < into.iter().position(route).unwrap());
+    // Coming back, the routing moves first and the master rises after.
+    let back = image::build(&p, &before).diff(&on_a);
+    assert!(back.iter().position(route).unwrap() < back.iter().position(master).unwrap());
+}

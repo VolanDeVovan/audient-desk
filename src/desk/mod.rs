@@ -288,6 +288,21 @@ impl Desk {
             self.loopback = fresh.loopback.clone();
         }
         self.fkeys.resize(fresh.fkeys.len(), FKey::Scroll);
+        self.link_pairs(p);
+    }
+
+    /// A linked pair's right input follows the left in mute and solo: a
+    /// solo left on the hidden right input would silence Main with no
+    /// control to clear it.
+    pub fn link_pairs(&mut self, p: &Profile) {
+        for def in &p.file.pairs {
+            if !self.pair(&def.key).is_some_and(|x| x.stereo) {
+                continue;
+            }
+            let (Some(l), Some(r)) = (self.input_idx(&def.inputs[0]), self.input_idx(&def.inputs[1])) else { continue };
+            self.inputs[r].mute = self.inputs[l].mute;
+            self.inputs[r].solo = self.inputs[l].solo;
+        }
     }
 
     pub fn input_idx(&self, key: &str) -> Option<usize> {

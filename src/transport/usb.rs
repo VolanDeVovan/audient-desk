@@ -56,11 +56,11 @@ impl CardInfo {
 }
 
 /// List Audient cards. Reads sysfs only: nothing is sent to the cards.
-pub fn enumerate() -> Vec<CardInfo> {
-    let Ok(list) = nusb::list_devices().wait() else {
-        return Vec::new();
-    };
-    list.filter(|d| d.vendor_id() == AUDIENT_VENDOR).map(|d| card_info(&d)).collect()
+/// A failed listing is an error, not an empty bus: an empty bus drops the
+/// sessions and the halt markers of hung cards.
+pub fn enumerate() -> std::io::Result<Vec<CardInfo>> {
+    let list = nusb::list_devices().wait().map_err(std::io::Error::other)?;
+    Ok(list.filter(|d| d.vendor_id() == AUDIENT_VENDOR).map(|d| card_info(&d)).collect())
 }
 
 fn card_info(d: &nusb::DeviceInfo) -> CardInfo {

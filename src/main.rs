@@ -20,6 +20,8 @@ struct Cli {
 enum Cmd {
     /// Run the driver (the systemd unit does this).
     Daemon,
+    /// Open the mixer window.
+    Mixer,
     /// Show the interface, its outputs and mixes.
     Status {
         #[arg(long)]
@@ -69,6 +71,9 @@ enum Cmd {
     Preset {
         action: PresetAction,
         name: Option<String>,
+        /// Load even if an output then bypasses the volume knob.
+        #[arg(long)]
+        yes: bool,
         #[arg(long)]
         device: Option<String>,
     },
@@ -191,7 +196,8 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.cmd {
         Cmd::Lab(cmd) => run_lab(cmd),
-        Cmd::Daemon => daemon::main(false),
+        Cmd::Daemon => daemon::main(),
+        Cmd::Mixer => audient_desk::ui::run().map_err(|e| anyhow!("{e}")),
         Cmd::Udev(UdevCmd::Install { print }) => udev_install(print),
         other => run_client(other),
     }
@@ -265,7 +271,7 @@ fn run_client(cmd: Cmd) -> Result<()> {
         Cmd::Cut { action } => switch(action, "cut")?,
         Cmd::Dim { action } => switch(action, "dim")?,
         Cmd::Alt { action } => switch(action, "alt")?,
-        Cmd::Preset { action, name, device } => {
+        Cmd::Preset { action, name, yes, device } => {
             let mut c = connect(false)?;
             let need = || name.clone().ok_or_else(|| anyhow!("name the preset"));
             match action {
@@ -276,7 +282,7 @@ fn run_client(cmd: Cmd) -> Result<()> {
                         }
                     }
                 }
-                PresetAction::Load => drop(c.request(Req::PresetLoad { device, name: need()? })?),
+                PresetAction::Load => drop(c.request(Req::PresetLoad { device, name: need()?, confirmed: yes })?),
                 PresetAction::Save => drop(c.request(Req::PresetSave { device, name: need()? })?),
                 PresetAction::Delete => drop(c.request(Req::PresetDelete { device, name: need()? })?),
             }
@@ -313,7 +319,7 @@ fn run_client(cmd: Cmd) -> Result<()> {
             c.request(Req::FirstRun { device: Some(d.id.clone()), desk })?;
             println!("{}: written ({})", d.name, hear.label());
         }
-        Cmd::Daemon | Cmd::Lab(_) | Cmd::Udev(_) => unreachable!(),
+        Cmd::Daemon | Cmd::Mixer | Cmd::Lab(_) | Cmd::Udev(_) => unreachable!(),
     }
     Ok(())
 }
