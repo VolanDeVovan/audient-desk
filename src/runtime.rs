@@ -1,0 +1,53 @@
+//! Paths and the one-process-per-user lock (spec §5.1, §5.5).
+
+use std::fs::File;
+use std::os::fd::AsFd;
+use std::path::PathBuf;
+
+pub fn runtime_dir() -> PathBuf {
+    std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::temp_dir().join(format!("audient-desk-{}", rustix::process::getuid().as_raw())))
+}
+
+pub fn config_dir() -> PathBuf {
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+        .unwrap_or_else(|| PathBuf::from("."));
+    base.join("audient-desk")
+}
+
+pub fn socket_path() -> PathBuf {
+    runtime_dir().join("audient-desk.sock")
+}
+
+pub fn lock_path() -> PathBuf {
+    runtime_dir().join("audient-desk.lock")
+}
+
+/// Marker of a card that stopped responding, per plug-in of the card.
+pub fn halt_marker(instance: &str) -> PathBuf {
+    runtime_dir().join("audient-desk").join(format!("halted-{instance}"))
+}
+
+/// Exclusive lock held by whoever talks to the cards: the daemon or `lab`.
+/// A second reader of the event flags would steal them (protocol §11).
+pub struct Lock {
+    _file: File,
+}
+
+impl Lock {
+    pub fn try_acquire() -> std::io::Result<Option<Lock>> {
+        let path = lock_path();
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let file = File::options().create(true).truncate(false).write(true).open(&path)?;
+        match rustix::fs::flock(file.as_fd(), rustix::fs::FlockOperation::NonBlockingLockExclusive) {
+            Ok(()) => Ok(Some(Lock { _file: file })),
+            Err(rustix::io::Errno::WOULDBLOCK) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+}

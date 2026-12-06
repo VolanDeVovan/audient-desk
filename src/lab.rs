@@ -1,0 +1,290 @@
+//! `audient-desk lab`: protocol checks on the real card (spec §9). Every
+//! request goes through the same [`Link`] as the daemon's.
+
+use std::io::{Read, Write};
+use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, anyhow, bail};
+
+use crate::access;
+use crate::profile::{self, Profile};
+use crate::protocol::{Dir, Request, hex};
+use crate::runtime::{self, Lock};
+use crate::transport::usb::{self, CardInfo, UsbRaw};
+use crate::transport::{Link, LinkError, Policy, WriteGate};
+
+/// Raw PipeWire nodes of the card (spec §9).
+pub const RAW_SINK: &str = "alsa_output.hw_iD14_0";
+pub const RAW_SOURCE: &str = "alsa_input.hw_iD14_0";
+/// Record channel 11 (`0x34` CN 10) is switched to the code under test.
+pub const PROBE_CN: u8 = 10;
+/// What `0x34` CN 10 carries in normal use: Main L, the loopback.
+pub const PROBE_RESTORE: u8 = 0x12;
+
+pub struct Bench {
+    pub link: Link,
+    pub info: CardInfo,
+    _lock: Lock,
+}
+
+/// Open the one iD14 MKII on the bus for lab work.
+pub fn open() -> Result<Bench> {
+    let lock = Lock::try_acquire()?.ok_or_else(|| anyhow!("the daemon or another lab run holds the card; stop it first"))?;
+    let cards: Vec<CardInfo> = usb::enumerate().into_iter().filter(|c| profile::for_usb(c.vendor, c.product).is_some()).collect();
+    let info = match cards.as_slice() {
+        [one] => one.clone(),
+        [] => bail!("no supported interface found"),
+        _ => bail!("more than one interface; lab works with one"),
+    };
+    let profile = Arc::new(profile::for_usb(info.vendor, info.product).unwrap());
+    let (standing, policy) = access::decide(Some(&profile), &info);
+    if policy != Policy::Full {
+        eprintln!("standing: {standing:?}; lab follows the same policy ({policy:?})");
+    }
+    let iface = profile.interface().ok_or_else(|| anyhow!("profile has no control interface"))?;
+    let raw = UsbRaw::open(&info, iface).context("opening the DFU interface")?;
+    let link = Link::new(Box::new(raw), profile, policy, WriteGate::VerifiedOnly)
+        .map_err(|e| anyhow!("{e}"))?
+        .with_halt_marker(runtime::halt_marker(&info.instance()));
+    if let Some(why) = link.halted() {
+        bail!("this card stopped responding earlier ({why}); replug its USB cable");
+    }
+    eprintln!("If the card stops responding, the cure is to replug its USB cable.");
+    Ok(Bench { link, info, _lock: lock })
+}
+
+/// Every GET of the safe list once, except the destructive event read.
+pub fn probe_requests(profile: &Profile) -> Vec<Request> {
+    let mut out = Vec::new();
+    for row in profile.safe.rows() {
+        for &cs in &row.cs {
+            for cn in row.cn.0..=row.cn.1 {
+                match row.dir {
+                    Dir::Get if !(row.unit == 0x3e && cs == 6) => out.push(Request::get(row.unit, cs, cn, row.len)),
+                    Dir::GetMem => out.push(Request::get_mem(row.unit, cn, row.len)),
+                    _ => {}
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn probe(link: &mut Link) -> Vec<(Request, Result<Vec<u8>, LinkError>)> {
+    let reqs = probe_requests(&link.profile().clone());
+    let mut out = Vec::new();
+    for r in reqs {
+        let res = link.send(&r);
+        let stop = res.as_ref().is_err_and(|e| matches!(e, LinkError::Usb(_)));
+        out.push((r, res));
+        if stop {
+            break;
+        }
+    }
+    out
+}
+
+pub fn print_probe(results: &[(Request, Result<Vec<u8>, LinkError>)]) {
+    for (r, res) in results {
+        match res {
+            Ok(d) => println!("{r:<44} {}", hex(d)),
+            Err(e) => println!("{r:<44} ERROR {e}"),
+        }
+    }
+}
+
+/// Read up to `max` event flags until the card reports none.
+pub fn drain_events(link: &mut Link, max: usize) -> Result<Vec<[u8; 4]>> {
+    let mut out = Vec::new();
+    for _ in 0..max {
+        let d = link.send(&Request::get(0x3e, 6, 0, 4))?;
+        let ev = [d[0], d[1], d[2], d[3]];
+        if ev[3] == 0xff {
+            break;
+        }
+        out.push(ev);
+    }
+    Ok(out)
+}
+
+/// Write one request; an unverified code needs `confirmed`.
+pub fn write(link: &mut Link, req: Request, confirmed: bool) -> Result<()> {
+    if let Err(crate::profile::Refusal::NotVerified) = link.check(&req) {
+        if !confirmed {
+            bail!("{req}: the profile does not mark this code as verified; confirm to send it");
+        }
+        link.allow_unverified_once(req.clone());
+    }
+    link.send(&req)?;
+    Ok(())
+}
+
+/// Ask in the terminal before an unverified write.
+pub fn confirm(question: &str) -> bool {
+    eprint!("{question} Type yes to send: ");
+    let _ = std::io::stderr().flush();
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line).is_ok() && line.trim() == "yes"
+}
+
+#[derive(Debug, Clone)]
+pub struct LoopConfig {
+    /// Playback channel of the tone, 0-based: 4 is Computer 5.
+    pub tone_channel: usize,
+    pub level_dbfs: f32,
+    pub freq: f32,
+    pub rate: u32,
+}
+
+impl Default for LoopConfig {
+    fn default() -> Self {
+        Self { tone_channel: 4, level_dbfs: -40.0, freq: 997.0, rate: 48000 }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Measure {
+    /// Tone level on record channel 11, dBFS.
+    pub tone_db: f32,
+    /// Broadband RMS on record channel 11, dBFS.
+    pub rms_db: f32,
+    /// Sample peak on record channel 11.
+    pub peak: f32,
+}
+
+/// Switch record channel 11 to `code`, play the tone, measure, restore.
+/// `0x34` CN 10 goes back to 0x12 also when the measurement fails.
+pub fn measure_code(link: &mut Link, code: u8, cfg: &LoopConfig, confirmed: bool) -> Result<Measure> {
+    let set = Request::set(0x34, 6, PROBE_CN, vec![code]);
+    write(link, set, confirmed)?;
+    let result = play_and_capture(cfg);
+    let restore = link.send(&Request::set(0x34, 6, PROBE_CN, vec![PROBE_RESTORE]));
+    let samples = result?;
+    restore.context("restoring record channel 11 to 0x12")?;
+    let ch11: Vec<f32> = samples.iter().map(|f| f[10]).collect();
+    Ok(Measure {
+        tone_db: goertzel_db(&ch11, cfg.freq, cfg.rate as f32),
+        rms_db: rms_db(&ch11),
+        peak: ch11.iter().fold(0.0f32, |a, b| a.max(b.abs())),
+    })
+}
+
+struct Kill(Child);
+impl Drop for Kill {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Tone into the raw sink, all 12 record channels from the raw source.
+/// Returns 0.5 s of frames after the tone settled.
+pub fn play_and_capture(cfg: &LoopConfig) -> Result<Vec<[f32; 12]>> {
+    let rate = cfg.rate.to_string();
+    let mut rec = Kill(
+        Command::new("pw-cat")
+            .args(["--record", "--target", RAW_SOURCE, "--rate", &rate, "--channels", "12", "--format", "f32", "--raw"])
+            .args(["--channel-map", "AUX0,AUX1,AUX2,AUX3,AUX4,AUX5,AUX6,AUX7,AUX8,AUX9,AUX10,AUX11", "-"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .context("starting pw-cat --record")?,
+    );
+    let mut play = Kill(
+        Command::new("pw-cat")
+            .args(["--playback", "--target", RAW_SINK, "--rate", &rate, "--channels", "6", "--format", "f32", "--raw"])
+            .args(["--channel-map", "AUX0,AUX1,AUX2,AUX3,AUX4,AUX5", "-"])
+            .stdin(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .context("starting pw-cat --playback")?,
+    );
+    let amp = 10f32.powf(cfg.level_dbfs / 20.0).min(0.1);
+    let total = (cfg.rate as f32 * 1.6) as usize;
+    let mut buf = Vec::with_capacity(total * 6 * 4);
+    for n in 0..total {
+        let v = amp * (2.0 * std::f32::consts::PI * cfg.freq * n as f32 / cfg.rate as f32).sin();
+        for c in 0..6 {
+            buf.extend_from_slice(&(if c == cfg.tone_channel { v } else { 0.0 }).to_le_bytes());
+        }
+    }
+    let mut stdin = play.0.stdin.take().unwrap();
+    let writer = std::thread::spawn(move || {
+        let _ = stdin.write_all(&buf);
+    });
+    let mut out = rec.0.stdout.take().unwrap();
+    let frame = 12 * 4;
+    let skip = (cfg.rate as usize * 6 / 10) * frame;
+    let want = (cfg.rate as usize / 2) * frame;
+    let mut data = vec![0u8; skip + want];
+    let start = Instant::now();
+    let mut got = 0;
+    while got < data.len() {
+        if start.elapsed() > Duration::from_secs(5) {
+            bail!("capture timed out");
+        }
+        let n = out.read(&mut data[got..])?;
+        if n == 0 {
+            bail!("capture ended early");
+        }
+        got += n;
+    }
+    drop(play);
+    let _ = writer.join();
+    Ok(data[skip..]
+        .chunks_exact(frame)
+        .map(|f| {
+            let mut a = [0f32; 12];
+            for (i, s) in f.chunks_exact(4).enumerate() {
+                a[i] = f32::from_le_bytes(s.try_into().unwrap());
+            }
+            a
+        })
+        .collect())
+}
+
+/// Amplitude of `freq` in dBFS (a full-scale sine is 0 dB).
+pub fn goertzel_db(x: &[f32], freq: f32, rate: f32) -> f32 {
+    let w = 2.0 * std::f64::consts::PI * f64::from(freq) / f64::from(rate);
+    let coeff = 2.0 * w.cos();
+    let (mut s1, mut s2) = (0.0f64, 0.0f64);
+    for &v in x {
+        let s0 = f64::from(v) + coeff * s1 - s2;
+        s2 = s1;
+        s1 = s0;
+    }
+    let power = s1 * s1 + s2 * s2 - coeff * s1 * s2;
+    let amp = 2.0 * power.max(0.0).sqrt() / x.len() as f64;
+    if amp > 0.0 { (20.0 * amp.log10()) as f32 } else { f32::NEG_INFINITY }
+}
+
+pub fn rms_db(x: &[f32]) -> f32 {
+    let ms = x.iter().map(|v| f64::from(*v).powi(2)).sum::<f64>() / x.len().max(1) as f64;
+    if ms > 0.0 { (10.0 * ms.log10()) as f32 } else { f32::NEG_INFINITY }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn goertzel_reads_tone_level() {
+        let rate = 48000.0;
+        let a = 10f32.powf(-30.0 / 20.0);
+        let x: Vec<f32> = (0..24000).map(|n| a * (2.0 * std::f32::consts::PI * 997.0 * n as f32 / rate).sin()).collect();
+        assert!((goertzel_db(&x, 997.0, rate) + 30.0).abs() < 0.1);
+        assert!(goertzel_db(&x, 2000.0, rate) < -80.0);
+        assert_eq!(goertzel_db(&vec![0.0; 1000], 997.0, rate), f32::NEG_INFINITY);
+    }
+
+    #[test]
+    fn probe_skips_the_event_read() {
+        let p = profile::by_model("id14mk2").unwrap();
+        let reqs = probe_requests(&p);
+        assert!(!reqs.iter().any(|r| r.unit == 0x3e && r.cs == 6));
+        assert!(reqs.iter().all(|r| p.safe.check(r).is_ok()));
+        assert!(reqs.iter().any(|r| r.dir == Dir::GetMem));
+    }
+}
