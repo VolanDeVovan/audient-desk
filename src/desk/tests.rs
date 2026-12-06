@@ -477,3 +477,25 @@ fn minus_infinity_on_a_closed_send_keeps_it_closed_and_its_level() {
     let s = d.inputs[d.input_idx("mic1").unwrap()].sends[1];
     assert_eq!((s.on, s.level), (false, -6.0));
 }
+
+/// What the window offers on the real card: the controls whose writes are
+/// verified, and not those the daemon would refuse.
+#[test]
+fn the_window_offers_only_verified_writes() {
+    let p = p();
+    let d = Desk::factory(&p);
+    let ok = |o: Op| image::op_verified(&p, &d, &o);
+    assert!(ok(Op::SendLevel { input: "mic1".into(), mix: "main".into(), db: -6.0 }));
+    assert!(ok(Op::Boost { input: "mic1".into(), on: true }));
+    assert!(ok(Op::Dim { on: true }));
+    assert!(!ok(Op::Talkback { on: true }));
+    assert!(!ok(Op::Polarity { input: "mic1".into(), on: true }));
+    assert!(!ok(Op::OpticalMode { mode: Optical::Spdif }));
+    // No change, nothing to write.
+    assert!(ok(Op::OpticalMode { mode: d.optical }));
+    let t = std::time::Instant::now();
+    for _ in 0..100 {
+        ok(Op::Polarity { input: "mic1".into(), on: true });
+    }
+    println!("op_verified: {:?} each", t.elapsed() / 100);
+}

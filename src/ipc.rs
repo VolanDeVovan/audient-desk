@@ -172,7 +172,7 @@ pub enum DaemonError {
     FirstRunPending,
     #[error("nothing to {0}")]
     Nothing(String),
-    #[error("{0}: not yet verified on this interface, so nothing was sent")]
+    #[error("not verified on this interface yet, nothing was sent: {0}")]
     Unverified(String),
     #[error(transparent)]
     Op(#[from] OpError),

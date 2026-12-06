@@ -70,9 +70,17 @@
           inherit src;
           cargoExtraArgs = "--locked";
           strictDeps = true;
-          nativeBuildInputs = [ pkgs.pkg-config ];
-          # libasound: the daemon subscribes to the card's ALSA controls.
-          buildInputs = runtimeLibs ++ [ pkgs.alsa-lib ];
+          # bindgen generates the libpipewire bindings at build time.
+          nativeBuildInputs = [
+            pkgs.pkg-config
+            pkgs.rustPlatform.bindgenHook
+          ];
+          # libasound: the daemon subscribes to the card's ALSA controls;
+          # libpipewire: it watches the graph and mutes Mix recording.
+          buildInputs = runtimeLibs ++ [
+            pkgs.alsa-lib
+            pkgs.pipewire
+          ];
         };
 
         audient-desk = craneLib.buildPackage (
@@ -126,9 +134,18 @@
               usbutils
               wireshark-cli # usbmon captures: tshark -i usbmon<bus>
               alsa-lib
+              pipewire
+              # libclang and the libc headers for the libpipewire bindings.
+              rustPlatform.bindgenHook
             ])
             ++ runtimeLibs;
-          LD_LIBRARY_PATH = lib.makeLibraryPath (runtimeLibs ++ [ pkgs.alsa-lib ]);
+          LD_LIBRARY_PATH = lib.makeLibraryPath (
+            runtimeLibs
+            ++ [
+              pkgs.alsa-lib
+              pkgs.pipewire
+            ]
+          );
           # Rust from rustup by the pin in rust-toolchain.toml, as outside
           # the shell.
           shellHook = ''

@@ -393,3 +393,16 @@ pub fn phones_level(p: &Profile, db: f32) -> Vec<Request> {
         .map(|cn| Request::set(r.unit, r.cs, cn, db_bytes(db.clamp(OFF_DB, 0.0))))
         .collect()
 }
+
+/// Whether the card may get what `op` changes on `desk`: every register
+/// write it needs is verified (spec §6.2). The daemon refuses the others
+/// whole, so the window does not offer them. An op the model refuses is
+/// left to the daemon, which says why.
+pub fn op_verified(p: &Profile, desk: &Desk, op: &super::ops::Op) -> bool {
+    let mut after = desk.clone();
+    if super::ops::apply(p, &mut after, op).is_err() {
+        return true;
+    }
+    let old = build(p, desk);
+    build_over(p, &after, Some(&old)).diff(&old).iter().all(|r| crate::transport::write_verified(p, r))
+}

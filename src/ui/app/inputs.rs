@@ -114,7 +114,7 @@ impl App {
             }
             _ => r = r.push(text("1 channel").size(12).color(DIM).width(174)).push(Space::new().width(100)),
         }
-        if def.caps.polarity.get().unwrap_or(false) {
+        if def.caps.polarity.get().unwrap_or(false) && self.offers(p, desk, &Op::Polarity { input: def.key.clone(), on: !st.polarity }) {
             r = r.push(
                 toggle_btn(
                     "Ø Polarity",

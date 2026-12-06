@@ -63,6 +63,8 @@ pub struct Dfu {
     pub boot_flag: bool,
     /// Blocks written, for tests.
     pub blocks: u32,
+    /// The image being read back, the read position and its size.
+    upload: (Vec<u8>, usize, usize),
 }
 
 pub use crate::firmware::container::image_tag_ok;
@@ -87,6 +89,7 @@ impl Dfu {
             writing: None,
             boot_flag: false,
             blocks: 0,
+            upload: (Vec::new(), 0, 0),
         }
     }
 
@@ -139,13 +142,26 @@ impl Dfu {
             GETSTATUS => Ok(self.status()),
             GETSTATE => Ok(vec![self.state]),
             UPLOAD => {
-                let block = usize::from(setup.value);
-                let len = usize::from(setup.length).min(64);
-                let data = self.update.as_ref().map(|i| i.data.clone()).unwrap_or_default();
-                let start = (block * 64).min(data.len());
-                let end = (start + len).min(data.len());
-                self.state = if end < data.len() { UPLOAD_IDLE } else { IDLE };
-                Ok(data[start..end].to_vec())
+                // The first UPLOAD from idle opens the update
+                // image with the size its header gives; each answer is the
+                // next min(64, rest) bytes whatever wValue says, cut to
+                // wLength by the transfer. At the end it answers nothing.
+                if self.state == IDLE {
+                    let image = self.update.as_ref().map(|i| i.data.clone()).unwrap_or_default();
+                    let size = crate::firmware::container::image_size(&image).unwrap_or(0).min(image.len());
+                    self.upload = (image, 0, size);
+                } else if self.state != UPLOAD_IDLE {
+                    // Error state and an empty answer: to an IN request
+                    // with data expected, that is the hang of protocol §3.
+                    self.state = ERROR;
+                    return Ok(Vec::new());
+                }
+                let (image, pos, size) = &mut self.upload;
+                let n = (*size - *pos).min(64);
+                let out = image[*pos..*pos + n.min(usize::from(setup.length))].to_vec();
+                *pos += n;
+                self.state = UPLOAD_IDLE;
+                Ok(out)
             }
             _ => Err(DfuError::Stall),
         }

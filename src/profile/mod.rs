@@ -1,4 +1,4 @@
-//! Device profiles: a model of the card as data (spec §5.3, profiles).
+//! Device profiles: a model of the card as data (spec §5.3, docs/profiles.md).
 //!
 //! The profile is the only place that knows entity numbers, codes and which
 //! of them were verified on real hardware. Everything that reaches the card

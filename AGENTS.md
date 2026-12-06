@@ -1,48 +1,60 @@
-# Instructions for agents
-
-## What this project is
+# AGENTS.md
 
 audient-desk is a Linux driver daemon and mixer for Audient iD USB audio
-interfaces, starting with the iD14 MKII: Rust, iced, one binary.
+interfaces, starting with the owner's iD14 MKII: Rust, iced, one binary.
+Start with `README.md`; details live in `docs/`.
 
-- UI mockup: https://claude.ai/artifact/NFJXfmSyy2eZpbk8rTrUjs
+## Hard rules for the real card
 
-## Assumptions
+Nobody is near the card to replug it, and a replug is the only cure for a
+hung card. A USB reset after a hang takes it off the bus and ends the sound.
 
-Everything in the spec is settled except statements marked **assumption**. When
-an assumption proves wrong, correct the spec in the same commit as the code
-and give the reason in the commit message.
+1. Send only requests from the safe list in `docs/protocol-id14mk2.md` §3,
+   with exactly the listed wLength, through the DFU interface (class `0xfe`,
+   interface 4). The transport enforces the list; never bypass it.
+2. Write only codes the profile marks `verified`, and only values inside the
+   profile's range.
+3. Never: a USB reset, a port power cycle, unbinding or detaching a driver,
+   a USB autosuspend change, DFU or any firmware request, `0x3e` CS `0xff`,
+   `0x36` CS `0x18`, a change of sample rate, clock source or optical mode.
+   The firmware updater is tested on the simulated card only.
+4. On the first timeout, stop all requests to the card for the session and
+   write what was sent into protocol §13.
+5. One process talks to the card at a time: stop the daemon before `lab`.
 
-## Hard rules for the hardware
+Hardware tests are opt-in by an environment variable. The owner may be
+listening: leave alone speaker and headphone volume, DIM, CUT, ALT, mono, the
+output routing and every mix an output plays. Test through the closed loop
+(spec §9, protocol §13) and restore every register you changed.
 
-Nobody is near the card to replug it, and replugging is the only cure for a
-hung card.
+The card's routing, matrix and bus masters read back what the host last
+wrote, not what is audible (protocol §4).
 
-- Send only requests from the safe list in protocol §3, with exactly the
-  listed wLength. A request outside it can park the firmware's control thread
-  until power is removed. The transport enforces the list.
-- Write only codes the device profile marks as verified on real hardware.
-  Unverified codes stay in the profile as data and are not sent.
-- Never send a USB reset, never detach `snd-usb-audio`, never run a DFU or
-  firmware request on the real card.
-- After the first timeout, stop all requests to the card.
+`refs/` is local only: never commit or publish it.
 
-The card's routing, matrix and bus masters read back what the host last wrote,
-not what is audible (protocol §4). Their state is known only to the writer.
+## Where to look
 
-## Language
+- What the product does → `docs/spec.md`
+- iD14 MKII protocol, safe list, hardware status of each code →
+  `docs/protocol-id14mk2.md`
+- Profile schema; iD14, iD4, iD44 MKII profiles → `docs/profiles.md`
+- Window mockup → https://claude.ai/artifact/NFJXfmSyy2eZpbk8rTrUjs#page-dcb81aee8d83
 
-The product and the code are English: identifiers, comments, UI strings,
-logs, commit messages. `AGENTS.md` is English.
+## How to work
 
-Comments explain why, not what.
-
-The documents describe what the product does. Keep out of them: deferred
-features, lists of things the product does not do, review cross-references,
-and history that the current fact makes unnecessary. Open-question lists hold
-only what is still open.
-
-## References
-
-`refs/` is gitignored: local reference material, never committed or
-published.
+- Everything in the repo is English: code, UI strings, logs, commits, docs.
+  Comments explain why.
+- Conventional commits, one logical change each, each one builds and passes.
+- A hardware result goes into its protocol table and the profile's `verified`
+  in the same commit as the test.
+- Statements marked **assumption** are not settled: when one proves wrong, fix
+  the doc in the same commit as the code and say why in the message.
+- Docs describe what the product does now: no history, no deferred features.
+- Run the tests of what you touched while working; `just check` before a
+  commit.
+- Work against the simulated card: `AUDIENT_DESK_SIM=1` for the daemon, the
+  window and the CLI. `cargo run --example shot -- out.png <page>` renders
+  the window headless.
+- The project builds with plain cargo on any distro (`README.md`); Nix is
+  one way to build and deploy, not a requirement. Keep it that way: nothing
+  in the code may require Nix. On NixOS, work inside `nix develop`.

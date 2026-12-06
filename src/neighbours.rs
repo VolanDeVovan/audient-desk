@@ -1,6 +1,7 @@
 //! What runs next to the daemon: other programs holding the card, the
-//! kernel's ALSA controls and PipeWire (spec §6.2, §7). All through
-//! sysfs, /proc and the standard command-line tools.
+//! kernel's ALSA controls and PipeWire (spec §6.2, §7), through sysfs,
+//! /proc and libasound. The PipeWire graph itself is the daemon's
+//! PipeWire thread's (`daemon::pipewire`).
 
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -85,24 +86,6 @@ pub fn watch_alsa(card: u32, tx: Sender<String>) -> Result<std::thread::JoinHand
 /// PipeWire node names the packaged config creates (spec §7).
 pub const MIX_RECORDING_NODE: &str = "audient_desk.mix_recording";
 
-/// Mute or unmute a PipeWire node by id.
-pub fn set_mute(id: u64, on: bool) -> std::io::Result<bool> {
-    let st = Command::new("wpctl").args(["set-mute", &id.to_string(), if on { "1" } else { "0" }]).stderr(Stdio::null()).status()?;
-    Ok(st.success())
-}
-
-/// The PipeWire graph as `pw-dump` prints it.
-pub fn pw_dump() -> std::io::Result<serde_json::Value> {
-    let out = Command::new("pw-dump").stderr(Stdio::null()).output()?;
-    serde_json::from_slice(&out.stdout).map_err(std::io::Error::other)
-}
-
-/// A node's id and its mute as PipeWire has it now (`None`: not shown).
-pub fn node_mute_in(dump: &serde_json::Value, name: &str) -> Option<(u64, Option<bool>)> {
-    let o = dump.as_array()?.iter().find(|o| o.pointer("/info/props/node.name").and_then(|v| v.as_str()) == Some(name))?;
-    Some((o.get("id")?.as_u64()?, o.pointer("/info/params/Props/0/mute").and_then(|v| v.as_bool())))
-}
-
 /// Restart the user's PipeWire, so it creates the nodes with the names in
 /// the config. Every stream is interrupted: only on the user's request.
 pub fn restart_pipewire() -> std::io::Result<bool> {
@@ -116,17 +99,6 @@ pub fn restart_pipewire() -> std::io::Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_nodes_mute_is_read_from_its_props() {
-        let dump = serde_json::json!([
-            { "id": 7, "info": { "props": { "node.name": "other" } } },
-            { "id": 9, "info": { "props": { "node.name": MIX_RECORDING_NODE }, "params": { "Props": [ { "mute": true } ] } } },
-        ]);
-        assert_eq!(node_mute_in(&dump, MIX_RECORDING_NODE), Some((9, Some(true))));
-        assert_eq!(node_mute_in(&dump, "other"), Some((7, None)));
-        assert_eq!(node_mute_in(&dump, "missing"), None);
-    }
 
     #[test]
     fn owned_controls_are_the_models_registers() {

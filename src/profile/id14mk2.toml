@@ -1,4 +1,4 @@
-# Audient iD14 MKII. Every number comes from the protocol document; the
+# Audient iD14 MKII. Every number comes from docs/protocol-id14mk2.md; the
 # section named in `source` holds the evidence. `verified` is set only for
 # what was tested on the owner's card (protocol §13).
 

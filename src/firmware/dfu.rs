@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
+use crate::firmware::container;
 use crate::protocol::Setup;
 use crate::transport::usb::{CardInfo, DFU_CLASS, OpenError};
 use crate::transport::{RawTransport, UsbError};
@@ -155,6 +156,8 @@ pub enum DfuError {
     Mismatch(usize),
     #[error("the interface is in DFU state {0}, not idle")]
     State(u8),
+    #[error("the image header gives no size that fits the image")]
+    NoSize,
     #[error("the interface has no DFU interface")]
     NoInterface,
     #[error("opening the interface: {0}")]
@@ -281,8 +284,13 @@ impl Updater<'_> {
     }
 
     fn verify(&mut self, link: &mut DfuLink, payload: &[u8]) -> Result<(), DfuError> {
-        let total = payload.len();
-        for (n, chunk) in payload.chunks(BLOCK).enumerate() {
+        // UPLOAD gives back the image its header describes, not the padding
+        // sent after it: asking past its end gets a short answer, and at the
+        // very end an empty one, which hangs the card (protocol §3).
+        let image = container::image_size(payload).filter(|&n| n <= payload.len()).ok_or(DfuError::NoSize)?;
+        let image = &payload[..image];
+        let total = image.len();
+        for (n, chunk) in image.chunks(BLOCK).enumerate() {
             let got = link.send(Op::Upload { block: n as u16, len: chunk.len() as u16 })?;
             if let Some(i) = got.iter().zip(chunk).position(|(a, b)| a != b) {
                 return Err(DfuError::Mismatch(n * BLOCK + i));
@@ -377,7 +385,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use super::*;
-    use crate::firmware::container::sample_payload;
+    use crate::firmware::container::{padded_payload, sample_payload};
     use crate::sim::SimCard;
 
     fn run<T>(card: &SimCard, f: impl FnOnce(&mut Updater) -> T) -> (T, Vec<Stage>) {
@@ -411,6 +419,18 @@ mod tests {
         let card = SimCard::with_firmware(0x0110);
         let image = sample_payload((1, 1, 2), 64 * 20);
         assert_eq!(run(&card, |u| u.install(&image)).0, Ok(0x0112));
+    }
+
+    /// The vendor pads the image with zeros (0x13ab8 of 0x13b00 in 1.1.2):
+    /// the read-back ends where the header says, as on the card.
+    #[test]
+    fn a_padded_image_reads_back_up_to_its_own_size() {
+        let card = SimCard::with_firmware(0x0105);
+        let image = padded_payload((1, 1, 2), 64 * 20 + 56, 72);
+        let (r, stages) = run(&card, |u| u.install(&image));
+        assert_eq!(r, Ok(0x0112));
+        assert!(stages.contains(&Stage::Checking { done: 64 * 20 + 56, total: 64 * 20 + 56 }));
+        assert!(card.state().hung.is_none());
     }
 
     #[test]

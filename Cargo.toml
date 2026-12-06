@@ -10,10 +10,11 @@ description = "Driver daemon and mixer for Audient iD USB audio interfaces"
 alsa = "0.12"
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
-iced = { version = "0.14", features = ["canvas", "tokio", "advanced"] }
+iced = { version = "0.14", features = ["canvas", "tokio", "advanced", "svg"] }
 ksni = { version = "0.3", features = ["blocking"] }
 md-5 = "0.10"
 nusb = "0.2"
+pipewire = "0.10.1"
 postcard = { version = "1", features = ["use-std"] }
 rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "tokio"] }
 rustix = { version = "1", features = ["fs", "process", "net"] }

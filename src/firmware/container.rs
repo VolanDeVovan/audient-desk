@@ -27,6 +27,8 @@ pub enum ContainerError {
     OutOfFile,
     #[error("the image is {0} bytes; the interface takes at most {MAX_IMAGE}")]
     TooBig(usize),
+    #[error("the image header gives a size of {0} bytes, which does not fit the file")]
+    ImageSize(usize),
     #[error("not a firmware image: the image tag is missing")]
     NoTag,
     #[error("this firmware is for another device ({vendor:04x}:{product:04x})")]
@@ -38,6 +40,16 @@ pub enum ContainerError {
 pub fn image_tag_ok(payload: &[u8]) -> bool {
     let swap = |b: u8| b.rotate_left(4);
     payload.len() >= 4 && u32::from_le_bytes([swap(payload[0]), swap(payload[1]), swap(payload[2]), swap(payload[3])]) == 0x00FF_51DE
+}
+
+/// The image's own length from its `libflash` header (the word at +16,
+/// nibbles swapped back). The payload may be longer: the vendor's files pad
+/// it with zeros (0x13ab8 of 0x13b00 in 1.1.2), and the firmware's UPLOAD
+/// reads back only the image this word gives (protocol §16).
+pub fn image_size(payload: &[u8]) -> Option<usize> {
+    let swap = |b: u8| b.rotate_left(4);
+    let w = payload.get(16..20)?;
+    Some(u32::from_le_bytes([swap(w[0]), swap(w[1]), swap(w[2]), swap(w[3])]) as usize)
 }
 
 fn u32_at(b: &[u8], at: usize) -> Result<u32, ContainerError> {
@@ -72,7 +84,12 @@ pub fn parse(file: &[u8]) -> Result<Firmware, ContainerError> {
     if !image_tag_ok(&fw.payload) {
         return Err(ContainerError::NoTag);
     }
-    Ok(fw)
+    // The header alone is 0x40 bytes; a size past the payload would have
+    // the read-back ask for bytes that were never sent.
+    match image_size(&fw.payload) {
+        Some(n) if (0x40..=fw.payload.len()).contains(&n) => Ok(fw),
+        n => Err(ContainerError::ImageSize(n.unwrap_or(0))),
+    }
 }
 
 impl Firmware {
@@ -86,8 +103,14 @@ impl Firmware {
     }
 }
 
-/// Test images: the tag, a version marker the simulator reads, and filler.
+/// Test images: the tag, a version marker the simulator reads, the image
+/// size at +16, and filler.
 pub fn sample_payload(version: (u8, u8, u8), len: usize) -> Vec<u8> {
+    padded_payload(version, len, 0)
+}
+
+/// A test image of `len` bytes followed by `pad` zeros, as the vendor pads.
+pub fn padded_payload(version: (u8, u8, u8), len: usize, pad: usize) -> Vec<u8> {
     let swap = |b: u8| b.rotate_left(4);
     let mut p: Vec<u8> = 0x00FF_51DEu32.to_le_bytes().iter().map(|b| swap(*b)).collect();
     p.extend_from_slice(b"SIMVER");
@@ -99,7 +122,12 @@ pub fn sample_payload(version: (u8, u8, u8), len: usize) -> Vec<u8> {
         x ^= x << 5;
         p.push(x as u8);
     }
-    p.truncate(len.max(13));
+    let len = len.max(0x40);
+    p.truncate(len);
+    for (i, b) in (len as u32).to_le_bytes().iter().enumerate() {
+        p[16 + i] = swap(*b);
+    }
+    p.resize(len + pad, 0);
     p
 }
 
@@ -144,6 +172,9 @@ mod tests {
         let mut two = sample_container((0x2708, 0x0008), (1, 1, 2), &payload);
         two[16 + 11] = 2;
         assert_eq!(parse(&two), Err(ContainerError::Records(2)));
+        let mut long = payload.clone();
+        long[16] = 0xff;
+        assert!(matches!(parse(&long), Err(ContainerError::ImageSize(_))));
     }
 
     /// The vendor's own file, from the folder `AUDIENT_DESK_VENDOR_FILES`
@@ -155,5 +186,6 @@ mod tests {
         let Ok(file) = std::fs::read(path) else { return };
         let fw = parse(&file).unwrap();
         assert_eq!((fw.usb, fw.version.as_deref(), fw.payload.len()), (Some((0x2708, 0x0008)), Some("1.1.2"), 0x13b00));
+        assert_eq!(image_size(&fw.payload), Some(0x13ab8));
     }
 }

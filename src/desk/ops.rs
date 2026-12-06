@@ -173,9 +173,38 @@ impl Op {
             Op::SendPan { input, mix, pan } => format!("{input} pan in {mix}: {}", fmt_pan(*pan)),
             Op::Master { mix, db } => format!("{mix} master: {}", fmt_db(*db)),
             Op::OutputSource { output, .. } => format!("{output} source"),
-            other => format!("{other:?}").split_whitespace().next().unwrap_or("change").to_string(),
+            Op::SendOn { input, mix, on } => format!("{input} in {mix}: {}", on_off(*on)),
+            Op::Mute { input, on } => format!("{input} mute: {}", on_off(*on)),
+            Op::Solo { input, on } => format!("{input} solo: {}", on_off(*on)),
+            Op::Stereo { pair, on } => format!("{pair}: {}", if *on { "stereo pair" } else { "1 channel" }),
+            Op::SumToMono { pair, on } => format!("{pair} sum to mono: {}", on_off(*on)),
+            Op::Loopback { mix } => format!("To the computer: {}", mix.as_deref().map_or("mics only".into(), |m| format!("mics + {m}"))),
+            Op::MonitorLevel { db } => format!("Speakers: {}", fmt_db(*db)),
+            Op::PhonesLevel { db } => format!("Headphones: {}", fmt_db(*db)),
+            Op::MonitorStep { .. } => "Speakers volume".into(),
+            Op::PhonesStep { .. } => "Headphones volume".into(),
+            Op::PhonesMute { on } => format!("Headphones mute: {}", on_off(*on)),
+            Op::Dim { on } => format!("Quieter: {}", on_off(*on)),
+            Op::DimDepth { db } => format!("Quieter by {}", fmt_db(*db)),
+            Op::Cut { on } => format!("Mute speakers: {}", on_off(*on)),
+            Op::Alt { on } => format!("Second speakers: {}", on_off(*on)),
+            Op::AltTrim { db } => format!("Second speakers trim: {}", fmt_db(*db)),
+            Op::Listen { mode } => format!("Speakers play {}", format!("{mode:?}").to_lowercase()),
+            Op::Talkback { on } => format!("Talkback: {}", on_off(*on)),
+            Op::TalkbackSource { input } => format!("Talkback source: {}", input.as_deref().unwrap_or("none")),
+            Op::Polarity { input, on } => format!("{input} polarity: {}", on_off(*on)),
+            Op::Boost { input, on } => format!("{input} +10 dB: {}", on_off(*on)),
+            Op::FunctionKey { mode, .. } => format!("Function key: {}", mode.label()),
+            Op::OpticalMode { mode } => format!("Optical input: {}", if *mode == Optical::Adat { "ADAT" } else { "S/PDIF" }),
+            Op::RenameInput { name, .. } | Op::RenamePair { name, .. } | Op::RenameMix { name, .. } => format!("Rename to {name}"),
+            Op::CopyMix { from, to } => format!("Copy {from} into {to}"),
+            Op::Visible { output, on } => format!("{output}: {}", if *on { "shown" } else { "hidden" }),
         }
     }
+}
+
+fn on_off(on: bool) -> &'static str {
+    if on { "on" } else { "off" }
 }
 
 pub fn fmt_db(db: f32) -> String {

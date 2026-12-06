@@ -181,6 +181,9 @@ pub struct App {
     /// Requests go to one thread in the order they were made: a drag's
     /// last value must be the last applied.
     requests: std::sync::mpsc::Sender<Job>,
+    /// Which changes the card may get, for the desk they were asked of:
+    /// the view asks up to 20 times a second.
+    offered: std::cell::RefCell<(Option<crate::desk::Desk>, std::collections::HashMap<String, bool>)>,
 }
 
 /// The window's listener, taken by its subscription.
@@ -253,6 +256,7 @@ impl App {
             clip_in: vec![],
             clip_bus: vec![],
             requests: request_thread(),
+            offered: Default::default(),
         };
         (app, Task::none())
     }
@@ -860,11 +864,7 @@ impl App {
         {
             text(h).color(widgets::AMBER)
         } else if let (Some(d), Some(p)) = (self.device(), &self.profile) {
-            let mut h = model::hint(p, &d.desk, self.editing);
-            if d.unverified_skipped > 0 {
-                h = format!("{h} · {} settings not yet verified on this interface", d.unverified_skipped);
-            }
-            text(h).color(DIM)
+            text(model::hint(p, &d.desk, self.editing)).color(DIM)
         } else {
             text("")
         };
@@ -1208,6 +1208,21 @@ fn pill(on: bool, c: Color, edited: bool) -> button::Style {
         text_color: if on { BG } else { DIM },
         border: Border { color: if edited { c } else { Color::TRANSPARENT }, width: 1.0, radius: 3.0.into() },
         ..Default::default()
+    }
+}
+
+impl App {
+    /// Whether the window offers `op`: on the real card only changes whose
+    /// writes are verified (spec §6.2, §8.6); the simulator takes all.
+    fn offers(&self, p: &Profile, desk: &crate::desk::Desk, op: &Op) -> bool {
+        if crate::runtime::simulated() {
+            return true;
+        }
+        let mut c = self.offered.borrow_mut();
+        if c.0.as_ref() != Some(desk) {
+            *c = (Some(desk.clone()), Default::default());
+        }
+        *c.1.entry(format!("{op:?}")).or_insert_with(|| crate::desk::image::op_verified(p, desk, op))
     }
 }
 

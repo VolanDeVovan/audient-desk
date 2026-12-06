@@ -47,8 +47,16 @@ impl App {
             line("Firmware", fw)
         ];
         for (k, mode) in d.desk.fkeys.iter().enumerate() {
-            let allowed: Vec<FKeyChoice> =
-                FKey::ALL.iter().filter(|m| p.file.function_keys.codes.contains_key(m.key())).map(|&m| FKeyChoice(m)).collect();
+            let allowed: Vec<FKeyChoice> = FKey::ALL
+                .iter()
+                .filter(|m| p.file.function_keys.codes.contains_key(m.key()))
+                .filter(|&&m| m == *mode || self.offers(p, &d.desk, &Op::FunctionKey { key: k as u8, mode: m }))
+                .map(|&m| FKeyChoice(m))
+                .collect();
+            // Only the mode it has: nothing to choose on this card yet.
+            if allowed.len() < 2 {
+                continue;
+            }
             let pick = pick_list(allowed, Some(FKeyChoice(*mode)), move |c: FKeyChoice| {
                 Message::Apply(Op::FunctionKey { key: k as u8, mode: c.0 })
             })
@@ -81,18 +89,16 @@ impl App {
             toggle_btn("S/PDIF", opt == Optical::Spdif, TEXT, Message::Apply(Op::OpticalMode { mode: Optical::Spdif })).width(70),
         ]
         .spacing(2);
-        section(
-            "Clock",
-            column![
-                line("Source", sources),
-                line(
-                    "Sample rate",
-                    column![text(rate).size(13), text("Set by the application that plays or records.").size(11).color(DIM)]
-                ),
-                line("Lock", lock),
-                line("Optical input", optical),
-            ],
-        )
+        let mut body = column![
+            line("Source", sources),
+            line("Sample rate", column![text(rate).size(13), text("Set by the application that plays or records.").size(11).color(DIM)]),
+            line("Lock", lock),
+        ];
+        let other = if opt == Optical::Adat { Optical::Spdif } else { Optical::Adat };
+        if self.offers(p, &d.desk, &Op::OpticalMode { mode: other }) {
+            body = body.push(line("Optical input", optical));
+        }
+        section("Clock", body)
     }
 
     fn driver<'a>(&'a self, p: &'a Profile, d: &'a DeviceStatus) -> Element<'a, Message> {

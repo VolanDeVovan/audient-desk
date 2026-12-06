@@ -406,17 +406,27 @@ impl App {
                 listen(Listen::Right, "Right")
             ]
             .spacing(2),
-            text("Talkback").color(DIM).size(13),
-            row![
-                talk,
-                iced::widget::pick_list(mics, current, |s: TalkSource| Message::Apply(Op::TalkbackSource { input: s.0 }))
-                    .text_size(12)
-                    .width(120)
-            ]
-            .spacing(6)
-            .align_y(Alignment::Center),
         ]
         .spacing(8);
+        // Talkback is offered once the card is known to take it.
+        let volume = if self.offers(p, desk, &Op::Talkback { on: true }) {
+            let mics: Vec<TalkSource> = mics
+                .into_iter()
+                .filter(|s| s.0 == m.talkback_source || self.offers(p, desk, &Op::TalkbackSource { input: s.0.clone() }))
+                .collect();
+            volume.push(text("Talkback").color(DIM).size(13)).push(
+                row![
+                    talk,
+                    iced::widget::pick_list(mics, current, |s: TalkSource| Message::Apply(Op::TalkbackSource { input: s.0 }))
+                        .text_size(12)
+                        .width(120)
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+            )
+        } else {
+            volume
+        };
         container(scrollable(column![outs, volume].spacing(18).padding(12)))
             .width(300)
             .height(Length::Fill)

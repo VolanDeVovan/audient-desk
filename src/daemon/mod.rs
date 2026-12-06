@@ -1365,10 +1365,8 @@ impl Hub {
                 if self.pipewire.is_none() {
                     return Err(DaemonError::Other("PipeWire is not managed here".into()));
                 }
-                // The node comes back unmuted with a new id: look for it soon.
-                if let Some(pw) = &self.pipewire {
-                    pw.recheck_soon();
-                }
+                // The PipeWire thread reconnects and mutes the node it brings
+                // back, if "Mics only" wants it.
                 std::thread::spawn(|| match neighbours::restart_pipewire() {
                     Ok(true) => tracing::info!("restarted PipeWire"),
                     r => tracing::warn!("restarting PipeWire: {r:?}"),
