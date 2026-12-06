@@ -71,10 +71,9 @@ pub enum WriteGate {
 }
 
 /// One request that went on the wire, for the record after a hang.
-#[derive(Debug, Clone)]
-pub struct Sent {
-    pub request: Request,
-    pub result: Result<(), String>,
+struct Sent {
+    request: Request,
+    result: Result<(), String>,
 }
 
 pub struct Link {
@@ -118,8 +117,9 @@ impl Link {
     /// address of this plug-in of the card; markers of cards no longer on
     /// the bus are removed by [`crate::runtime::clear_stale_halt_markers`].
     pub fn with_halt_marker(mut self, path: PathBuf) -> Self {
+        // The first line is the reason; the requests sent before follow.
         if let Ok(text) = std::fs::read_to_string(&path) {
-            self.halted = Some(text.trim().to_string());
+            self.halted = Some(text.lines().next().unwrap_or_default().trim().to_string());
         }
         self.halt_marker = Some(path);
         self
@@ -135,10 +135,6 @@ impl Link {
 
     pub fn halted(&self) -> Option<&str> {
         self.halted.as_deref()
-    }
-
-    pub fn history(&self) -> impl Iterator<Item = &Sent> {
-        self.history.iter()
     }
 
     /// Let exactly the next request through even if its code is not
@@ -214,10 +210,23 @@ impl Link {
         self.history.push_back(Sent { request: req.clone(), result: result.as_ref().map(|_| ()).map_err(|e| e.to_string()) });
     }
 
+    /// Stop for good, and leave the record AGENTS.md rule 4 asks for: the
+    /// requests that went out before the one that was not answered, oldest
+    /// first, in the log and in the halt marker.
     fn halt(&mut self, why: String) {
         tracing::error!("card stopped responding: {why}; all requests to it are off until it is replugged");
+        let sent: Vec<String> = self
+            .history
+            .iter()
+            .map(|s| match &s.result {
+                Ok(()) => format!("{} ok", s.request),
+                Err(e) => format!("{} {e}", s.request),
+            })
+            .collect();
+        tracing::error!("the last {} requests sent, oldest first:\n{}", sent.len(), sent.join("\n"));
         if let Some(path) = &self.halt_marker {
-            let written = path.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| std::fs::write(path, &why));
+            let text = format!("{why}\n{}\n", sent.join("\n"));
+            let written = path.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| std::fs::write(path, text));
             if let Err(e) = written {
                 tracing::error!("could not record the stop in {}: {e}", path.display());
             }
@@ -252,7 +261,7 @@ pub fn write_verified(profile: &Profile, req: &Request) -> bool {
     if target.routing {
         return req.data.first().is_some_and(|c| profile.code_writable(*c));
     }
-    true
+    target.only.as_ref().is_none_or(|v| *v == req.data)
 }
 
 /// A register the daemon may write, with the channels it covers.
@@ -264,6 +273,8 @@ pub struct WriteTarget {
     pub writable: bool,
     /// The value is a routing code with its own verification status.
     pub routing: bool,
+    /// The one value verified for it; any other is an unverified write.
+    pub only: Option<Vec<u8>>,
 }
 
 pub fn write_targets(profile: &Profile) -> Vec<WriteTarget> {
@@ -273,12 +284,19 @@ pub fn write_targets(profile: &Profile) -> Vec<WriteTarget> {
         if let Some(d) = def
             && let Some(unit) = profile.unit(&d.unit)
         {
-            out.push(WriteTarget { unit, cs: d.cs, cns, writable: writable(&d.verified), routing });
+            out.push(WriteTarget { unit, cs: d.cs, cns, writable: writable(&d.verified), routing, only: None });
         }
     };
     let cells = u8::try_from(f.inputs.len() * f.buses.len() * 2).unwrap_or(u8::MAX);
     push(&f.matrix, (0..cells).collect(), false);
-    push(&f.bus_master, f.buses.iter().filter_map(|b| b.master.as_ref()).flat_map(|m| m.cn).collect(), false);
+    let masters = |audible: bool| -> Vec<u8> {
+        f.buses.iter().filter_map(|b| b.master.as_ref()).filter(|m| m.audible == audible).flat_map(|m| m.cn).collect()
+    };
+    push(&f.bus_master, masters(true), false);
+    let held = masters(false);
+    if !held.is_empty() {
+        push(&f.bus_master, held.clone(), false);
+    }
     push(&f.routing.out_reg, f.outputs.iter().flat_map(|o| o.channels().to_vec()).collect(), true);
     push(&f.routing.rec_reg, (0..f.routing.rec.channels).collect(), true);
     let m = &f.monitor;
@@ -316,6 +334,12 @@ pub fn write_targets(profile: &Profile) -> Vec<WriteTarget> {
     }
     if let Some(c) = &f.clock {
         push(&Some(c.selector.clone()), vec![c.selector.cn.unwrap_or(0)], false);
+    }
+    // A master that is not one (Main's) is held at 0 dB: nothing else is
+    // verified on it (protocol §3).
+    let master = f.bus_master.as_ref().map(|d| (profile.unit(&d.unit), d.cs));
+    if let Some(t) = out.iter_mut().find(|t| !held.is_empty() && t.cns == held && master == Some((Some(t.unit), t.cs))) {
+        t.only = Some(crate::protocol::db_bytes(0.0));
     }
     out
 }

@@ -88,12 +88,20 @@ pub const MIX_RECORDING_NODE: &str = "audient_desk.mix_recording";
 
 /// Restart the user's PipeWire, so it creates the nodes with the names in
 /// the config. Every stream is interrupted: only on the user's request.
-pub fn restart_pipewire() -> std::io::Result<bool> {
-    let st = Command::new("systemctl")
+/// The error is what the window shows, so it says what systemctl said.
+pub fn restart_pipewire() -> Result<(), String> {
+    let out = Command::new("systemctl")
         .args(["--user", "restart", "pipewire.service", "pipewire-pulse.service", "wireplumber.service"])
-        .stderr(Stdio::null())
-        .status()?;
-    Ok(st.success())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .output()
+        .map_err(|e| format!("Restarting PipeWire: systemctl: {e}"))?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let why = String::from_utf8_lossy(&out.stderr);
+    let why = why.trim();
+    Err(if why.is_empty() { "Restarting PipeWire failed".into() } else { format!("Restarting PipeWire failed: {why}") })
 }
 
 #[cfg(test)]

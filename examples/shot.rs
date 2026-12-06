@@ -28,6 +28,7 @@ const PAGES: &[&str] = &[
     "matrix",
     "inputs",
     "device",
+    "names",
     "menus",
     "source",
     "talk",
@@ -42,6 +43,7 @@ const PAGES: &[&str] = &[
     "update",
     "older",
     "firmware",
+    "log",
     "firstrun1",
     "firstrun2",
     "firstrun3",
@@ -164,6 +166,24 @@ fn app_for(base: &Base, page: &str, width: f32) -> App {
                 d.standing = Standing::ProfileMismatch { problems: vec![format!("{device} reports 12 outputs; its profile expects 6")] }
             }
             "update" => d.standing = Standing::FirmwareUntested { version: "1.0.9".into() },
+            // Names in the system, with Computer 3–4 renamed and PipeWire
+            // still running the old name.
+            "names" => {
+                let profile = audient_desk::profile::by_model("id14mk2").expect("the iD14 MKII profile");
+                let nodes = audient_desk::pwnodes::nodes(&profile, &d.desk)
+                    .into_iter()
+                    .map(|n| {
+                        let renamed = n.name.ends_with("computer34");
+                        audient_desk::ipc::PipeWireNode {
+                            running: Some(if renamed { "Computer 3–4".into() } else { n.description.clone() }),
+                            wanted: n.description,
+                            apps: if renamed { vec!["Factorio".into()] } else { vec![] },
+                            name: n.name,
+                        }
+                    })
+                    .collect();
+                d.pipewire = Some(audient_desk::ipc::PipeWireStatus { profile: Some("pro-audio".into()), config_current: true, nodes });
+            }
             p if p.starts_with("firstrun") => d.first_run_done = false,
             _ => {}
         }

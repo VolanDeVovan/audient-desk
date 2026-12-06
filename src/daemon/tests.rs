@@ -61,7 +61,10 @@ impl Drop for Rig {
 fn wait(mut f: impl FnMut() -> bool) {
     let start = Instant::now();
     while !f() {
-        assert!(start.elapsed() < Duration::from_secs(5), "timed out");
+        // Only a bound for a hang: a test that passes waits as long as it
+        // must. 5 s ran out in a Nix build beside a system build, where the
+        // slowest wait takes half of that on an idle machine.
+        assert!(start.elapsed() < Duration::from_secs(30), "timed out");
         std::thread::sleep(Duration::from_millis(20));
     }
 }
@@ -128,6 +131,19 @@ fn nothing_is_written_before_the_first_run() {
     wait(|| phones_on_a(&rig.card) && mic1_in_a(&rig.card));
     assert!(rig.card.gain(0, 0) == 0.0, "the mic stays out of the speakers");
     assert!(status(&mut c).devices[0].first_run_done);
+}
+
+#[test]
+fn stopping_waits_for_the_write_that_is_under_way() {
+    let mut rig = Rig::new("stop-mid-write", SimCard::new());
+    let mut c = rig.client(Encoding::Binary);
+    wait(|| status(&mut c).devices.len() == 1);
+    first_run(&mut c);
+    // The full write starts with Mute speakers on and every master down:
+    // cut there, the next start would keep the mute.
+    rig.handle.take().unwrap().stop().unwrap();
+    assert!(phones_on_a(&rig.card) && mic1_in_a(&rig.card), "the whole batch is on the card");
+    assert!(!rig.card.state().m.cut, "the last register of the batch");
 }
 
 #[test]
@@ -518,6 +534,12 @@ fn reset_returns_to_the_first_run_and_presets_travel_as_toml() {
     assert!(list.iter().any(|p| p.name == "Mine" && !p.builtin));
     let bad = toml.replace("id14mk2", "id44mk2");
     assert!(c.request(Req::PresetImport { device: None, toml: bad }).is_err());
+    // The name is saved as it is checked: without the spaces around it.
+    let spaced = toml.replace("name = \"Mine\"", "name = \" Other \"");
+    assert_ne!(spaced, toml);
+    c.request(Req::PresetImport { device: None, toml: spaced }).unwrap();
+    let Reply::Presets(list) = c.request(Req::Presets { device: None }).unwrap() else { panic!() };
+    assert!(list.iter().any(|p| p.name == "Other"));
 }
 
 #[test]
@@ -610,6 +632,35 @@ fn firmware_is_offered_installed_and_reverted() {
     c.request(Req::FirmwareRevert { device: None }).unwrap();
     wait_long(|| job_done(&mut c).is_some());
     assert_eq!(job_done(&mut c), Some(Ok("1.0.0".into())));
+}
+
+#[test]
+fn a_download_that_fails_leaves_the_card_with_the_mixer() {
+    let rig = Rig::with_index("firmware-download", SimCard::with_firmware(0x0112), |dir| {
+        let index = firmware_index(dir);
+        // The file changes after the index took its checksum.
+        std::fs::write(dir.join("fw-1.1.2.img"), b"cut short").unwrap();
+        index
+    });
+    let mut c = rig.client(Encoding::Binary);
+    wait(|| !status(&mut c).devices.is_empty());
+    first_run(&mut c);
+    wait(|| phones_on_a(&rig.card));
+    c.request(Req::FirmwareCheck { device: None }).unwrap();
+    let sets = |card: &SimCard| card.received().iter().filter(|s| s.request_type == 0x21).count();
+    // The first run's write is out when no more of it arrives.
+    let mut before = sets(&rig.card);
+    wait(|| {
+        std::thread::sleep(Duration::from_millis(200));
+        std::mem::replace(&mut before, sets(&rig.card)) == before
+    });
+    c.request(Req::FirmwareUpdate { device: None, version: Some("1.1.2".into()), file: None, untested: false }).unwrap();
+    wait_long(|| job_done(&mut c).is_some());
+    assert!(matches!(job_done(&mut c), Some(Err(e)) if e.contains("damaged")));
+    let s = status(&mut c);
+    assert_eq!(s.devices.len(), 1, "the card was never closed");
+    std::thread::sleep(SCAN + Duration::from_millis(200));
+    assert_eq!(sets(&rig.card), before, "no update request and no full write after a reopen");
 }
 
 #[test]

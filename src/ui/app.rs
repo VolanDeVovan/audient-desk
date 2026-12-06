@@ -32,6 +32,10 @@ mod side;
 use sheets::{Wizard, WizardMsg};
 
 const HOLD: Duration = Duration::from_secs(2);
+/// How fast a meter falls once the signal drops, in dB per second. The
+/// card is read at 20 Hz; the window draws every frame between reads, so
+/// a level rises at once and falls smoothly instead of in 50 ms steps.
+const FALL_DB_S: f32 = 24.0;
 /// Below this width the window takes its 900 px layout (spec §8.6).
 const NARROW: f32 = 1080.0;
 
@@ -139,8 +143,12 @@ pub enum Message {
     Rescan,
     Mods(keyboard::Modifiers),
     Width(f32),
+    /// The right column's edge is dragged; `true` when it is let go.
+    SideWidth(f32, bool),
     Key(Hotkey),
     Tick,
+    /// A display frame while a meter moves.
+    Frame(Instant),
     /// A second `mixer` asked this window to come forward.
     Raise,
     Presets(Vec<PresetInfo>),
@@ -162,6 +170,9 @@ pub enum Message {
     RestartPipeWire,
     ShowLog,
     Log(String),
+    /// Selection, scrolling and Ctrl+C in the log; edits are dropped.
+    LogAction(iced::widget::text_editor::Action),
+    CopyLog,
     CloseLog,
     Wizard(WizardMsg),
     MetersOnly,
@@ -187,6 +198,8 @@ pub struct App {
     page: Page,
     matrix: bool,
     width: f32,
+    /// The right column's width as dragged; kept in `window.toml`.
+    side: f32,
     folded_digital: bool,
     folded_computer: bool,
     menu: Option<Menu>,
@@ -204,12 +217,14 @@ pub struct App {
     /// The last card shown, drawn under the sheet once it is gone.
     ghost: Option<DeviceStatus>,
     unit: Option<driver::Unit>,
-    log: Option<String>,
+    log: Option<iced::widget::text_editor::Content>,
     error: Option<(String, Instant)>,
     panel: Option<(String, Instant)>,
     meters: Option<Meters>,
-    holds_in: Vec<(f32, Instant)>,
-    holds_bus: Vec<(f32, Instant)>,
+    /// What the meters show: the card's levels with their fall and hold.
+    shown_in: Vec<Shown>,
+    shown_bus: Vec<Shown>,
+    last_frame: Option<Instant>,
     mods: keyboard::Modifiers,
     /// Requests go to one thread in the order they were made: a drag's
     /// last value must be the last applied.
@@ -254,14 +269,30 @@ pub fn run() -> iced::Result {
         .font(theme::fonts()[0].clone())
         .settings(s)
         // `window` replaces all window settings, so the size comes after.
-        .window(iced::window::Settings { min_size: Some(iced::Size::new(900.0, 560.0)), ..Default::default() })
+        .window(iced::window::Settings {
+            min_size: Some(iced::Size::new(900.0, 560.0)),
+            // The basename of the desktop file: without it a Wayland panel
+            // cannot match the window to its icon and name.
+            platform_specific: iced::window::settings::PlatformSpecific { application_id: "audient-desk".into(), ..Default::default() },
+            ..Default::default()
+        })
         .window_size((1200.0, 760.0))
         .run()
 }
 
 impl App {
     fn new() -> (App, Task<Message>) {
-        let app = App {
+        (App::with_link(request_thread()), Task::none())
+    }
+
+    /// A window that talks to no daemon: its requests go nowhere. Tests and
+    /// screenshots must never reach a running driver, hence a card.
+    fn detached() -> App {
+        App::with_link(std::sync::mpsc::channel().0)
+    }
+
+    fn with_link(requests: std::sync::mpsc::Sender<Job>) -> App {
+        App {
             status: None,
             truth: None,
             profile: None,
@@ -271,6 +302,7 @@ impl App {
             page: Page::Mixer,
             matrix: false,
             width: 1200.0,
+            side: side::load_width(),
             folded_digital: true,
             folded_computer: false,
             menu: None,
@@ -290,22 +322,22 @@ impl App {
             error: None,
             panel: None,
             meters: None,
-            holds_in: vec![],
-            holds_bus: vec![],
+            shown_in: vec![],
+            shown_bus: vec![],
+            last_frame: None,
             mods: keyboard::Modifiers::empty(),
-            requests: request_thread(),
+            requests,
             in_flight: HashMap::new(),
             queued: HashMap::new(),
             offered: Default::default(),
-        };
-        (app, Task::none())
+        }
     }
 
     // ---- for screenshots ----------------------------------------------------
 
     /// A window with a given status, for rendering without a daemon.
     pub fn preview(status: Status, meters: Option<Meters>) -> App {
-        let mut app = App::new().0;
+        let mut app = App::detached();
         let _ = app.update(Message::Daemon(Incoming::Status(status)));
         if let Some(m) = meters {
             let _ = app.update(Message::Daemon(Incoming::Meters(m)));
@@ -331,13 +363,13 @@ impl App {
     }
 
     /// Show a page by name, for screenshots: `mixer`, `matrix`, `inputs`,
-    /// `device`, `menus` (the preset menu), `source` (an output's sides
+    /// `device`, `names` (Device with a rename PipeWire has not taken), `menus` (the preset menu), `source` (an output's sides
     /// menu), `confirm`, `firstrun1`…`firstrun4`.
     pub fn show(&mut self, page: &str) {
         self.matrix = page == "matrix";
         self.page = match page {
             "inputs" => Page::Inputs,
-            "device" => Page::Device,
+            "device" | "names" => Page::Device,
             _ => Page::Mixer,
         };
         match page {
@@ -350,6 +382,16 @@ impl App {
                 self.confirm = Some(Confirm::Knob { op, lowered });
             }
             "unmute" => self.confirm = Some(Confirm::Unmute { name: "Streaming".into() }),
+            "log" => {
+                let lines = [
+                    "12-06 16:55:50  Started audient-desk driver for Audient iD interfaces.",
+                    "12-06 16:56:12  ERROR firmware: usb: short DFU answer: 56 of 64 bytes",
+                    "12-06 16:57:01  ERROR nusb::error: interface is busy (errno 16)",
+                    "12-06 17:03:24  audient-desk.service: Consumed 4.804s CPU time over 7min 32.517s wall clock time, 11.7M memory peak.",
+                    "12-06 17:03:24  Stopped audient-desk driver for Audient iD interfaces.",
+                ];
+                let _ = self.update(Message::Log(lines.join("\n")));
+            }
             _ => {}
         }
         if let Some(step) = page.strip_prefix("firstrun").and_then(|s| s.parse().ok()) {
@@ -366,8 +408,10 @@ impl App {
 
     // ---- state helpers ------------------------------------------------------
 
+    /// The pages are laid out narrow when the room left of the right
+    /// column is what a 1080 px window leaves beside a column at its least.
     fn narrow(&self) -> bool {
-        self.width < NARROW
+        self.width - self.side_width() < NARROW - side::MIN_WIDTH
     }
 
     /// The card on screen: the one picked in the menu, else the first.
@@ -405,12 +449,9 @@ impl App {
     /// One meter channel of an input row or a bus column.
     fn bar(&self, bus: bool, k: usize) -> Bar {
         let Some(m) = &self.meters else { return Bar::SILENT };
-        let (levels, holds, clips) = if bus { (&m.buses, &self.holds_bus, &m.bus_clip) } else { (&m.inputs, &self.holds_in, &m.in_clip) };
-        Bar {
-            level: levels.get(k).copied().unwrap_or(OFF_DB),
-            peak: holds.get(k).map_or(OFF_DB, |h| h.0),
-            clip: clips.get(k).copied().unwrap_or(false),
-        }
+        let (shown, clips) = if bus { (&self.shown_bus, &m.bus_clip) } else { (&self.shown_in, &m.in_clip) };
+        let s = shown.get(k);
+        Bar { level: s.map_or(OFF_DB, |s| s.level), peak: s.map_or(OFF_DB, |s| s.peak), clip: clips.get(k).copied().unwrap_or(false) }
     }
 
     fn bus_bars(&self, p: &Profile, k: usize) -> Vec<Bar> {
@@ -443,12 +484,21 @@ impl App {
     // ---- requests -----------------------------------------------------------
 
     fn subscription(&self) -> Subscription<Message> {
+        // Frames only while a meter falls: a still window draws nothing.
+        let frames = if self.meters_move() { iced::window::frames().map(Message::Frame) } else { Subscription::none() };
         Subscription::batch([
             Subscription::run(daemon_events).map(Message::Daemon),
             iced::event::listen_with(events),
             iced::time::every(Duration::from_millis(250)).map(|_| Message::Tick),
             Subscription::run(raise_requests).map(|()| Message::Raise),
+            frames,
         ])
+    }
+
+    fn meters_move(&self) -> bool {
+        let Some(m) = &self.meters else { return false };
+        let moving = |shown: &[Shown], levels: &[f32]| shown.iter().zip(levels).any(|(s, &l)| s.moving(l));
+        moving(&self.shown_in, &m.inputs) || moving(&self.shown_bus, &m.buses)
     }
 
     fn send(&self, req: Req) -> Task<Message> {
@@ -512,14 +562,16 @@ impl App {
             Message::Daemon(Incoming::Status(s)) => self.on_status(s),
             Message::Daemon(Incoming::Meters(m)) => {
                 let now = Instant::now();
-                hold(&mut self.holds_in, &m.inputs, now);
-                hold(&mut self.holds_bus, &m.buses, now);
+                rise(&mut self.shown_in, &m.inputs, now);
+                rise(&mut self.shown_bus, &m.buses, now);
                 self.meters = Some(m);
             }
             Message::Daemon(Incoming::Panel(what)) => self.panel = Some((format!("{what} changed on the interface"), Instant::now())),
             Message::Daemon(Incoming::Lost(why)) => {
                 self.lost = Some(why);
                 self.meters = None;
+                self.shown_in.clear();
+                self.shown_bus.clear();
             }
             Message::Daemon(Incoming::Older(v)) => {
                 self.lost = Some(format!("the driver is version {v}"));
@@ -565,23 +617,25 @@ impl App {
             Message::Confirm(yes) => return self.confirmed(yes, Some(true)),
             Message::ConfirmAlt => return self.confirmed(true, Some(false)),
             Message::Edit(k) => {
+                let left = self.leave_field();
                 self.editing = k;
-                self.typing = None;
+                return left;
             }
             Message::Page(t) => {
+                let left = self.leave_field();
                 self.page = t;
-                self.typing = None;
                 self.menu = None;
                 if t == Page::Device {
-                    return Task::batch([self.fetch_presets(), fetch_unit()]);
+                    return Task::batch([left, self.fetch_presets(), fetch_unit()]);
                 }
+                return left;
             }
             Message::Matrix(on) => {
                 self.matrix = on;
-                self.typing = None;
+                return self.leave_field();
             }
             Message::Fold(g) => {
-                self.typing = None;
+                let left = self.leave_field();
                 let fold = !self.folded(g);
                 match g {
                     GroupKind::Digital => self.folded_digital = fold,
@@ -596,6 +650,7 @@ impl App {
                         GroupKind::Mics => {}
                     }
                 }
+                return left;
             }
             Message::Menu(m) => {
                 self.menu = if self.menu == m && !matches!(m, Some(Menu::Output { .. })) { None } else { m };
@@ -610,10 +665,16 @@ impl App {
             Message::ClearClips => return self.send(Req::ClearClips { device: self.dev() }),
             Message::Type(f, t) => {
                 let opened = self.typing.as_ref().is_none_or(|(g, _)| *g != f);
-                self.typing = Some((f, t));
                 if opened {
-                    return focus_edit();
+                    let left = self.leave_field();
+                    // A name is typed into a field that is always there and
+                    // has the focus already; focusing it again would move
+                    // the caret to the end.
+                    let focus = if matches!(f, Field::Rename { .. }) { Task::none() } else { focus_edit() };
+                    self.typing = Some((f, t));
+                    return Task::batch([left, focus]);
                 }
+                self.typing = Some((f, t));
             }
             Message::TypeDone => return self.typed(),
             Message::Undo => return self.send(Req::Undo { device: self.dev() }),
@@ -621,6 +682,12 @@ impl App {
             Message::Rescan => return self.send(Req::Rescan),
             Message::Mods(m) => self.mods = m,
             Message::Width(w) => self.width = w,
+            Message::SideWidth(w, done) => {
+                self.side = w;
+                if done {
+                    side::save_width(self.side_width());
+                }
+            }
             Message::Key(k) => return self.hotkey(k),
             Message::Presets(v) => self.presets = v,
             Message::PresetPick(n) => self.preset_pick = Some(n),
@@ -707,7 +774,24 @@ impl App {
                     Message::Log,
                 );
             }
-            Message::Log(t) => self.log = Some(t),
+            Message::Log(t) => {
+                let mut c = iced::widget::text_editor::Content::with_text(&t);
+                // Open at the newest lines.
+                c.perform(iced::widget::text_editor::Action::Move(iced::widget::text_editor::Motion::DocumentEnd));
+                self.log = Some(c);
+            }
+            Message::LogAction(a) => {
+                if let Some(c) = &mut self.log
+                    && !a.is_edit()
+                {
+                    c.perform(a);
+                }
+            }
+            Message::CopyLog => {
+                if let Some(c) = &self.log {
+                    return iced::clipboard::write(c.text());
+                }
+            }
             Message::CloseLog => self.log = None,
             Message::Wizard(m) => return self.wizard_update(m),
             Message::MetersOnly => self.meters_only = true,
@@ -717,16 +801,26 @@ impl App {
             }
             Message::Firmware(m) => return self.firmware_update(m),
             Message::SelectDevice(id) => {
+                // The name goes to the card it was typed for.
+                let left = self.leave_field();
                 self.selected = Some(id);
                 self.menu = None;
                 self.editing = 0;
-                self.typing = None;
-                return self.fetch_presets();
+                return Task::batch([left, self.fetch_presets()]);
             }
             Message::Restore => return self.send(Req::Restore { device: self.dev() }),
             Message::Accept => return self.send(Req::Accept { device: self.dev() }),
             Message::Copy(t) => return iced::clipboard::write(t),
             Message::QuitProcess(pid) => {
+                // Only the process the driver names now: a pid from a status
+                // that has passed may belong to something else.
+                let holds = self
+                    .status
+                    .as_ref()
+                    .is_some_and(|s| s.problems.iter().any(|p| matches!(p, crate::ipc::Problem::UsedBy { pid: q, .. } if *q == pid)));
+                if !holds || pid == 0 {
+                    return self.send(Req::Rescan);
+                }
                 let r = rustix::process::Pid::from_raw(pid as i32)
                     .ok_or_else(|| "bad pid".to_string())
                     .and_then(|p| rustix::process::kill_process(p, rustix::process::Signal::TERM).map_err(|e| e.to_string()));
@@ -745,6 +839,14 @@ impl App {
                         iced::window::gain_focus(id),
                     ])
                 });
+            }
+            Message::Frame(now) => {
+                let dt = self.last_frame.map_or(0.0, |t| now.saturating_duration_since(t).as_secs_f32().min(0.1));
+                if let Some(m) = &self.meters {
+                    fall(&mut self.shown_in, &m.inputs, now, dt);
+                    fall(&mut self.shown_bus, &m.buses, now, dt);
+                }
+                self.last_frame = if self.meters_move() { Some(now) } else { None };
             }
             Message::Tick => {
                 let now = Instant::now();
@@ -817,6 +919,17 @@ impl App {
         }
     }
 
+    /// The field typed in is left without Enter: a name is kept, as a name
+    /// field does elsewhere; a half-typed number is dropped, since applying
+    /// it could jump a level the user never confirmed.
+    fn leave_field(&mut self) -> Task<Message> {
+        if matches!(self.typing, Some((Field::Rename { .. }, _))) {
+            return self.typed();
+        }
+        self.typing = None;
+        Task::none()
+    }
+
     fn typed(&mut self) -> Task<Message> {
         let Some((f, t)) = self.typing.take() else { return Task::none() };
         let level = || model::parse_level(&t);
@@ -853,8 +966,8 @@ impl App {
         if k == Hotkey::Close {
             return iced::window::latest().and_then(iced::window::close);
         }
-        // Nothing reaches the mixer under a sheet.
-        if self.sheet().is_some() || self.save_as.is_some() {
+        // Nothing reaches the mixer under a sheet or the first run.
+        if self.sheet().is_some() || self.save_as.is_some() || self.first_run_shown() {
             return Task::none();
         }
         // A field being typed in takes the keys without Ctrl.
@@ -888,12 +1001,17 @@ impl App {
 
     // ---- view ---------------------------------------------------------------
 
-    pub fn view(&self) -> Element<'_, Message> {
-        // The first run takes the whole window (spec §8.8).
-        if let (Some(d), Some(p), Some(w)) = (self.device(), &self.profile, &self.wizard)
-            && !d.first_run_done
-            && d.state == CardState::Ok
+    /// The first run takes the whole window (spec §8.8).
+    fn first_run_shown(&self) -> bool {
+        self.profile.is_some()
+            && self.wizard.is_some()
+            && self.device().is_some_and(|d| !d.first_run_done && d.state == CardState::Ok)
             && self.status.as_ref().is_none_or(|s| s.firmware.is_none())
+    }
+
+    pub fn view(&self) -> Element<'_, Message> {
+        if let (Some(d), Some(p), Some(w)) = (self.device(), &self.profile, &self.wizard)
+            && self.first_run_shown()
         {
             return self.first_run(p, d, w);
         }
@@ -1169,11 +1287,50 @@ fn fetch_unit() -> Task<Message> {
     Task::perform(async { tokio::task::spawn_blocking(driver::unit).await.unwrap_or_default() }, Message::Unit)
 }
 
-fn hold(holds: &mut Vec<(f32, Instant)>, levels: &[f32], now: Instant) {
-    holds.resize(levels.len(), (OFF_DB, now));
-    for (h, &l) in holds.iter_mut().zip(levels) {
-        if l >= h.0 || now.duration_since(h.1) > HOLD {
-            *h = (l, now);
+/// One meter channel as drawn: the level falls at `FALL_DB_S`, the peak
+/// stays for `HOLD`, then falls the same way.
+#[derive(Debug, Clone, Copy)]
+struct Shown {
+    level: f32,
+    peak: f32,
+    /// When the peak was last raised.
+    since: Instant,
+}
+
+impl Shown {
+    /// Below the meter's floor nothing is drawn, so nothing moves.
+    const FLOOR: f32 = -66.0;
+
+    fn moving(&self, card: f32) -> bool {
+        (self.level > card && self.level > Self::FLOOR) || (self.peak > self.level && self.peak > Self::FLOOR)
+    }
+}
+
+/// A read from the card: a level rises at once.
+fn rise(shown: &mut Vec<Shown>, levels: &[f32], now: Instant) {
+    shown.resize(levels.len(), Shown { level: OFF_DB, peak: OFF_DB, since: now });
+    for (s, &l) in shown.iter_mut().zip(levels) {
+        s.level = s.level.max(l);
+        if l >= s.peak {
+            s.peak = l;
+            s.since = now;
+        }
+    }
+}
+
+/// A frame `dt` seconds after the last: levels fall toward the card's.
+fn fall(shown: &mut [Shown], levels: &[f32], now: Instant, dt: f32) {
+    let step = FALL_DB_S * dt;
+    for (s, &l) in shown.iter_mut().zip(levels) {
+        s.level = (s.level - step).max(l);
+        if s.level < Shown::FLOOR {
+            s.level = l;
+        }
+        if now.saturating_duration_since(s.since) > HOLD {
+            s.peak = (s.peak - step).max(s.level);
+        }
+        if s.peak < Shown::FLOOR {
+            s.peak = s.level;
         }
     }
 }
@@ -1268,7 +1425,7 @@ mod tests {
 
     #[test]
     fn a_drag_sends_one_step_at_a_time_and_the_newest_next() {
-        let mut app = App::new().0;
+        let mut app = App::detached();
         let op = |db| Op::SendLevel { input: "mic1".into(), mix: "a".into(), db };
         let _ = app.apply(op(-10.0));
         let _ = app.apply(op(-9.0));
@@ -1284,9 +1441,30 @@ mod tests {
     }
 
     #[test]
+    fn a_typed_name_is_kept_when_the_page_changes_and_a_number_is_not() {
+        let p = profile::by_model("id14mk2").unwrap();
+        let mut app = App::detached();
+        let dev = DeviceStatus { desk: Desk::factory(&p), ..sheets::tests::device(&p) };
+        let _ = app.update(Message::Daemon(Incoming::Status(Status { devices: vec![dev], ..Default::default() })));
+        let (tx, rx) = std::sync::mpsc::channel::<Job>();
+        app.requests = tx;
+        let sent = || rx.try_iter().filter_map(|(r, _)| if let Req::Apply { op, .. } = r { Some(op) } else { None }).collect::<Vec<_>>();
+        let _ = app.update(Message::Page(Page::Inputs));
+        let name = Field::Rename { key: "mic1".into(), pair: false };
+        let _ = app.update(Message::Type(name, "Voice".into()));
+        let _ = app.update(Message::Page(Page::Mixer));
+        assert_eq!(sent(), vec![Op::RenameInput { input: "mic1".into(), name: "Voice".into() }]);
+        let send = Field::Send { input: "mic1".into(), mix: 1 };
+        let _ = app.update(Message::Type(send, "-6".into()));
+        let _ = app.update(Message::Edit(0));
+        assert!(app.typing.is_none());
+        assert!(sent().is_empty(), "a half-typed level is dropped");
+    }
+
+    #[test]
     fn an_echo_does_not_pull_a_dragged_control_back() {
         let p = profile::by_model("id14mk2").unwrap();
-        let mut app = App::new().0;
+        let mut app = App::detached();
         let dev = |desk: Desk| DeviceStatus { desk, ..sheets::tests::device(&p) };
         let _ = app.update(Message::Daemon(Incoming::Status(Status { devices: vec![dev(Desk::factory(&p))], ..Default::default() })));
         let _ = app.apply(Op::Master { mix: "a".into(), db: -3.0 });
@@ -1298,7 +1476,7 @@ mod tests {
     #[test]
     fn a_refused_change_goes_back_on_screen() {
         let p = profile::by_model("id14mk2").unwrap();
-        let mut app = App::new().0;
+        let mut app = App::detached();
         let dev = |desk: Desk| DeviceStatus { desk, ..sheets::tests::device(&p) };
         let _ = app.update(Message::Daemon(Incoming::Status(Status { devices: vec![dev(Desk::factory(&p))], ..Default::default() })));
         let op = Op::Master { mix: "a".into(), db: -3.0 };
@@ -1333,5 +1511,29 @@ mod tests {
         assert_eq!(k(press('o', Code::KeyO, keyboard::Modifiers::CTRL)), Some(Hotkey::Presets));
         assert_eq!(k(press('w', Code::KeyW, keyboard::Modifiers::CTRL)), Some(Hotkey::Close));
         assert!(events(press('d', Code::KeyD, keyboard::Modifiers::empty()), iced::event::Status::Captured, id).is_none());
+    }
+
+    #[test]
+    fn meters_rise_at_once_and_fall_smoothly() {
+        let t0 = Instant::now();
+        let mut shown = Vec::new();
+        rise(&mut shown, &[-6.0], t0);
+        assert_eq!((shown[0].level, shown[0].peak), (-6.0, -6.0));
+        // The signal stops: the level falls by FALL_DB_S per second, not at once.
+        rise(&mut shown, &[-128.0], t0);
+        fall(&mut shown, &[-128.0], t0 + Duration::from_millis(100), 0.1);
+        assert!((shown[0].level - (-6.0 - FALL_DB_S * 0.1)).abs() < 1e-3);
+        assert!(shown[0].moving(-128.0));
+        // The peak stays for HOLD, then falls toward the level.
+        assert_eq!(shown[0].peak, -6.0);
+        let late = t0 + HOLD + Duration::from_millis(100);
+        fall(&mut shown, &[-128.0], late, 0.1);
+        assert!(shown[0].peak < -6.0 && shown[0].peak >= shown[0].level);
+        // Under the floor nothing is drawn, so the meter rests.
+        for k in 0..100 {
+            fall(&mut shown, &[-128.0], late + Duration::from_millis(100 * k), 0.1);
+        }
+        assert_eq!((shown[0].level, shown[0].peak), (-128.0, -128.0));
+        assert!(!shown[0].moving(-128.0));
     }
 }

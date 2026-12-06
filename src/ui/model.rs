@@ -245,6 +245,24 @@ fn source_taps(p: &Profile, d: &Desk, src: &OutSource) -> Vec<Tap> {
     }
 }
 
+/// The outputs Speakers play acts on now: those that play Main mix and
+/// are not switched away by Second speakers (spec §8.3).
+pub fn listen_outputs(p: &Profile, d: &Desk) -> Vec<String> {
+    let m = &d.monitor;
+    outputs(p, d)
+        .into_iter()
+        .filter(|(o, _)| !((o.key == "alt" && !m.alt) || (o.key == "speakers" && m.alt)))
+        .filter(|(o, _)| {
+            let plays = match soloed(p, d, &o.key) {
+                Some(s) => OutSource::Mix(s.to_string()),
+                None => o.source.clone(),
+            };
+            matches!(&plays, OutSource::Mix(k) if p.bus(k).is_some_and(|b| b.kind == BusKind::Main))
+        })
+        .map(|(_, def)| def.label.clone())
+        .collect()
+}
+
 pub fn output_rows(p: &Profile, d: &Desk, editing: usize) -> Vec<OutputRow> {
     let m = &d.monitor;
     let mut rows = Vec::new();

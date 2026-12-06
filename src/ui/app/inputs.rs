@@ -11,6 +11,9 @@ use crate::ui::controls::Bars;
 use crate::ui::model::{InputLine, InputRow};
 use crate::ui::theme::{LINE2, OK, WELL};
 
+/// Between the last toggle column and Apps.
+const GAP: f32 = 16.0;
+
 /// Column widths: input, name, level, type, sum, polarity, boost.
 struct Cols {
     input: f32,
@@ -37,8 +40,20 @@ fn dash<'a>() -> Element<'a, Message> {
     theme::t("—").color(TX3).into()
 }
 
-fn small<'a>(label: &'a str, on: bool, msg: Message) -> Element<'a, Message> {
-    button(theme::t(label).font(UI6)).padding([3, 8]).style(theme::small_toggle(on)).on_press(msg).into()
+/// The toggles of a column share a width, so a column of them lines up.
+fn small<'a>(label: &'a str, on: bool, msg: Message, width: impl Into<Length>) -> Element<'a, Message> {
+    button(container(theme::t(label).font(UI6).wrapping(text::Wrapping::None)).center_x(Length::Fill))
+        .width(width)
+        .padding([3, 6])
+        .style(theme::small_toggle(on))
+        .on_press(msg)
+        .into()
+}
+
+/// A column of toggles: the header, the toggles and the dashes centred on
+/// one axis, whatever their widths.
+fn centred<'a>(e: impl Into<Element<'a, Message>>, w: f32) -> Element<'a, Message> {
+    container(e).width(w).center_x(w).into()
 }
 
 impl App {
@@ -46,28 +61,39 @@ impl App {
         let c = Cols::new(self.narrow());
         let rate = d.clock.as_ref().map(|c| c.rate);
         let signal = d.clock.as_ref().filter(|c| c.optical_valid).map(|c| c.optical_rate);
-        let head = |s: &'a str, w: f32| -> Element<'a, Message> {
-            if w > 0.0 { container(theme::t(s).color(TX2)).width(w).into() } else { Space::new().into() }
-        };
+        // Column heads: small capitals on a band, so they never read as a row.
+        let cap = |s: &str| theme::t(s.to_uppercase()).size(11).font(UI6).color(TX3);
+        let head =
+            |s: &'a str, w: f32| -> Element<'a, Message> { if w > 0.0 { container(cap(s)).width(w).into() } else { Space::new().into() } };
+        let head_c = |s: &'a str, w: f32| -> Element<'a, Message> { centred(cap(s), w) };
         let mut header = row![
             head("Input", c.input),
             head("Name · PipeWire node", c.name + 16.0),
             head("Level", c.level),
             head("Type", c.kind),
-            head(if self.narrow() { "Mono" } else { "Sum to mono" }, c.sum),
-            head(if self.narrow() { "Pol." } else { "Polarity" }, c.polarity),
-            head("Boost", c.boost),
+            head_c(if self.narrow() { "Mono" } else { "Sum to mono" }, c.sum),
+            head_c(if self.narrow() { "Pol." } else { "Polarity" }, c.polarity),
+            head_c("Boost", c.boost),
+            Space::new().width(GAP),
         ];
         if c.apps {
-            header = header.push(theme::t("Apps").color(TX2));
+            header = header.push(cap("Apps"));
         }
-        let mut page = column![container(header).padding([0, 14]).height(40).center_y(40), theme::hline(LINE)];
+        let band = container(header.align_y(Alignment::Center))
+            .padding([0, 14])
+            .height(34)
+            .center_y(34)
+            .width(Length::Fill)
+            .style(|_| theme::fill(theme::PANEL, 0.0));
+        let mut page = column![band, theme::hline(LINE)];
         for g in model::input_groups(p, &d.desk, rate, signal) {
-            let mut title = row![theme::t(g.title).font(UI6).color(TX2)];
+            // A group's title stands above its rows: bigger, brighter, with
+            // room above; its note stays quiet.
+            let mut title = row![theme::t(g.title).size(15).font(UI6).color(TX)].spacing(10).align_y(Alignment::End);
             if !g.note.is_empty() {
-                title = title.push(theme::t(format!(" · {}", g.note)).color(TX2));
+                title = title.push(theme::t(g.note).color(TX3));
             }
-            page = page.push(container(title).padding([7, 14]).center_y(32));
+            page = page.push(container(title).padding(iced::Padding { top: 22.0, right: 14.0, bottom: 10.0, left: 14.0 }));
             for line in g.lines {
                 page = page.push(theme::hline(LINE));
                 match line {
@@ -106,7 +132,7 @@ impl App {
                     }
                 }
             }
-            page = page.push(theme::hline(LINE)).push(Space::new().height(10));
+            page = page.push(theme::hline(LINE));
         }
         scrollable(page).height(Length::Fill).width(Length::Fill).into()
     }
@@ -114,8 +140,7 @@ impl App {
     fn input_row<'a>(&'a self, d: &'a DeviceStatus, r: InputRow, c: &Cols) -> Element<'a, Message> {
         let field = Field::Rename { key: r.key.clone(), pair: r.is_pair };
         let typed = self.typing.as_ref().filter(|(f, _)| *f == field).map(|(_, t)| t.clone());
-        let editing = typed.is_some();
-        let mut name = text_input("", typed.as_deref().unwrap_or(&r.name))
+        let name = text_input("", typed.as_deref().unwrap_or(&r.name))
             .on_input({
                 let f = field.clone();
                 move |v| Message::Type(f.clone(), v)
@@ -136,9 +161,6 @@ impl App {
                 value: TX,
                 selection: theme::alpha(theme::MIX[1], 0.4),
             });
-        if editing {
-            name = name.id(EDIT_FIELD);
-        }
         let levels: Vec<f32> = r.rows.iter().map(|k| self.bar(false, *k).level).collect();
         let n = levels.len();
         let meter: Element<'a, Message> = if c.level > 0.0 {
@@ -159,19 +181,20 @@ impl App {
                     .style(|_| theme::framed(None, LINE2, 6.0))
                     .into()
             }
-            (Some((_, true)), _) => theme::t("Stereo pair").into(),
-            _ => theme::t("1 channel").into(),
+            // Under the switch's labels: its frame and a segment's padding.
+            (Some((_, true)), _) => container(theme::t("Stereo pair")).padding([0, 10]).into(),
+            _ => container(theme::t("1 channel")).padding([0, 10]).into(),
         };
         let sum: Element<'a, Message> = match r.sum {
-            Some(on) => small(if on { "On" } else { "Off" }, on, Message::Apply(Op::SumToMono { pair: r.key.clone(), on: !on })),
+            Some(on) => small(if on { "On" } else { "Off" }, on, Message::Apply(Op::SumToMono { pair: r.key.clone(), on: !on }), 40),
             None => dash(),
         };
         let pol: Element<'a, Message> = match &r.polarity {
-            Some((input, on)) => small("ø", *on, Message::Apply(Op::Polarity { input: input.clone(), on: !on })),
+            Some((input, on)) => small("ø", *on, Message::Apply(Op::Polarity { input: input.clone(), on: !on }), 40),
             None => dash(),
         };
         let boost: Element<'a, Message> = match &r.boost {
-            Some((input, on)) => small("+10 dB", *on, Message::Apply(Op::Boost { input: input.clone(), on: !on })),
+            Some((input, on)) => small("+10 dB", *on, Message::Apply(Op::Boost { input: input.clone(), on: !on }), Length::Shrink),
             None => dash(),
         };
         let mut line = row![
@@ -179,9 +202,10 @@ impl App {
             container(name).width(c.name + 16.0),
             meter,
             container(kind).width(c.kind),
-            container(sum).width(c.sum).padding(iced::Padding { right: 12.0, ..Default::default() }),
-            container(pol).width(c.polarity).padding(iced::Padding { right: 12.0, ..Default::default() }),
-            container(boost).width(c.boost),
+            centred(sum, c.sum),
+            centred(pol, c.polarity),
+            centred(boost, c.boost),
+            Space::new().width(GAP),
         ]
         .align_y(Alignment::Center);
         if c.apps {

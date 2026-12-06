@@ -112,10 +112,14 @@ PluginComponent {
 
     Process {
         id: presetList
-        command: root.dev ? ["audient-desk", "--device", root.dev.id, "preset", "list"] : ["audient-desk", "preset", "list"]
+        command: root.dev ? ["audient-desk", "--device", root.dev.id, "preset", "list", "--json"] : ["audient-desk", "preset", "list", "--json"]
         property var found: []
         stdout: SplitParser {
-            onRead: line => presetList.found.push(line.replace(/ \(built in\)$/, ""))
+            onRead: line => {
+                try {
+                    presetList.found = JSON.parse(line).map(p => p.name);
+                } catch (err) {}
+            }
         }
         onStarted: found = []
         onExited: root.presets = found
@@ -343,7 +347,10 @@ PluginComponent {
 
                 DButton {
                     text: "Open mixer"
-                    onClicked: root.run(["mixer"])
+                    // Not through the runner: the window's process lives
+                    // as long as the window, and would hold every command
+                    // behind it.
+                    onClicked: Quickshell.execDetached(["audient-desk", "mixer"])
                 }
             }
         }

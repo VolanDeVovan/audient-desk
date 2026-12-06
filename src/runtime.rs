@@ -8,12 +8,24 @@ use std::path::PathBuf;
 /// variable is missing (sudo, a bare shell): the lock and the halt markers
 /// must be the same files for the daemon and `lab`.
 pub fn runtime_dir() -> PathBuf {
+    if cfg!(test) {
+        return test_dir().join("run");
+    }
     std::env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(format!("/run/user/{}", rustix::process::getuid().as_raw())))
 }
 
+/// Where a unit test's sockets, lock and files live: a test must never
+/// reach the user's driver, hence the card, nor the user's settings.
+fn test_dir() -> PathBuf {
+    std::env::temp_dir().join(format!("audient-desk-test-{}", std::process::id()))
+}
+
 pub fn config_dir() -> PathBuf {
+    if cfg!(test) {
+        return test_dir().join("config");
+    }
     let base = std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
@@ -77,6 +89,22 @@ impl Lock {
             Ok(()) => Ok(Some(Lock { _file: file })),
             Err(rustix::io::Errno::WOULDBLOCK) => Ok(None),
             Err(e) => Err(e.into()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_test_cannot_reach_the_users_driver_or_settings() {
+        let own = test_dir();
+        for path in [socket_path(), mixer_socket_path(), lock_path(), halt_marker("x"), config_dir()] {
+            assert!(path.starts_with(&own), "{}", path.display());
+            if let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR") {
+                assert!(!path.starts_with(dir), "{}", path.display());
+            }
         }
     }
 }

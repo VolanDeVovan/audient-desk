@@ -380,6 +380,9 @@ impl App {
             }
             WizardMsg::MicName(k, t) => {
                 if let Some(m) = w.mics.get_mut(k) {
+                    // A row that is off shows an empty field: a name typed
+                    // there says the microphone is connected.
+                    m.1 = true;
                     m.2 = t;
                 }
             }
@@ -502,20 +505,35 @@ fn save_as_sheet(name: &str) -> Element<'_, Message> {
     .into()
 }
 
-fn log_sheet(log: &str) -> Element<'_, Message> {
+fn log_sheet(log: &iced::widget::text_editor::Content) -> Element<'_, Message> {
+    use iced::widget::text_editor;
+    // A read-only editor: the text can be selected and copied, not changed.
+    let body =
+        text_editor(log).on_action(Message::LogAction).font(MONO).size(12).height(520).wrapping(text::Wrapping::None).padding(10).style(
+            |_, _| text_editor::Style {
+                background: WELL.into(),
+                border: Border { color: LINE, width: 1.0, radius: 6.0.into() },
+                placeholder: TX3,
+                value: TX,
+                selection: theme::alpha(theme::MIX[1], 0.4),
+            },
+        );
     container(
         column![
-            row![title("Driver log"), Space::new().width(Length::Fill), secondary("Close", Some(Message::CloseLog))]
-                .align_y(Alignment::Center),
-            container(scrollable(text(log).size(12).font(MONO)).height(460).anchor_bottom()).padding(8).style(|_| theme::framed(
-                Some(WELL),
-                LINE,
-                6.0
-            )),
+            row![
+                title("Driver log"),
+                Space::new().width(Length::Fill),
+                secondary("Copy all", Some(Message::CopyLog)),
+                secondary("Close", Some(Message::CloseLog))
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+            body,
         ]
-        .spacing(12)
-        .max_width(860),
+        .spacing(12),
     )
+    .width(Length::Fill)
+    .max_width(1000)
     .padding(20)
     .style(|_| theme::floating(PANEL, 10.0))
     .into()

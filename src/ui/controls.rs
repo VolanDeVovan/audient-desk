@@ -609,6 +609,75 @@ impl<M: Clone> canvas::Program<M> for Pan<'_, M> {
     }
 }
 
+// ---- splitter ---------------------------------------------------------------
+
+/// The left edge of a column on the right: drag it sideways to change the
+/// column's width, double click for `reset`. The column grows to the left,
+/// so the width grows as the cursor moves left.
+pub struct Splitter<'a, M> {
+    pub width: f32,
+    pub reset: f32,
+    /// The new width, and `true` when the button is let go.
+    pub on_change: Box<dyn Fn(f32, bool) -> M + 'a>,
+}
+
+#[derive(Default)]
+pub struct SplitterState {
+    /// The cursor's x and the width when the button went down.
+    drag: Option<(f32, f32)>,
+    last: f32,
+    last_press: Option<Instant>,
+}
+
+impl<M: Clone> canvas::Program<M> for Splitter<'_, M> {
+    type State = SplitterState;
+
+    fn update(&self, state: &mut SplitterState, event: &Event, bounds: Rectangle, cursor: mouse::Cursor) -> Option<Action<M>> {
+        match event {
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
+                cursor.position_in(bounds)?;
+                let now = Instant::now();
+                let double = state.last_press.is_some_and(|t| now.duration_since(t) < DOUBLE_CLICK);
+                state.last_press = Some(now);
+                if double {
+                    state.drag = None;
+                    return Some(Action::publish((self.on_change)(self.reset, true)).and_capture());
+                }
+                state.drag = Some((cursor.position()?.x, self.width));
+                state.last = self.width;
+                Some(Action::capture())
+            }
+            Event::Mouse(mouse::Event::CursorMoved { position }) => {
+                let (x0, w0) = state.drag?;
+                state.last = (w0 + x0 - position.x).round();
+                Some(Action::publish((self.on_change)(state.last, false)).and_capture())
+            }
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
+                state.drag.take()?;
+                Some(Action::publish((self.on_change)(state.last, true)).and_capture())
+            }
+            _ => None,
+        }
+    }
+
+    fn draw(&self, state: &SplitterState, renderer: &Renderer, _: &Theme, b: Rectangle, cursor: mouse::Cursor) -> Vec<Geometry> {
+        if state.drag.is_none() && !cursor.is_over(b) {
+            return Vec::new();
+        }
+        let mut f = Frame::new(renderer, b.size());
+        f.fill_rectangle(Point::ORIGIN, Size::new(2.0, b.height), LINE2);
+        vec![f.into_geometry()]
+    }
+
+    fn mouse_interaction(&self, state: &SplitterState, bounds: Rectangle, cursor: mouse::Cursor) -> mouse::Interaction {
+        if state.drag.is_some() || cursor.is_over(bounds) {
+            mouse::Interaction::ResizingHorizontally
+        } else {
+            mouse::Interaction::default()
+        }
+    }
+}
+
 // ---- number field -----------------------------------------------------------
 
 /// What a [`Number`] edits and how a drag moves it.
@@ -659,7 +728,9 @@ impl<M> Number<'_, M> {
         match self.kind {
             NumKind::Level { max } => step_db(v, up, mods, max),
             NumKind::Range { min, max, step } => {
-                let s = if mods.shift() { step.min(0.1) } else { 1.0 };
+                // Shift is the field's own step: a field shown in whole dB
+                // has nothing finer.
+                let s = if mods.shift() { step } else { step.max(1.0) };
                 ((v + if up { s } else { -s }).clamp(min, max) * 10.0).round() / 10.0
             }
         }

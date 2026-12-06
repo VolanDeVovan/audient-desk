@@ -83,6 +83,9 @@ enum Cmd {
         /// Load a preset that turns Mute speakers off, and keep them muted.
         #[arg(long)]
         keep_muted: bool,
+        /// `list` as one line of JSON, for scripts and bar widgets.
+        #[arg(long)]
+        json: bool,
     },
     Undo,
     Redo,
@@ -241,7 +244,18 @@ fn value_bytes(s: &str) -> Result<Vec<u8>> {
 }
 
 fn main() -> Result<()> {
-    tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::from_default_env()).with_writer(std::io::stderr).init();
+    // Colors only for a terminal; under systemd the journal stamps the time
+    // itself, so a second stamp only pushes the message right.
+    use std::io::IsTerminal;
+    let log = tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_writer(std::io::stderr)
+        .with_ansi(std::io::stderr().is_terminal());
+    if std::env::var_os("JOURNAL_STREAM").is_some() {
+        log.without_time().init()
+    } else {
+        log.init()
+    }
     let cli = Cli::parse();
     match cli.cmd {
         Cmd::Lab(cmd) => run_lab(cmd),
@@ -397,12 +411,15 @@ fn run_client(cmd: Cmd, device: Option<String>) -> Result<()> {
         Cmd::Alt { action } => switch(action, "alt", device)?,
         Cmd::Talkback { action } => switch(action, "talkback", device)?,
         Cmd::Clips { action: ClipsAction::Clear } => drop(connect(false)?.request(Req::ClearClips { device })?),
-        Cmd::Preset { action, name, yes, keep_muted } => {
+        Cmd::Preset { action, name, yes, keep_muted, json } => {
             let mut c = connect(false)?;
             let need = || name.clone().ok_or_else(|| anyhow!("name the preset"));
             match action {
                 PresetAction::List => {
-                    if let Reply::Presets(list) = c.request(Req::Presets { device })? {
+                    let Reply::Presets(list) = c.request(Req::Presets { device })? else { bail!("unexpected reply") };
+                    if json {
+                        println!("{}", serde_json::to_string(&list)?);
+                    } else {
                         for p in list {
                             let holds = if p.holds.is_empty() { String::new() } else { format!(" — also {}", p.holds.join(", ")) };
                             println!("{}{}{holds}", p.name, if p.builtin { " (built in)" } else { "" });

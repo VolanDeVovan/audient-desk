@@ -66,9 +66,13 @@ enum Msg {
     Graph(crate::pwnodes::Graph),
     Index(String, Result<Vec<crate::firmware::index::Release>, String>),
     Firmware(firmware::Progress),
+    /// The image an update waited for, downloaded and checked.
+    Image(Result<crate::firmware::container::Firmware, String>),
     /// The Mix recording node of this card is muted: the writes held for
     /// that mute request (by its number) may go.
     Muted(String, u64),
+    /// The answer to a client's request, worked out off the loop.
+    Replied(u64, u64, Result<Reply, DaemonError>),
     Stop,
 }
 
@@ -357,6 +361,13 @@ impl Hub {
                     if matches!(m.req, Req::Rescan) {
                         self.scan();
                     }
+                    // systemctl takes a second or two: the reply waits for
+                    // it on a thread of its own, so the window can say why a
+                    // restart failed while the cards are served meanwhile.
+                    if matches!(m.req, Req::RestartPipeWire) {
+                        self.restart_pipewire(id, m.id);
+                        continue;
+                    }
                     // The reply waits for the index to come in.
                     if let Req::FirmwareCheck { device } = &m.req {
                         if let Err(e) = self.firmware_check(device, id, m.id) {
@@ -370,6 +381,8 @@ impl Hub {
                 Ok(Msg::Report(inst, r)) => self.report(&inst, r),
                 Ok(Msg::Index(slug, r)) => self.index_in(slug, r),
                 Ok(Msg::Firmware(p)) => self.firmware_progress(p),
+                Ok(Msg::Image(r)) => self.firmware_image(r),
+                Ok(Msg::Replied(client, id, result)) => self.reply(client, id, result),
                 Ok(Msg::Muted(inst, n)) => {
                     if let Some(s) = self.sessions.get_mut(&inst)
                         && s.held.as_ref().is_some_and(|(_, g, _)| *g == n)
@@ -392,9 +405,15 @@ impl Hub {
             self.drop_lagging();
         }
         self.save();
-        for s in self.sessions.values() {
+        // The worker takes its queue in order, so a write under way is
+        // finished before the stop: a batch cut short would leave Mute
+        // speakers on, which the next start keeps as the quieter state.
+        for s in self.sessions.values_mut() {
             if let Some(c) = &s.cmd {
                 let _ = c.send(Cmd::Stop);
+            }
+            if let Some(h) = s.worker.take() {
+                let _ = h.join();
             }
         }
         // A stop (SIGTERM) during an update waits for it: a cut write
@@ -414,6 +433,24 @@ impl Hub {
         }
         let _ = std::fs::remove_file(&self.cfg.socket);
         Ok(())
+    }
+
+    /// Restart PipeWire and answer once systemctl has. The PipeWire thread
+    /// reconnects and mutes the node it brings back, if "Mics only" wants it.
+    fn restart_pipewire(&mut self, client: u64, id: u64) {
+        if self.pipewire.is_none() {
+            self.reply(client, id, Err(DaemonError::Other("PipeWire is not managed here".into())));
+            return;
+        }
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let result = neighbours::restart_pipewire().map(|()| Reply::Done).map_err(DaemonError::Other);
+            match &result {
+                Ok(_) => tracing::info!("restarted PipeWire"),
+                Err(e) => tracing::warn!("{e}"),
+            }
+            let _ = tx.send(Msg::Replied(client, id, result));
+        });
     }
 
     fn reply(&mut self, client: u64, id: u64, result: Result<Reply, DaemonError>) {
@@ -1464,18 +1501,8 @@ impl Hub {
                 }
                 Ok(Reply::Done)
             }
-            Req::RestartPipeWire => {
-                if self.pipewire.is_none() {
-                    return Err(DaemonError::Other("PipeWire is not managed here".into()));
-                }
-                // The PipeWire thread reconnects and mutes the node it brings
-                // back, if "Mics only" wants it.
-                std::thread::spawn(|| match neighbours::restart_pipewire() {
-                    Ok(true) => tracing::info!("restarted PipeWire"),
-                    r => tracing::warn!("restarting PipeWire: {r:?}"),
-                });
-                Ok(Reply::Done)
-            }
+            // Answered in the loop, with the outcome (restart_pipewire).
+            Req::RestartPipeWire => Err(DaemonError::Other("RestartPipeWire is answered in the loop".into())),
             Req::Reset { device } => {
                 let inst = self.writable(&device)?;
                 let s = self.sessions.get_mut(&inst).unwrap();
@@ -1505,11 +1532,14 @@ impl Hub {
             Req::PresetImport { device, toml } => {
                 let inst = self.pick(&device)?;
                 let s = &self.sessions[&inst];
-                let preset: Preset = toml::from_str(&toml).map_err(|e| DaemonError::Other(format!("not a preset: {e}")))?;
-                if preset.schema != preset::SCHEMA || preset.model != s.profile.model() {
-                    return Err(DaemonError::Other(format!("this preset is for {} (schema {})", preset.model, preset.schema)));
+                // Read as the presets folder reads it: a file that loads
+                // from there imports too.
+                let mut preset = Preset::parse(&toml).map_err(DaemonError::Other)?;
+                if preset.model != s.profile.model() {
+                    return Err(DaemonError::Other(format!("this preset is for {}", preset.model)));
                 }
-                if preset.name.trim().is_empty() || preset::BUILTIN.contains(&preset.name.trim()) {
+                preset.name = preset.name.trim().to_string();
+                if preset.name.is_empty() || preset::BUILTIN.contains(&preset.name.as_str()) {
                     return Err(DaemonError::Other(format!("a preset cannot be called {:?}", preset.name)));
                 }
                 self.cfg.store.save_preset(&preset).map_err(|e| DaemonError::Other(e.to_string()))?;
@@ -1870,6 +1900,10 @@ pub fn connect(enc: Encoding) -> Result<ipc::Client, ipc::ClientError> {
     match ipc::Client::connect(&path, enc) {
         Err(ipc::ClientError::NotRunning) => {}
         other => return other,
+    }
+    // A test starts no driver: the test binary is not one.
+    if cfg!(test) {
+        return Err(ipc::ClientError::NotRunning);
     }
     // With the unit installed, systemd runs the driver: one stopped on
     // purpose stays stopped (spec §5.1).

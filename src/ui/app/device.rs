@@ -11,7 +11,7 @@ use crate::ui::theme::{LINE2, NOTE_BG, NOTE_LINE, RAISED};
 const KEY_W: f32 = 128.0;
 
 /// A group's title with what sits at its right.
-fn group<'a>(title: &'a str, right: &'a str) -> Element<'a, Message> {
+fn group<'a>(title: &'a str, right: impl text::IntoFragment<'a>) -> Element<'a, Message> {
     container(row![theme::t(title).font(UI6), Space::new().width(Length::Fill), theme::t(right).color(TX2)].align_y(Alignment::Center))
         .height(34)
         .center_y(34)
@@ -278,16 +278,13 @@ impl App {
                 .map(|x| x.label.clone())
                 .or_else(|| p.input(key).map(|i| i.label.clone()))
                 .unwrap_or_default();
+            // A name waiting for PipeWire is the normal course of a rename,
+            // not a fault: it reads as a note, and one line below says when
+            // it applies.
             let state: Element<'a, Message> = match &n.running {
                 Some(r) if *r == n.wanted => note(if n.apps.is_empty() { "nothing playing".to_string() } else { n.apps.join(", ") }).into(),
-                Some(r) => row![
-                    theme::t(format!("runs as \u{201c}{r}\u{201d}")).color(WARN),
-                    Space::new().width(Length::Fill),
-                    action("Restart PipeWire", Some(Message::RestartPipeWire))
-                ]
-                .align_y(Alignment::Center)
-                .into(),
-                None => theme::t("not in PipeWire yet").color(WARN).into(),
+                Some(r) => note(format!("was \u{201c}{r}\u{201d}")).into(),
+                None => note("not in PipeWire yet").into(),
             };
             rows.push(
                 column![
@@ -309,8 +306,17 @@ impl App {
         }
         if !pw.config_current {
             rows.push(line("Node config", theme::t("could not be written; see the log").color(theme::CLIP)));
+        } else if pw.nodes.iter().any(|n| n.running.as_ref() != Some(&n.wanted)) {
+            let body = row![
+                note("New names apply when PipeWire next starts, usually at login. Restarting it now cuts all sound for a moment.")
+                    .width(Length::Fill),
+                action("Restart PipeWire", Some(Message::RestartPipeWire)),
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center);
+            rows.push(column![container(body).padding([6, 0]), theme::hline(LINE)].into());
         }
-        block(group("Names in the system", Box::leak(profile.into_boxed_str())), rows)
+        block(group("Names in the system", profile), rows)
     }
 
     fn presets<'a>(&'a self, d: &'a DeviceStatus) -> Element<'a, Message> {

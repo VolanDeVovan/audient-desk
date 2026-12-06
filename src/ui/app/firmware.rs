@@ -123,7 +123,6 @@ impl App {
         if f.checked && f.update.is_none() {
             head = head.push(theme::t("· up to date").color(TX2));
         }
-        head = head.push(Space::new().width(Length::Fill)).push(action("Factory…", Some(fw(FwMsg::Ask(FwAction::Revert)))));
         let mut c = column![head].spacing(6);
         if let Some(u) = &f.update {
             c = c.push(
@@ -158,8 +157,12 @@ impl App {
             row![
                 action(if self.fw_checking { "Checking…" } else { "Check for updates" }, (!self.fw_checking).then(|| fw(FwMsg::Check))),
                 action("From file…", Some(fw(FwMsg::PickFile))),
+                // With the other actions, last; in a narrow column it wraps.
+                action("Factory…", Some(fw(FwMsg::Ask(FwAction::Revert)))),
             ]
-            .spacing(6),
+            .spacing(6)
+            .wrap()
+            .vertical_spacing(6),
         )
         .padding([6, 0])
         .into()

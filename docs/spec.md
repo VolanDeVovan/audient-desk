@@ -55,7 +55,7 @@ digital — and are numbered (`phones1`, `phones2`), the iD4 MKII has a `loopbac
 | Recording to the computer | To the computer | `record` | USB in 1–12, loopback |
 | Monitor section | Speakers, Headphones, Talkback | `monitor` | monitor section |
 | DIM / CUT / ALT | Quieter / Mute speakers / Second speakers | `dim`, `cut`, `alt` | DIM, CUT, ALT |
-| Listen mode | Speakers play: Stereo / Mono / Mono left / Mono right / Difference | `listen` | mono, mono mode, Mono + Polarity |
+| Listen mode | Main mix check: Stereo / Mono / Mono left / Mono right / Difference | `listen` | mono, mono mode, Mono + Polarity |
 | Mix solo | Solo on the Mix A / Mix B master | `solo` | cue solo |
 | Clock | Preferred clock: Internal / Optical 1 | `clock` | clock selector |
 | Saved setup | preset | `preset` | |
@@ -84,7 +84,7 @@ tray), it stays.
 | Quieter and its depth | Speakers, tray | XU 0x36 CS 5, CS 6 |
 | Mute speakers, headphone mute | Speakers, Headphones, tray | XU 0x36 CS 4; FU 0x0a CS 1 CN 5/6 |
 | Second speakers and alt trim | Speakers | XU 0x36 CS 0x0c, CS 0x17 |
-| Speakers play: Stereo / Mono / Mono left / Mono right / Difference | Speakers | XU 0x36 CS 0 (mono), CS 1 (both / left / right), CS 3 (Mono + Polarity) |
+| Main mix check: Stereo / Mono / Mono left / Mono right / Difference | Main mix check | XU 0x36 CS 0 (mono), CS 1 (both / left / right), CS 3 (Mono + Polarity) |
 | Talkback: a source and a latching button | Talkback | XU 0x36 CS 8 (matrix row code or none), CS 7 |
 | The unit's function key | Device | XU 0x36 CS 0x10, CN = key number |
 | Input polarity | Inputs | FU 0x0b CS 0x0d |
@@ -218,6 +218,8 @@ tray      ─┘             │                          │
   saved through «Save as». Import and export as a file.
 - The «preset changed» mark is computed over the mixer part of the preset: a
   press of Quieter or Mute speakers does not light it.
+- The window's layout — `~/.config/audient-desk/window.toml`:
+  `side_width`, the right column's width, written when its edge is let go.
 - App settings — `~/.config/audient-desk/settings.toml`:
   `check_firmware = false` turns off the firmware update check on
   connect and once a day; the button always checks.
@@ -543,9 +545,11 @@ tray      ─┘             │                          │
   `~/.config/pipewire/pipewire.conf.d/50-audient-desk.conf` using names from the
   model — Computer 1–2, 3–4, 5–6 for playback, Mic 1, Mic 2, Mix
   recording for capture. A rename in the UI rewrites this file at once; the node
-  gets the new name when PipeWire restarts (Device → Names in the
-  system → Restart PipeWire). A live PipeWire node does not change its description, and
-  recreating the node moves the apps playing into it to the default output.
+  gets the new name when PipeWire next starts, usually at login. A live PipeWire node
+  does not change its description, and recreating the node moves the apps playing into
+  it to the default output, so the daemon never restarts PipeWire on its own: Device →
+  Names in the system offers Restart PipeWire, which cuts all sound for a moment and
+  shows systemctl's error if the restart fails.
   With «Mics only» the daemon mutes the Mix recording node (the node's `mute`); channels 11–12
   of the card then carry the mix they carried before (Main mix if the daemon had not
   written them before): switching to Main would play it into the recording before
@@ -586,7 +590,12 @@ reasons behind its layout are in §8.11.
   edited mix is heard («Mix A is heard in Headphones»). A clock message of
   §6.6 takes the place of the clock.
 - **Right column** is visible on all tabs: the Outputs, Speakers,
-  Headphones and Talkback blocks.
+  Headphones and Talkback blocks. Its left edge drags it wider, from 300 to
+  560 px while the pages keep 600 px; a double click returns it to 300. The
+  pages take the narrow layout when the room left of the column is less than
+  780 px.
+- The window's Wayland app id and X11 class are `audient-desk`, the basename of
+  the desktop file, so a panel shows the app's icon and name.
 
 ### 8.2 Mixer
 
@@ -641,13 +650,17 @@ The signal reads left to right: inputs → master of the edited mix → outputs.
 - Inputs and buses have meters; an output's meter is the meter of the bus or input it
   plays. The meter sits next to the fader and follows its scale (+6…−∞): the
   fader's ticks read on the meter too. The input meter is taken after boost
-  and polarity. Peak hold about 2 s. A clip LED stays lit until a click; a
+  and polarity. A level rises at once and falls at 24 dB/s, drawn every
+  frame between the 20 Hz reads; the peak holds about 2 s, then falls the
+  same way. A clip LED stays lit until a click; a
   click on any clip LED clears them all.
 
 ### 8.3 Speakers, Headphones, Talkback
 
-- The Speakers block: a big knob, Speakers play beside it; the Headphones block: a small
-  knob. The mark `knob on the unit` is on the block the knob on the
+- The right column's blocks, top to bottom: Outputs, Main mix check,
+  Speakers, Headphones, Talkback. The Speakers block: a big knob with Mute
+  speakers beside it; the Headphones block: a small knob with Mute headphones
+  beside it. The mark `knob on the unit` is on the block the knob on the
   unit changed last. Controls that are hardware on the model (iD44 MKII headphones,
   iD44 MKII Dim/Cut/Talkback) are shown as state, without a knob in the window.
   A value set by the app and not confirmed by the hardware is marked «Set
@@ -657,7 +670,10 @@ The signal reads left to right: inputs → master of the edited mix → outputs.
 - The Speakers block has buttons with a lamp: Mute speakers, Quieter with the field «by
   −15 dB», Second speakers with the field «trim −2.0 dB». The fields change by
   dragging and with the wheel.
-- Speakers play: Stereo / Mono / Mono left / Mono right / Difference. Mono
+- Main mix check: Stereo / Mono / Difference over Mono left / Mono right, in a
+  block of its own, because it acts on every output that plays Main mix, not on
+  the speakers alone; its head says where it acts now («in Speakers,
+  Headphones», «not played»). Mono
   is the sum of left and right on both sides; Mono left and Mono right put
   that sum on one side and silence the other, to check mono on a single
   speaker; Difference plays left minus right on both sides (the official
@@ -687,7 +703,8 @@ The signal reads left to right: inputs → master of the edited mix → outputs.
 
 ### 8.4 Inputs
 
-The input table: name (it is also the PipeWire node name), type (1 channel / Stereo pair),
+The input table: name (it is also the PipeWire node name; a typed name is kept on Enter
+and when the field is left for another tab, mix or field, Esc drops it), type (1 channel / Stereo pair),
 Sum to mono, polarity, +10 dB boost or −10 dB pad where the profile provides them,
 meter, which apps play or record. Hardware switches (phantom, pad,
 HPF) are shown as a note. The rows are grouped: Mic inputs, Digital inputs
@@ -707,14 +724,17 @@ would pass full scale wraps around (protocol §5), and the row says so.
   the clock in use, rate, lock, and the message of §6.6 when the preferred
   clock cannot be used; optical input mode ADAT / S/PDIF. The rate is set by
   the app that plays or records.
-- **Driver:** status and version, Log (the unit journal or the autostart file),
+- **Driver:** status and version, Log (the unit journal or the autostart file,
+  the last 300 lines as `12-06 16:55:50  text`, selectable, with Copy all),
   Restart (through systemd if the daemon is a unit), Start at login (`systemctl
   --user enable`; a unit from the system configuration is shown as «set by the
   system configuration»), profile status («Verified on iD14 MKII») and the number of
   settings waiting for verification on the card.
 - **Names in the system:** the card's PipeWire profile, the playback and
-  capture nodes with the name in the model and the name the node currently runs with,
-  the apps on each node, Restart PipeWire when the names differ.
+  capture nodes with the name in the model and the apps on each node. A node that
+  still runs with its old name shows it («was "Computer 3–4"»), and one line under
+  the nodes says the new names apply when PipeWire next starts, usually at login,
+  with Restart PipeWire beside it.
 - **Presets:** a list with a «changed» mark, Load, Save as…, Delete, Import…,
   Export…. A preset's row says what it holds beyond the mixer: monitor
   section, function key, optical mode, preferred clock.
@@ -885,8 +905,9 @@ What follows from it here:
 3. **An Outputs row is "output — what plays"**: the source or the reason for
    silence in words, and a `M A B ▾` switch made of real buttons. Hardware
    names live in the menu and on the Device tab.
-4. **The right column is split by what a control acts on**: Speakers,
-   Headphones, Talkback. Buttons have a lamp, numbers are fields with a label
+4. **The right column is split by what a control acts on**: Main mix check,
+   Speakers, Headphones, Talkback. The mono check sits apart from the
+   speakers because it acts on the headphones too. Buttons have a lamp, numbers are fields with a label
    and a unit; Quieter and Mute speakers do not sit under the headphone knob,
    because they do not act on the headphones.
 5. **Unknown headphone volume is shown as unknown**: a knob without a

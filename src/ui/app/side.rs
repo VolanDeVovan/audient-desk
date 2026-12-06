@@ -7,11 +7,49 @@ use iced::{Alignment, Border, Color, Element, Length};
 use super::mixer::out_icon;
 use super::*;
 use crate::desk::{ALT_TRIM, Listen, Origin, OutSource};
-use crate::ui::controls::{Bars, Knob, NumKind, Number};
+use crate::ui::controls::{Bars, Knob, NumKind, Number, Splitter};
 use crate::ui::model::OutputRow;
 use crate::ui::theme::{CTL, LINE2, MENU, RAISED, UI7, mix_color};
 
-const WIDTH: f32 = 300.0;
+/// The width the column is drawn for; it is never narrower.
+pub(super) const MIN_WIDTH: f32 = 300.0;
+const MAX_WIDTH: f32 = 560.0;
+/// What the pages keep beside a dragged-out column.
+const PAGE_ROOM: f32 = 600.0;
+
+#[derive(serde::Serialize, serde::Deserialize, Default)]
+struct WindowFile {
+    side_width: Option<f32>,
+}
+
+fn window_path() -> std::path::PathBuf {
+    crate::runtime::config_dir().join("window.toml")
+}
+
+/// The width last dragged to; a missing or broken file is the least width.
+pub(super) fn load_width() -> f32 {
+    std::fs::read_to_string(window_path())
+        .ok()
+        .and_then(|t| toml::from_str::<WindowFile>(&t).ok())
+        .and_then(|f| f.side_width)
+        .filter(|w| w.is_finite())
+        .unwrap_or(MIN_WIDTH)
+}
+
+pub(super) fn save_width(w: f32) {
+    let f = WindowFile { side_width: Some(w.round()) };
+    if let Err(e) = crate::store::save(&window_path(), &f) {
+        tracing::warn!("{e}");
+    }
+}
+
+impl App {
+    /// The dragged width within what the window has room for now.
+    pub(super) fn side_width(&self) -> f32 {
+        let max = MAX_WIDTH.min(self.width - PAGE_ROOM).max(MIN_WIDTH);
+        self.side.clamp(MIN_WIDTH, max)
+    }
+}
 
 fn section_head<'a>(title: &'a str, right: Element<'a, Message>) -> Element<'a, Message> {
     container(row![theme::t(title).font(UI6).color(TX2), Space::new().width(Length::Fill), right].align_y(Alignment::Center))
@@ -68,6 +106,9 @@ impl App {
             self.outputs(p, d),
             Space::new().height(6),
             sep(),
+            self.listen(p, d),
+            Space::new().height(6),
+            sep(),
             self.speakers(p, d),
             Space::new().height(6),
             sep(),
@@ -77,16 +118,20 @@ impl App {
             self.talkback(p, d),
         ]
         .padding(iced::Padding { top: 2.0, right: 12.0, bottom: 10.0, left: 12.0 });
-        container(scrollable(c).height(Length::Fill).direction(iced::widget::scrollable::Direction::Vertical(
+        let width = self.side_width();
+        let panel = container(scrollable(c).height(Length::Fill).direction(iced::widget::scrollable::Direction::Vertical(
             iced::widget::scrollable::Scrollbar::new().width(0).scroller_width(0),
         )))
-        .width(WIDTH)
+        .width(width)
         .height(Length::Fill)
         .style(|_| iced::widget::container::Style {
             border: Border { color: LINE, width: 1.0, radius: 0.0.into() },
             ..theme::fill(PANEL, 0.0)
-        })
-        .into()
+        });
+        // The handle lies over the column's left border, so the column keeps
+        // its width and the pages do not move by the handle's.
+        let handle = canvas(Splitter { width, reset: MIN_WIDTH, on_change: Box::new(Message::SideWidth) }).width(6).height(Length::Fill);
+        iced::widget::stack![panel, handle].into()
     }
 
     fn outputs<'a>(&'a self, p: &'a Profile, d: &'a DeviceStatus) -> Element<'a, Message> {
@@ -187,7 +232,7 @@ impl App {
             .into()
     }
 
-    fn speakers<'a>(&'a self, p: &'a Profile, d: &'a DeviceStatus) -> Element<'a, Message> {
+    fn speakers<'a>(&'a self, _p: &'a Profile, d: &'a DeviceStatus) -> Element<'a, Message> {
         let m = &d.desk.monitor;
         let desk = &d.desk;
         let right: Element<'a, Message> = if m.level_origin == Origin::App {
@@ -210,36 +255,6 @@ impl App {
         })
         .width(Knob::<Message>::size(true))
         .height(Knob::<Message>::size(true));
-        let mode = |l: Listen| {
-            button(container(theme::t(l.label())).center_x(Length::Fill))
-                .height(24)
-                .width(Length::Fill)
-                .padding([3, 4])
-                .style(theme::seg(m.listen == l))
-                .on_press(Message::Apply(Op::Listen { mode: l }))
-        };
-        let offered: Vec<Listen> =
-            Listen::ALL.into_iter().filter(|l| *l == m.listen || self.offers(p, desk, &Op::Listen { mode: *l })).collect();
-        let mut grid = column![].spacing(2);
-        let mut pairs = offered.iter().filter(|l| **l != Listen::Difference).peekable();
-        while let Some(a) = pairs.next() {
-            let mut r = row![mode(*a)].spacing(2);
-            if let Some(b) = pairs.next() {
-                r = r.push(mode(*b));
-            }
-            grid = grid.push(r);
-        }
-        if offered.contains(&Listen::Difference) {
-            grid = grid.push(mode(Listen::Difference));
-        }
-        let what = if m.alt { "Second speakers play" } else { "Speakers play" };
-        let kbd = container(text("M").font(theme::MONO).size(12).color(TX3)).padding([0, 4]).style(|_| theme::framed(None, LINE2, 3.0));
-        let plays = column![
-            row![theme::t(what).color(TX2), Space::new().width(Length::Fill), kbd].align_y(Alignment::Center),
-            container(grid).padding(2).style(|_| theme::well()),
-        ]
-        .spacing(6)
-        .width(Length::Fill);
         let num = |v: f32, kind: NumKind, text: fn(f32) -> String, f: fn(f32) -> Op| {
             canvas(Number {
                 value: v,
@@ -256,7 +271,6 @@ impl App {
         let by = |s: &'static str| container(theme::t(s).color(TX3)).padding([0, 6]);
         let dim_note = if m.talkback && !m.dim { "on by talkback" } else { "" };
         let toggles = column![
-            toggle("Mute speakers", "", m.cut, true, Some(Message::Apply(Op::Cut { on: !m.cut }))),
             row![
                 toggle("Quieter", dim_note, m.dim_applied(), false, (!m.talkback).then_some(Message::Apply(Op::Dim { on: !m.dim }))),
                 by("by"),
@@ -271,14 +285,45 @@ impl App {
             .align_y(Alignment::Center),
         ]
         .spacing(4);
+        // Mute beside the knob, as in the Headphones block.
+        let side = toggle("Mute speakers", "", m.cut, true, Some(Message::Apply(Op::Cut { on: !m.cut }))).height(34);
         column![
             Space::new().height(2),
             section_head("Speakers", right),
-            row![knob, plays].spacing(14).align_y(Alignment::Center),
+            row![knob, side].spacing(14).align_y(Alignment::Center),
             Space::new().height(8),
             toggles
         ]
         .into()
+    }
+
+    /// Speakers play has a block of its own: it acts on every output that
+    /// plays Main mix, the headphones included, not on the speakers alone.
+    fn listen<'a>(&'a self, p: &'a Profile, d: &'a DeviceStatus) -> Element<'a, Message> {
+        let m = &d.desk.monitor;
+        let desk = &d.desk;
+        let mode = |l: Listen| {
+            button(container(theme::t(l.label())).center_x(Length::Fill))
+                .height(24)
+                .width(Length::Fill)
+                .padding([3, 4])
+                .style(theme::seg(m.listen == l))
+                .on_press(Message::Apply(Op::Listen { mode: l }))
+        };
+        let offered: Vec<Listen> =
+            Listen::ALL.into_iter().filter(|l| *l == m.listen || self.offers(p, desk, &Op::Listen { mode: *l })).collect();
+        // Two rows, the whole-image modes over the one-side ones.
+        let line = |modes: &[Listen]| modes.iter().filter(|l| offered.contains(l)).fold(row![].spacing(2), |r, l| r.push(mode(*l)));
+        let mut grid = column![line(&[Listen::Stereo, Listen::Mono, Listen::Difference])].spacing(2);
+        if offered.iter().any(|l| matches!(l, Listen::Left | Listen::Right)) {
+            grid = grid.push(line(&[Listen::Left, Listen::Right]));
+        }
+        let kbd = container(text("M").font(theme::MONO).size(12).color(TX3)).padding([0, 4]).style(|_| theme::framed(None, LINE2, 3.0));
+        let outs = model::listen_outputs(p, desk);
+        let note = if outs.is_empty() { "not played".to_string() } else { format!("in {}", outs.join(", ")) };
+        let right = row![theme::t(note).color(TX3), kbd].spacing(8).align_y(Alignment::Center);
+        column![Space::new().height(2), section_head("Main mix check", right.into()), container(grid).padding(2).style(|_| theme::well())]
+            .into()
     }
 
     fn headphones<'a>(&'a self, _p: &'a Profile, d: &'a DeviceStatus) -> Element<'a, Message> {

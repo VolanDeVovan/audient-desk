@@ -128,7 +128,7 @@ impl RawTransport for Scripted {
 
 #[test]
 fn first_timeout_stops_everything_and_survives_a_restart() {
-    let dir = std::env::temp_dir().join(format!("audient-desk-test-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("audient-desk-halt-{}", std::process::id()));
     let marker = dir.join("halted-009-010");
     let _ = std::fs::remove_file(&marker);
     let calls = Arc::new(Mutex::new(0));
@@ -138,14 +138,19 @@ fn first_timeout_stops_everything_and_survives_a_restart() {
     assert_eq!(l.send(&Request::get(0x33, 6, 1, 1)), Err(LinkError::Usb(UsbError::Timeout)));
     assert_eq!(l.send(&Request::get_mem(0x3c, 0, 32)), Err(LinkError::Refused(Refusal::Halted)));
     assert_eq!(*calls.lock().unwrap(), 2);
-    assert!(marker.exists());
+    // The reason, then what was sent before, oldest first.
+    let record = std::fs::read_to_string(&marker).unwrap();
+    let lines: Vec<&str> = record.lines().collect();
+    assert_eq!(lines.len(), 3, "{record}");
+    assert!(lines[0].starts_with("timeout on "), "{record}");
+    assert!(lines[1].ends_with(" ok") && lines[2].ends_with(" timeout"), "{record}");
 
     // A new process on the same plug-in of the card starts stopped.
     let calls2 = Arc::new(Mutex::new(0));
     let mut l2 = Link::new(Box::new(Scripted(Arc::new(Mutex::new(vec![])), calls2.clone())), profile(), Policy::Full)
         .unwrap()
         .with_halt_marker(marker.clone());
-    assert!(l2.halted().is_some());
+    assert_eq!(l2.halted(), Some(lines[0]));
     assert_eq!(l2.send(&Request::get_mem(0x3c, 0, 32)), Err(LinkError::Refused(Refusal::Halted)));
     assert_eq!(*calls2.lock().unwrap(), 0);
     let _ = std::fs::remove_dir_all(dir);
@@ -236,8 +241,23 @@ fn write_targets_cover_the_known_shapes() {
     let find = |unit, cs| t.iter().find(|x| x.unit == unit && x.cs == cs).unwrap();
     assert_eq!(find(0x0a, 2).cns, vec![5, 6]);
     assert_eq!(find(0x3c, 1).cns.len(), 96);
-    assert_eq!(find(0x0c, 2).cns, vec![1, 2, 3, 4, 5, 6]);
+    assert_eq!(find(0x0c, 2).cns, vec![3, 4, 5, 6]);
+    let main = t.iter().find(|x| x.unit == 0x0c && x.only.is_some()).unwrap();
+    assert_eq!((main.cns.clone(), main.only.clone()), (vec![1, 2], Some(db_bytes(0.0))));
     assert_eq!(find(0x33, 6).cns, vec![0, 1, 2, 3, 4, 5]);
     assert_eq!(find(0x36, 0x17).cns, vec![1]);
     assert!(find(0x33, 6).routing);
+}
+
+#[test]
+fn mains_master_takes_only_0_db_without_a_confirmation() {
+    let card = SimCard::new();
+    let mut l = link(&card, WriteGate::VerifiedOnly);
+    assert!(l.send(&Request::set(0x0c, 2, 1, db_bytes(0.0))).is_ok());
+    let lower = Request::set(0x0c, 2, 2, db_bytes(-20.0));
+    assert_eq!(l.send(&lower), Err(LinkError::Refused(Refusal::NotVerified)));
+    // The masters that are masters take any level in range.
+    assert!(l.send(&Request::set(0x0c, 2, 3, db_bytes(-20.0))).is_ok());
+    l.allow_unverified_once(lower.clone());
+    assert!(l.send(&lower).is_ok(), "the lab's test of it, confirmed in the terminal");
 }

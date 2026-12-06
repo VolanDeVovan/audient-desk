@@ -362,7 +362,8 @@ impl Worker {
                 self.report(Report::Disconnected);
                 false
             }
-            LinkError::Refused(Refusal::Halted) | LinkError::Usb(_) => {
+            // A short answer stopped the link like a timeout does.
+            LinkError::Refused(Refusal::Halted) | LinkError::Usb(_) | LinkError::Short { .. } => {
                 let why = self.link.halted().unwrap_or("stopped").to_string();
                 self.report(Report::Halted(why));
                 false

@@ -8,6 +8,9 @@ Type=simple
 ExecStart=@bindir@/audient-desk daemon
 Restart=on-failure
 RestartSec=2
+# The mixer window opened from the tray is a child of the driver: a restart
+# of the driver must not close it.
+KillMode=process
 # A stop waits for a firmware update in progress (spec §6.5).
 TimeoutStopSec=5min
 

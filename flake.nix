@@ -181,7 +181,14 @@
             services.udev.packages = [ cfg.package ];
             systemd.packages = [ cfg.package ];
             systemd.user.services.audient-desk.wantedBy = [ "graphical-session.target" ];
-            services.pipewire.wireplumber.configPackages = [ cfg.package ];
+            # The rule alone, not the package: WirePlumber's unit carries the
+            # path, so a new build would restart WirePlumber on every switch.
+            services.pipewire.wireplumber.configPackages = [
+              (pkgs.runCommand "audient-desk-wireplumber" { } ''
+                install -Dm644 ${./assets/wireplumber/50-audient-desk.conf} \
+                  $out/share/wireplumber/wireplumber.conf.d/50-audient-desk.conf
+              '')
+            ];
           };
         };
 
@@ -220,6 +227,9 @@
                 ExecStart = "${cfg.package}/bin/audient-desk daemon";
                 Restart = "on-failure";
                 RestartSec = 2;
+                # The mixer window opened from the tray is a child of the
+                # driver: a restart of the driver must not close it.
+                KillMode = "process";
                 # A stop waits for a firmware update in progress.
                 TimeoutStopSec = "5min";
               };
