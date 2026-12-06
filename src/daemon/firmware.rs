@@ -27,6 +27,12 @@ pub fn index_source() -> Option<String> {
 #[derive(Default)]
 pub(super) struct State {
     pub(super) job: Option<Job>,
+    /// The model whose card stopped answering during an update. Nothing is
+    /// sent to it until it leaves the bus (a replug); closing the result
+    /// does not clear it, nor does a new job.
+    pub(super) hung: Option<(u16, u16)>,
+    /// The updater thread, joined before the daemon exits.
+    pub(super) thread: Option<std::thread::JoinHandle<()>>,
     /// Cards seen in DFU mode at the last scan.
     pub(super) in_update_mode: Vec<CardInfo>,
     indexes: BTreeMap<String, Index>,
@@ -46,8 +52,6 @@ pub(super) struct Job {
     vendor: u16,
     product: u16,
     pub(super) status: FirmwareJob,
-    /// The card stopped answering: nothing is sent to it until replugged.
-    hung: bool,
 }
 
 pub enum Progress {
@@ -58,14 +62,19 @@ pub enum Progress {
 impl State {
     /// The update owns this card: it runs, or it left the card hung.
     pub(super) fn owns(&self, info: &CardInfo) -> bool {
-        self.job.as_ref().is_some_and(|j| (j.status.running || j.hung) && (j.vendor, j.product) == (info.vendor, info.product))
+        let usb = (info.vendor, info.product);
+        self.hung == Some(usb) || self.job.as_ref().is_some_and(|j| j.status.running && (j.vendor, j.product) == usb)
+    }
+
+    pub(super) fn running(&self) -> bool {
+        self.job.as_ref().is_some_and(|j| j.status.running)
     }
 
     /// A hung card that left the bus is cured; returns whether that changed.
     pub(super) fn forget_replugged(&mut self, found: &[CardInfo]) -> bool {
-        match &mut self.job {
-            Some(j) if j.hung && !found.iter().any(|i| (i.vendor, i.product) == (j.vendor, j.product)) => {
-                j.hung = false;
+        match self.hung {
+            Some(usb) if !found.iter().any(|i| (i.vendor, i.product) == usb) => {
+                self.hung = None;
                 true
             }
             _ => false,
@@ -216,12 +225,13 @@ impl Hub {
         let t = self.firmware_target(device)?;
         let p = t.profile.clone();
         let usb = (p.file.device.usb.vendor, p.file.device.usb.product);
+        let path = file.clone();
         let source =
             match file {
                 // A file is read and checked now, so a wrong one is refused
                 // before the card is touched.
                 Some(path) => {
-                    let bytes = std::fs::read(&path).map_err(|e| DaemonError::Other(format!("{path}: {e}")))?;
+                    let bytes = index::read_file(&path).map_err(DaemonError::Other)?;
                     let fw = container::parse(&bytes).map_err(|e| DaemonError::Other(format!("{path}: {e}")))?;
                     fw.check_device(usb.0, usb.1).map_err(|e| DaemonError::Other(e.to_string()))?;
                     Source::File(fw)
@@ -257,7 +267,7 @@ impl Hub {
         if !untested && !want.as_ref().is_some_and(|v| p.tested_firmware(v)) {
             return Err(DaemonError::UntestedFirmware(want.unwrap_or_else(|| "of unknown version".into())));
         }
-        self.firmware_start(device, FirmwareTask::Update { version: want }, Some(source))
+        self.firmware_start(device, FirmwareTask::Update { version: want }, Some(source), path)
     }
 
     pub(super) fn firmware_start(
@@ -265,6 +275,7 @@ impl Hub {
         device: &Option<String>,
         task: FirmwareTask,
         source: Option<Source>,
+        file: Option<String>,
     ) -> Result<Reply, DaemonError> {
         if self.fw.job.as_ref().is_some_and(|j| j.status.running) {
             return Err(DaemonError::FirmwareBusy);
@@ -272,38 +283,93 @@ impl Hub {
         let t = self.firmware_target(device)?;
         let p = t.profile.clone();
         let usb = (p.file.device.usb.vendor, p.file.device.usb.product);
-        if self.fw.job.as_ref().is_some_and(|j| j.hung && (j.vendor, j.product) == usb) {
-            return Err(DaemonError::Other("the interface stopped responding: replug its USB cable".into()));
+        let stopped = DaemonError::Other("the interface stopped responding: replug its USB cable".into());
+        if self.fw.hung == Some(usb) {
+            return Err(stopped);
+        }
+        // After a timeout nothing more is sent to the card, an update
+        // included (AGENTS.md); a marker outlives the daemon that wrote it.
+        let halted =
+            t.inst.as_deref().and_then(|i| self.sessions.get(i)).is_some_and(|s| matches!(s.state, crate::ipc::CardState::Halted { .. }));
+        if halted || (self.bus.real() && crate::runtime::halt_marker(&t.info.instance()).exists()) {
+            return Err(stopped);
+        }
+        // The updater finds the card by model, also across its restarts
+        // into and out of update mode: with two on the bus it could take
+        // the other one.
+        // A failed listing proves nothing about a second card: refuse.
+        let listed = self.bus.scan().ok_or_else(|| DaemonError::Other("the USB devices could not be listed".into()))?;
+        let same = listed.iter().filter(|i| (i.vendor, i.product) == usb).count();
+        if same > 1 {
+            return Err(DaemonError::Other(format!("{} interfaces of this model are connected: unplug the others for the update", same)));
+        }
+        if matches!(task, FirmwareTask::Restart) && !dfu::is_dfu_mode(&t.info) {
+            return Err(DaemonError::Nothing("restart: the interface is not in update mode".into()));
         }
         // Our worker lets go of the card before the updater takes it.
         let worker = t.inst.as_deref().and_then(|i| self.close(i));
         self.fw.job = Some(Job {
             vendor: usb.0,
             product: usb.1,
-            status: FirmwareJob { name: p.file.device.name.clone(), task: task.clone(), stage: None, running: true, outcome: None },
-            hung: false,
+            status: FirmwareJob {
+                name: p.file.device.name.clone(),
+                task: task.clone(),
+                stage: None,
+                running: true,
+                outcome: None,
+                hung: false,
+                file,
+            },
         });
         let mut port = self.bus.firmware_port();
         let tx = self.tx.clone();
         tracing::info!("firmware: {task:?} on {}", p.file.device.name);
-        std::thread::Builder::new()
-            .name("audient-firmware".into())
-            .spawn(move || {
-                if let Some(w) = worker {
-                    let _ = w.join();
-                }
-                let send = |m| {
-                    let _ = tx.send(Msg::Firmware(m));
-                };
-                let mut progress = |s: Stage| send(Progress::Stage(s));
-                let r = run(&mut *port, usb, &task, source, &mut progress);
-                let hung = matches!(r, Err(Failure::Dfu(DfuError::Hung)));
-                let outcome = r.map(profile::firmware_from_bcd).map_err(|e| e.to_string());
-                send(Progress::Done { outcome, hung });
-            })
-            .map_err(|e| DaemonError::Other(e.to_string()))?;
+        let thread = std::thread::Builder::new().name("audient-firmware".into()).spawn(move || {
+            if let Some(w) = worker {
+                let _ = w.join();
+            }
+            let send = |m| {
+                let _ = tx.send(Msg::Firmware(m));
+            };
+            let mut progress = |s: Stage| send(Progress::Stage(s));
+            let r = run(&mut *port, usb, &task, source, &mut progress);
+            let hung = matches!(r, Err(Failure::Dfu(DfuError::Hung)));
+            let outcome = r.map(profile::firmware_from_bcd).map_err(|e| e.to_string());
+            send(Progress::Done { outcome, hung });
+        });
+        match thread {
+            Ok(h) => self.fw.thread = Some(h),
+            Err(e) => {
+                self.fw.job = None;
+                return Err(DaemonError::Other(e.to_string()));
+            }
+        }
         self.broadcast();
         Ok(Reply::Done)
+    }
+
+    /// Leave a mark of the hang that a daemon started later honours.
+    fn mark_hung(&mut self, usb: (u16, u16)) {
+        self.fw.hung = Some(usb);
+        if !self.bus.real() {
+            return;
+        }
+        for info in self.bus.scan().unwrap_or_default().iter().filter(|i| (i.vendor, i.product) == usb) {
+            let path = crate::runtime::halt_marker(&info.instance());
+            let _ = path.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| std::fs::write(&path, "firmware update"));
+        }
+    }
+
+    /// The update's end while the daemon stops: the hang is recorded, and
+    /// the card is not opened again, which would start a write the exit
+    /// cuts short.
+    pub(super) fn firmware_finished_at_exit(&mut self, p: Progress) {
+        if let Progress::Done { hung: true, .. } = p
+            && let Some(job) = &self.fw.job
+        {
+            let usb = (job.vendor, job.product);
+            self.mark_hung(usb);
+        }
     }
 
     pub(super) fn firmware_progress(&mut self, p: Progress) {
@@ -328,15 +394,10 @@ impl Hub {
                 }
                 job.status.running = false;
                 job.status.outcome = Some(outcome);
-                job.hung = hung;
-                if hung && self.bus.real() {
-                    // A daemon started later must not talk to it either.
-                    let (v, pr) = (job.vendor, job.product);
-                    for info in self.bus.scan().unwrap_or_default().iter().filter(|i| (i.vendor, i.product) == (v, pr)) {
-                        let path = crate::runtime::halt_marker(&info.instance());
-                        let _ =
-                            path.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| std::fs::write(&path, "firmware update"));
-                    }
+                job.status.hung = hung;
+                if hung {
+                    let usb = (job.vendor, job.product);
+                    self.mark_hung(usb);
                 }
                 self.scan();
             }
@@ -379,6 +440,13 @@ fn run(
             let bytes = index::download(&r).map_err(Failure::Other)?;
             let fw = container::parse(&bytes).map_err(|e| Failure::Other(format!("firmware {}: {e}", r.version)))?;
             fw.check_device(usb.0, usb.1).map_err(|e| Failure::Other(e.to_string()))?;
+            // The tested-version gate was passed on the index's label: the
+            // file must be that version, before the card is touched.
+            if let Some(v) = &fw.version
+                && *v != r.version
+            {
+                return Err(Failure::Other(format!("the index lists firmware {} but the file is {v}", r.version)));
+            }
             Some(fw.payload)
         }
         None => None,

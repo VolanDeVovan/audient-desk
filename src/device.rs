@@ -31,6 +31,15 @@ pub enum Cmd {
     CheckPower,
     /// Re-read the monitor section now.
     Reread,
+    /// Read the registers that are otherwise read only after a panel flag
+    /// (Mute speakers, Quieter, …): those of these flags, whose reading came
+    /// in behind our writes, or all of them (`None`) before anything of ours
+    /// is on the card. `check_power` skips them on the power-on pattern, for
+    /// the hub to rewrite; off when the hub would not.
+    ReadPanel {
+        flags: Option<Vec<Flag>>,
+        check_power: bool,
+    },
     /// Read the registers the kernel's controls also write (spec §7).
     ReadOutside,
     Stop,
@@ -121,6 +130,12 @@ type Read = (Request, fn(&[u8]) -> Reading);
 /// Monitor registers to read. `unknown` adds the ones whose read-back is
 /// not known to be the truth (protocol §4): only a panel flag justifies
 /// trusting them, never a periodic read or our own write.
+/// The index a write raises its flag with (protocol §11): an output's
+/// number, 0-based, for the output feature unit; 0 for the monitor section.
+fn flag_index(p: &Profile, unit: u8, cn: u8) -> u8 {
+    if p.unit("output_fu") == Some(unit) { cn.saturating_sub(1) } else { 0 }
+}
+
 fn monitor_reads(p: &Profile, unknown: bool) -> Vec<Read> {
     let m = &p.file.monitor;
     let mut v: Vec<Read> = Vec::new();
@@ -248,7 +263,8 @@ pub struct Worker {
     cmds: Receiver<Cmd>,
     reports: Box<dyn FnMut(Report) + Send>,
     watching: bool,
-    own: VecDeque<(u8, u8, Instant)>,
+    /// Our recent writes: unit, CS, the flag index they raise, when.
+    own: VecDeque<(u8, u8, u8, Instant)>,
     /// Something of ours is on the card: a power loss would undo it.
     wrote: bool,
 }
@@ -323,6 +339,37 @@ impl Worker {
                     }
                 },
                 Ok(Cmd::Reread) => next_reread = Instant::now(),
+                Ok(Cmd::ReadPanel { flags, check_power }) => {
+                    // Our writes are out, so these read the panel's press or
+                    // our later write, whichever came last: the card's state.
+                    // After a power loss they read the firmware's defaults
+                    // instead, as any re-read would (spec §6.4).
+                    if self.wrote && check_power {
+                        match power_on_pattern(&mut self.link) {
+                            Ok(true) => {
+                                self.report(Report::PowerLoss(true));
+                                continue;
+                            }
+                            Ok(false) => {}
+                            Err(e) => {
+                                if !self.fail(e) {
+                                    return;
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                    let p = self.link.profile().clone();
+                    let reads: Vec<Read> = match flags {
+                        Some(flags) => flags.into_iter().flat_map(|f| reread_for(&p, f)).collect(),
+                        None => {
+                            monitor_reads(&p, true).into_iter().filter(|r| !monitor_reads(&p, false).iter().any(|t| t.0 == r.0)).collect()
+                        }
+                    };
+                    if !self.read_all(reads) {
+                        return;
+                    }
+                }
                 Ok(Cmd::ReadOutside) => {
                     let reads = outside_reads(self.link.profile());
                     if !self.read_all_as(reads, Report::Outside) {
@@ -383,10 +430,12 @@ impl Worker {
                 Ok(_) => {
                     sent += 1;
                     self.wrote = true;
-                    if self.own.len() > 256 {
-                        self.own.pop_front();
-                    }
-                    self.own.push_back((r.unit, r.cs, Instant::now()));
+                    // By age only: dropping a recent entry would turn our
+                    // own flag into a panel press.
+                    let now = Instant::now();
+                    self.own.retain(|(_, _, _, t)| now.duration_since(*t) < OWN_WINDOW);
+                    let index = flag_index(self.link.profile(), r.unit, r.cn);
+                    self.own.push_back((r.unit, r.cs, index, Instant::now()));
                 }
                 Err(e) => {
                     self.report(Report::Wrote { sent, refused });
@@ -403,11 +452,12 @@ impl Worker {
 
     fn is_own(&mut self, f: Flag) -> bool {
         let now = Instant::now();
-        self.own.retain(|(_, _, t)| now.duration_since(*t) < OWN_WINDOW);
-        // The card folds repeated changes of a register into one flag, so
+        self.own.retain(|(_, _, _, t)| now.duration_since(*t) < OWN_WINDOW);
+        // The card folds repeated changes of a parameter into one flag, so
         // one flag answers all our writes to it; a later flag is the panel.
+        // The headphone level is two parameters (left, right): two flags.
         let n = self.own.len();
-        self.own.retain(|(u, c, _)| !(*u == f.unit && *c == f.cs));
+        self.own.retain(|(u, c, i, _)| !(*u == f.unit && *c == f.cs && *i == f.index));
         self.own.len() != n
     }
 
@@ -522,6 +572,12 @@ mod tests {
         let r = reports.lock().unwrap().clone();
         assert!(r.contains(&Report::Panel(Flag { unit: 0x36, cs: 0x12, index: 0 })));
         assert!(r.contains(&Report::Read(vec![Reading::MonitorLevel(-98.0)])));
+        // Our headphone write is two parameters, left and right: two flags,
+        // both ours.
+        reports.lock().unwrap().clear();
+        assert!(w.write(vec![Request::set(0x0a, 2, 5, db_bytes(-20.0)), Request::set(0x0a, 2, 6, db_bytes(-20.0))]));
+        assert!(w.poll_events());
+        assert!(!reports.lock().unwrap().iter().any(|r| matches!(r, Report::Panel(_))), "{:?}", reports.lock().unwrap());
         // Phones knob: an event, no value to read (protocol §4).
         card.select_knob(KnobRole::Phones);
         card.turn_knob(10.0);

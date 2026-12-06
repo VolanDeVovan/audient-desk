@@ -28,6 +28,9 @@ pub struct CardInfo {
     pub bus: u8,
     pub address: u8,
     pub sysfs: Option<PathBuf>,
+    /// The physical USB port ("3-1.2"), which a replug into the same
+    /// socket keeps; the address does not.
+    pub port: String,
     /// Device and configuration descriptors as the kernel cached them.
     pub descriptors: Vec<u8>,
     pub interfaces: Vec<IfaceInfo>,
@@ -77,10 +80,24 @@ fn card_info(d: &nusb::DeviceInfo) -> CardInfo {
         serial: d.serial_number().map(str::to_string),
         bus: d.busnum(),
         address: d.device_address(),
+        port: port_of(&sysfs).unwrap_or_else(|| format!("{}-{}", d.busnum(), d.device_address())),
         sysfs: Some(sysfs),
         descriptors,
         interfaces,
     }
+}
+
+/// The socket a device sits in: its controller's PCI address and the hub
+/// port chain, "0000:0b:00.0-10" for `…/0000:0b:00.0/usb6/6-10`. The bus
+/// number (the 6) is left out: the kernel numbers buses in probe order,
+/// which a dock or another controller can change for the same socket.
+fn port_of(sysfs: &Path) -> Option<String> {
+    let real = std::fs::canonicalize(sysfs).ok()?;
+    let parts: Vec<String> = real.iter().map(|c| c.to_string_lossy().into_owned()).collect();
+    let root = parts.iter().position(|c| c.strip_prefix("usb").is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())))?;
+    let controller = parts.get(root.checked_sub(1)?)?;
+    let chain = parts.last()?.split_once('-')?.1;
+    Some(format!("{controller}-{chain}"))
 }
 
 fn iface_driver(dev: &Path, number: u8) -> Option<String> {
@@ -196,5 +213,20 @@ impl RawTransport for UsbRaw {
             )
             .wait()
             .map_err(map_err)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_port_leaves_out_the_bus_number() {
+        let dir = std::env::temp_dir().join(format!("audient-desk-port-{}", std::process::id()));
+        let dev = dir.join("devices/pci0000:00/0000:0b:00.0/usb6/6-10.2");
+        std::fs::create_dir_all(&dev).unwrap();
+        let link = dir.join("6-10.2");
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(&dev, &link).unwrap();
+        assert_eq!(super::port_of(&link).as_deref(), Some("0000:0b:00.0-10.2"));
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

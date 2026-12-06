@@ -117,7 +117,10 @@ pub fn output_rows(p: &Profile, d: &Desk, editing: usize) -> Vec<OutputRow> {
             (w, led)
         } else {
             let sub = match &o.source {
-                OutSource::Direct(pk) => d.pair(pk).map(|x| x.name.clone()).unwrap_or_else(|| pk.clone()),
+                OutSource::Direct(pk) => {
+                    let name = d.pair(pk).map(|x| x.name.clone()).unwrap_or_else(|| pk.clone());
+                    if bypass { format!("{name} · knob bypassed") } else { name }
+                }
                 OutSource::Split(a, b) => format!("{} left · {} right", d.mix_name(a), d.mix_name(b)),
                 OutSource::Mix(_) if bypass && d.monitor.cut => format!("{} · knob bypassed, Mute speakers has no effect", def.hw_name),
                 OutSource::Mix(_) if bypass => format!("{} · knob bypassed", def.hw_name),

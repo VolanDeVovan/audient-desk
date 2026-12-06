@@ -1,6 +1,6 @@
 //! Render the mixer window to a PNG without a display: the daemon runs on
 //! a simulated card in-process.
-//! `cargo run --example shot -- out.png [mixer|matrix|inputs|device|presets|firmware|firstrun1..4]`.
+//! `cargo run --example shot -- out.png [mixer|matrix|inputs|device|presets|firmware|two|firstrun1..4]`.
 
 use std::time::Duration;
 
@@ -28,7 +28,14 @@ fn main() -> anyhow::Result<()> {
             neighbours: false,
             firmware_index: std::env::var("AUDIENT_DESK_FIRMWARE_INDEX").ok(),
         },
-        Box::new(SimBus::with(card)),
+        Box::new({
+            let bus = SimBus::with(card);
+            // Two cards: the header becomes a switch.
+            if page == "two" {
+                bus.cards.lock().unwrap().push(SimCard::new().on_bus(3));
+            }
+            bus
+        }),
     )?;
     let mut c = loop {
         if let Ok(c) = Client::connect(&dir.join("sock"), Encoding::Binary) {
@@ -44,9 +51,15 @@ fn main() -> anyhow::Result<()> {
         headphones: true,
         mics: vec![("mic1".into(), "MV7".into()), ("mic2".into(), "Mic 2".into())],
     };
-    let first = page.starts_with("firstrun");
-    if !first {
-        c.request(Req::FirstRun { device: None, desk: firstrun::desk(&p, &conn, HearSelf::OwnMix) })?;
+    let fresh = page.starts_with("firstrun");
+    // With two cards every request names the one shown.
+    let mut first: Option<String> = None;
+    if !fresh {
+        let Reply::Status(st) = c.request(Req::Status)? else { anyhow::bail!("no status") };
+        first = st.devices.first().map(|d| d.id.clone());
+        for d in st.devices {
+            c.request(Req::FirstRun { device: Some(d.id), desk: firstrun::desk(&p, &conn, HearSelf::OwnMix) })?;
+        }
     }
     for op in [
         Op::MonitorLevel { db: -24.0 },
@@ -58,15 +71,15 @@ fn main() -> anyhow::Result<()> {
         Op::RenamePair { pair: "computer34".into(), name: "Game".into() },
         Op::RenamePair { pair: "computer56".into(), name: "Chat".into() },
     ] {
-        if !first {
-            c.request(Req::Apply { device: None, op })?;
+        if !fresh {
+            c.request(Req::Apply { device: first.clone(), op })?;
         }
     }
-    c.request(Req::PresetSave { device: None, name: "Streaming".into() })?;
+    c.request(Req::PresetSave { device: first.clone(), name: "Streaming".into() })?;
     if std::env::var("AUDIENT_DESK_FIRMWARE_INDEX").is_ok() {
-        c.request(Req::FirmwareCheck { device: None })?;
+        c.request(Req::FirmwareCheck { device: first.clone() })?;
     }
-    let Reply::Presets(presets) = c.request(Req::Presets { device: None })? else { anyhow::bail!("no presets") };
+    let Reply::Presets(presets) = c.request(Req::Presets { device: first.clone() })? else { anyhow::bail!("no presets") };
     let mut w = Client::connect(&dir.join("sock"), Encoding::Binary)?;
     let Reply::Status(mut status) = w.request(Req::Subscribe { meters: true })? else { anyhow::bail!("no status") };
     // The sheet while an update writes.
@@ -77,6 +90,8 @@ fn main() -> anyhow::Result<()> {
             stage: Some(audient_desk::firmware::dfu::Stage::Writing { done: 30000, total: 80640 }),
             running: true,
             outcome: None,
+            hung: false,
+            file: None,
         });
     }
     let meters = loop {

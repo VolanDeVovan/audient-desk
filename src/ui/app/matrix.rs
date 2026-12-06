@@ -128,5 +128,5 @@ pub(super) fn edit_text(db: f32) -> String {
 }
 
 fn typed<'a>(t: &str, on_input: impl Fn(String) -> Message + 'a, done: Message, w: f32) -> Element<'a, Message> {
-    text_input("", t).on_input(on_input).on_submit(done).width(w).size(12).padding(3).into()
+    text_input("", t).id(EDIT_FIELD).on_input(on_input).on_submit(done).width(w).size(12).padding(3).into()
 }

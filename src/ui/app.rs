@@ -117,6 +117,7 @@ pub enum Message {
     Wizard(WizardMsg),
     MetersOnly,
     GoUpdate,
+    SelectDevice(DeviceChoice),
     Firmware(firmware::FwMsg),
     PresetSave,
     PresetRevert,
@@ -143,6 +144,8 @@ pub struct App {
     /// The preset waiting for confirmation, and the output it concerns.
     confirm_preset: Option<(String, String)>,
     confirm_reset: bool,
+    /// The card picked in the header when more than one is connected.
+    selected: Option<String>,
     fw_confirm: Option<firmware::FwAction>,
     /// A firmware check is on its way.
     fw_checking: bool,
@@ -196,6 +199,7 @@ impl App {
             save_as: String::new(),
             confirm_preset: None,
             confirm_reset: false,
+            selected: None,
             fw_confirm: None,
             fw_checking: false,
             pending_preset: None,
@@ -274,8 +278,15 @@ impl App {
         )
     }
 
+    /// The card on screen: the one picked in the header, else the first.
     fn device(&self) -> Option<&DeviceStatus> {
-        self.status.as_ref()?.devices.first()
+        let devices = &self.status.as_ref()?.devices;
+        devices.iter().find(|d| Some(&d.id) == self.selected.as_ref()).or_else(|| devices.first())
+    }
+
+    /// The card requests go to; `None` lets the daemon pick the only one.
+    fn dev(&self) -> Option<String> {
+        self.device().map(|d| d.id.clone())
     }
 
     fn subscription(&self) -> Subscription<Message> {
@@ -313,26 +324,27 @@ impl App {
     }
 
     fn fetch_presets(&self) -> Task<Message> {
-        self.send_then(Req::Presets { device: None }, |r| match r {
+        self.send_then(Req::Presets { device: self.dev() }, |r| match r {
             Reply::Presets(v) => Message::Presets(v),
             _ => Message::Done(Ok(())),
         })
     }
 
     fn apply(&self, op: Op) -> Task<Message> {
-        self.send(Req::Apply { device: None, op })
+        self.send(Req::Apply { device: self.dev(), op })
     }
 
     fn update(&mut self, m: Message) -> Task<Message> {
         match m {
             Message::Daemon(Incoming::Status(s)) => {
                 self.lost = None;
-                if let Some(d) = s.devices.first()
+                let shown = s.devices.iter().find(|d| Some(&d.id) == self.selected.as_ref()).or_else(|| s.devices.first());
+                if let Some(d) = shown
                     && self.profile.as_ref().is_none_or(|p| p.model() != d.model)
                 {
                     self.profile = profile::by_model(&d.model).map(Arc::new);
                 }
-                if let Some(d) = s.devices.first() {
+                if let Some(d) = shown {
                     self.editing = self.editing.min(d.desk.mixes.len().saturating_sub(1));
                     if d.first_run_done {
                         self.wizard = None;
@@ -375,7 +387,11 @@ impl App {
             Message::Speakers(db) => return self.apply(Op::MonitorLevel { db }),
             Message::Phones(db) => return self.apply(Op::PhonesLevel { db }),
             Message::Done(Ok(())) => {}
-            Message::Done(Err(e)) => self.error = Some((e, Instant::now())),
+            Message::Done(Err(e)) => {
+                // A failed check answers here, not with Checked.
+                self.fw_checking = false;
+                self.error = Some((e, Instant::now()));
+            }
             Message::NeedsConfirm(op, lowered) => self.confirm = Some((op, lowered)),
             Message::Confirm(yes) => {
                 if let Some((Op::OutputSource { output, source, .. }, _)) = self.confirm.take()
@@ -398,22 +414,22 @@ impl App {
                 if !name.is_empty() {
                     self.save_as.clear();
                     self.save_as_open = false;
-                    return self.send(Req::PresetSave { device: None, name }).chain(self.fetch_presets());
+                    return self.send(Req::PresetSave { device: self.dev(), name }).chain(self.fetch_presets());
                 }
             }
             Message::PresetLoad(name, confirmed) => {
                 self.confirm_preset = None;
                 self.pending_preset = Some(name.clone());
-                return self.send(Req::PresetLoad { device: None, name, confirmed });
+                return self.send(Req::PresetLoad { device: self.dev(), name, confirmed });
             }
             Message::PresetConfirm(output) => {
                 if let Some(name) = self.pending_preset.take() {
                     self.confirm_preset = Some((name, output));
                 }
             }
-            Message::PresetDelete(name) => return self.send(Req::PresetDelete { device: None, name }).chain(self.fetch_presets()),
+            Message::PresetDelete(name) => return self.send(Req::PresetDelete { device: self.dev(), name }).chain(self.fetch_presets()),
             Message::PresetExport(name) => {
-                return self.send_then(Req::PresetExport { device: None, name: name.clone() }, move |r| match r {
+                return self.send_then(Req::PresetExport { device: self.dev(), name: name.clone() }, move |r| match r {
                     Reply::Text(t) => Message::SaveExport(name.clone(), t),
                     _ => Message::Done(Ok(())),
                 });
@@ -430,7 +446,7 @@ impl App {
             Message::Reset(false) => self.confirm_reset = true,
             Message::Reset(true) => {
                 self.confirm_reset = false;
-                return self.send(Req::Reset { device: None });
+                return self.send(Req::Reset { device: self.dev() });
             }
             Message::CancelSheet => {
                 self.confirm_reset = false;
@@ -471,12 +487,17 @@ impl App {
                     Message::Done,
                 );
             }
-            Message::ImportText(toml) => return self.send(Req::PresetImport { device: None, toml }).chain(self.fetch_presets()),
+            Message::ImportText(toml) => return self.send(Req::PresetImport { device: self.dev(), toml }).chain(self.fetch_presets()),
             Message::Log(t) => self.log = Some(t),
             Message::CloseLog => self.log = None,
             Message::Wizard(m) => return self.wizard_update(m),
             Message::MetersOnly => self.meters_only = true,
             Message::Firmware(m) => return self.firmware_update(m),
+            Message::SelectDevice(c) => {
+                self.selected = Some(c.0);
+                self.editing = 0;
+                return self.fetch_presets();
+            }
             Message::GoUpdate => {
                 self.meters_only = true;
                 self.tab = Tab::Device;
@@ -484,7 +505,7 @@ impl App {
             Message::PresetSave => {
                 self.menu = None;
                 if let Some(name) = self.device().and_then(|d| d.preset.clone()) {
-                    return self.send(Req::PresetSave { device: None, name }).chain(self.fetch_presets());
+                    return self.send(Req::PresetSave { device: self.dev(), name }).chain(self.fetch_presets());
                 }
             }
             Message::PresetRevert => {
@@ -498,8 +519,8 @@ impl App {
                 self.save_as_open = on;
             }
             Message::Key(k) => return self.hotkey(k),
-            Message::Restore => return self.send(Req::Restore { device: None }),
-            Message::Accept => return self.send(Req::Accept { device: None }),
+            Message::Restore => return self.send(Req::Restore { device: self.dev() }),
+            Message::Accept => return self.send(Req::Accept { device: self.dev() }),
             Message::Copy(t) => return iced::clipboard::write(t),
             Message::QuitProcess(pid) => {
                 let r = rustix::process::Pid::from_raw(pid as i32)
@@ -510,10 +531,16 @@ impl App {
                 }
                 return self.send(Req::Rescan);
             }
-            Message::Undo => return self.send(Req::Undo { device: None }),
-            Message::Redo => return self.send(Req::Redo { device: None }),
+            Message::Undo => return self.send(Req::Undo { device: self.dev() }),
+            Message::Redo => return self.send(Req::Redo { device: self.dev() }),
             Message::Rescan => return self.send(Req::Rescan),
-            Message::Typing(input, mix, t) => self.typing = Some((input, mix, t)),
+            Message::Typing(input, mix, t) => {
+                let opened = self.typing.as_ref().is_none_or(|(i, m, _)| (i, m) != (&input, &mix));
+                self.typing = Some((input, mix, t));
+                if opened {
+                    return focus_edit();
+                }
+            }
             Message::TypeDone => {
                 if let Some((_, _, t)) = &self.typing
                     && parse_level(t).is_none()
@@ -531,7 +558,13 @@ impl App {
                     return self.apply(op);
                 }
             }
-            Message::PanTyping(input, mix, t) => self.typing_pan = Some((input, mix, t)),
+            Message::PanTyping(input, mix, t) => {
+                let opened = self.typing_pan.as_ref().is_none_or(|(i, m, _)| (i, m) != (&input, &mix));
+                self.typing_pan = Some((input, mix, t));
+                if opened {
+                    return focus_edit();
+                }
+            }
             Message::PanDone => {
                 if let Some((input, mix, t)) = self.typing_pan.take() {
                     match crate::desk::ops::parse_pan(&t) {
@@ -540,7 +573,13 @@ impl App {
                     }
                 }
             }
-            Message::Rename(key, _, t) => self.renaming = Some((key, t)),
+            Message::Rename(key, _, t) => {
+                let opened = self.renaming.as_ref().is_none_or(|(k, _)| k != &key);
+                self.renaming = Some((key, t));
+                if opened {
+                    return focus_edit();
+                }
+            }
             Message::RenameDone(pair) => {
                 if let Some((key, name)) = self.renaming.take() {
                     let name = name.trim().to_string();
@@ -587,6 +626,11 @@ impl App {
     fn hotkey(&mut self, k: Hotkey) -> Task<Message> {
         // Nothing reaches the mixer under a sheet.
         if self.sheet().is_some() {
+            return Task::none();
+        }
+        // A field being typed in takes the keys without Ctrl.
+        let typing = self.typing.is_some() || self.typing_pan.is_some() || self.renaming.is_some();
+        if typing && matches!(k, Hotkey::Dim | Hotkey::EditMix(_)) {
             return Task::none();
         }
         let Some(d) = self.device() else { return Task::none() };
@@ -666,8 +710,17 @@ impl App {
         let redo = button(text("↷").size(16))
             .style(|_, _| flat(TEXT))
             .on_press_maybe(self.device().and_then(|d| d.redo.as_ref()).map(|_| Message::Redo));
+        // More than one card: the name becomes a switch (spec §5.4).
+        let devices = self.status.as_ref().map(|s| s.devices.as_slice()).unwrap_or_default();
+        let title: Element<'_, Message> = if devices.len() > 1 {
+            let choices: Vec<DeviceChoice> = devices.iter().map(DeviceChoice::of).collect();
+            let current = self.device().map(DeviceChoice::of);
+            iced::widget::pick_list(choices, current, Message::SelectDevice).text_size(14).into()
+        } else {
+            text(name).size(15).into()
+        };
         let mut bar = row![
-            text(name).size(15),
+            title,
             Space::new().width(24),
             tab(Tab::Mixer, "Mixer"),
             tab(Tab::Inputs, "Inputs"),
@@ -792,6 +845,10 @@ impl App {
             }
             Some(Problem::InVirtualMachine { .. }) => ("Interface is in a virtual machine".into(), "Give it back to this computer.".into()),
             Some(Problem::UpdateMode { .. }) => ("Interface is in firmware update mode".into(), String::new()),
+            Some(Problem::Stopped { .. }) => (
+                "Interface stopped responding".into(),
+                "Unplug its USB cable and plug it in again; nothing is sent to it until then.".into(),
+            ),
         };
         center(column![text(title).size(20), text(what).color(DIM), action].spacing(12).align_x(Alignment::Center)).into()
     }
@@ -865,26 +922,35 @@ impl App {
 /// Keys outside text fields: a focused text input or fader captures what
 /// it uses, and only what nobody took reaches here.
 fn hotkey(e: iced::Event, status: iced::event::Status, _: iced::window::Id) -> Option<Hotkey> {
-    use iced::keyboard::{Event as K, Key};
-    let iced::Event::Keyboard(K::KeyPressed { key, modifiers: m, .. }) = e else { return None };
+    use iced::keyboard::Event as K;
+    // A held key would toggle Mute speakers at the repeat rate.
+    let iced::Event::Keyboard(K::KeyPressed { key, physical_key, modifiers: m, repeat: false, .. }) = e else { return None };
     if status == iced::event::Status::Captured {
         return None;
     }
-    let Key::Character(c) = key.as_ref() else { return None };
-    let c = c.to_lowercase();
-    match (m.control(), m.shift(), m.alt(), c.as_str()) {
-        (true, false, false, "z") => Some(Hotkey::Undo),
-        (true, true, false, "z") | (true, false, false, "y") => Some(Hotkey::Redo),
-        (true, false, false, "r") => Some(Hotkey::Revert),
-        (true, false, false, "s") => Some(Hotkey::Save),
-        (true, false, false, "m") => Some(Hotkey::Cut),
-        (true, false, false, "a") => Some(Hotkey::Alt),
-        (false, false, false, "d") => Some(Hotkey::Dim),
-        (false, false, false, "1") => Some(Hotkey::EditMix(0)),
-        (false, false, false, "2") => Some(Hotkey::EditMix(1)),
-        (false, false, false, "3") => Some(Hotkey::EditMix(2)),
+    // By the key's place, not its letter: Ctrl+Z is Ctrl+Я on a Russian
+    // layout and must still undo.
+    let c = key.to_latin(physical_key)?.to_ascii_lowercase();
+    match (m.control(), m.shift(), m.alt(), c) {
+        (true, false, false, 'z') => Some(Hotkey::Undo),
+        (true, true, false, 'z') | (true, false, false, 'y') => Some(Hotkey::Redo),
+        (true, false, false, 'r') => Some(Hotkey::Revert),
+        (true, false, false, 's') => Some(Hotkey::Save),
+        (true, false, false, 'm') => Some(Hotkey::Cut),
+        (true, false, false, 'a') => Some(Hotkey::Alt),
+        (false, false, false, 'd') => Some(Hotkey::Dim),
+        (false, false, false, '1') => Some(Hotkey::EditMix(0)),
+        (false, false, false, '2') => Some(Hotkey::EditMix(1)),
+        (false, false, false, '3') => Some(Hotkey::EditMix(2)),
         _ => None,
     }
+}
+
+/// The one field opened for typing a value or a name; it gets the focus.
+pub(super) const EDIT_FIELD: &str = "edit-field";
+
+fn focus_edit() -> Task<Message> {
+    iced::widget::operation::focus(EDIT_FIELD)
 }
 
 type Job = (Req, iced::futures::channel::oneshot::Sender<Result<Reply, crate::ipc::ClientError>>);
@@ -1060,4 +1126,20 @@ fn knob_badge<'a>(on: bool) -> Element<'a, Message> {
 
 fn card<'a>(content: iced::widget::Column<'a, Message>) -> Element<'a, Message> {
     container(content.spacing(12)).max_width(480).padding(20).style(|_| panel_style(PANEL)).into()
+}
+
+/// A card in the header's switch: its id, shown with the model's name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceChoice(String, String);
+
+impl DeviceChoice {
+    fn of(d: &DeviceStatus) -> Self {
+        DeviceChoice(d.id.clone(), format!("{} · {}", d.name, d.id))
+    }
+}
+
+impl std::fmt::Display for DeviceChoice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.1)
+    }
 }

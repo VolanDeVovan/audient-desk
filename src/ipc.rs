@@ -252,6 +252,12 @@ pub struct FirmwareJob {
     pub running: bool,
     /// The version running after it, or why it failed.
     pub outcome: Option<Result<String, String>>,
+    /// It failed because the card stopped answering: only a replug helps.
+    #[serde(default)]
+    pub hung: bool,
+    /// The file it installs, when not from the index.
+    #[serde(default)]
+    pub file: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -271,6 +277,11 @@ pub enum Problem {
     },
     /// The card is in firmware update mode, with no audio.
     UpdateMode {
+        device: String,
+    },
+    /// The card stopped answering during a firmware update: nothing is
+    /// sent to it until it is replugged.
+    Stopped {
         device: String,
     },
 }

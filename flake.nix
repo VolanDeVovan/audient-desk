@@ -201,6 +201,8 @@
                 ExecStart = "${cfg.package}/bin/audient-desk daemon";
                 Restart = "on-failure";
                 RestartSec = 2;
+                # A stop waits for a firmware update in progress.
+                TimeoutStopSec = "5min";
               };
               Install.WantedBy = [ "graphical-session.target" ];
             };

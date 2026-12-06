@@ -239,7 +239,7 @@ impl App {
             WizardMsg::Write => {
                 let Some(p) = &self.profile else { return Task::none() };
                 let desk = firstrun::desk(p, &w.connected(), w.hear());
-                return self.send(Req::FirstRun { device: None, desk });
+                return self.send(Req::FirstRun { device: self.dev(), desk });
             }
         }
         Task::none()

@@ -340,3 +340,19 @@ fn a_send_raised_with_its_master_lowered_goes_up_last() {
     let cell = w.iter().position(|r| r.unit != 0x0c).unwrap();
     assert!(master < cell, "{w:?}");
 }
+
+#[test]
+fn what_second_speakers_play_counts_their_trim_and_quieter() {
+    let p = by_model("id14mk2").unwrap();
+    let mut d = Desk::factory(&p);
+    d.monitor.level = -20.0;
+    d.monitor.alt = true;
+    d.monitor.alt_trim = -12.0;
+    assert_eq!(d.heard(&p, "alt"), -32.0);
+    d.monitor.dim = true;
+    d.monitor.dim_depth = -10.0;
+    assert_eq!(d.heard(&p, "alt"), -42.0);
+    assert_eq!(d.heard(&p, "speakers"), OFF_DB, "switched off");
+    d.monitor.cut = true;
+    assert_eq!(d.heard(&p, "alt"), OFF_DB);
+}

@@ -2,6 +2,7 @@
 //! (spec §6.5).
 
 use serde::{Deserialize, Serialize};
+use std::time::Duration;
 
 pub const URL: &str = "https://update.audient.com/products.json";
 
@@ -89,12 +90,33 @@ pub fn releases(json: &str, slug: &str) -> Result<Vec<Release>, String> {
     Ok(out)
 }
 
+/// The largest file read: an image is 128 KiB, its container a little more.
+const MAX_FILE: u64 = 4 << 20;
+
+/// A server that stops answering ends the request instead of holding the
+/// card closed: the index answers a waiting client within its 10 s reply
+/// time, and a download fails long before anyone gives up on it.
+fn agent(total: Duration) -> ureq::Agent {
+    ureq::Agent::config_builder().timeout_connect(Some(Duration::from_secs(5))).timeout_global(Some(total)).build().into()
+}
+
+/// A local firmware or index file, refused if it is not a plain file of
+/// reasonable size (a FIFO or a device would block the daemon).
+pub fn read_file(path: &str) -> Result<Vec<u8>, String> {
+    let m = std::fs::metadata(path).map_err(|e| format!("{path}: {e}"))?;
+    if !m.is_file() || m.len() > MAX_FILE {
+        return Err(format!("{path}: not a firmware file"));
+    }
+    std::fs::read(path).map_err(|e| format!("{path}: {e}"))
+}
+
 /// The index text from a URL, or from a file for tests and offline use.
 pub fn fetch(source: &str) -> Result<String, String> {
     if let Some(path) = local(source) {
-        return std::fs::read_to_string(path).map_err(|e| format!("{source}: {e}"));
+        return String::from_utf8(read_file(path)?).map_err(|e| format!("{source}: {e}"));
     }
-    ureq::get(source)
+    agent(Duration::from_secs(8))
+        .get(source)
         .call()
         .map_err(|e| format!("fetching the firmware index: {e}"))?
         .body_mut()
@@ -105,22 +127,24 @@ pub fn fetch(source: &str) -> Result<String, String> {
 /// The bytes of a release file, checked against the index's MD5.
 pub fn download(r: &Release) -> Result<Vec<u8>, String> {
     let bytes = match local(&r.url) {
-        Some(path) => std::fs::read(path).map_err(|e| format!("{}: {e}", r.url))?,
-        None => ureq::get(&r.url)
+        Some(path) => read_file(path)?,
+        None => agent(Duration::from_secs(60))
+            .get(&r.url)
             .call()
             .map_err(|e| format!("downloading firmware {}: {e}", r.version))?
             .body_mut()
             .with_config()
-            .limit(4 << 20)
+            .limit(MAX_FILE)
             .read_to_vec()
             .map_err(|e| format!("downloading firmware {}: {e}", r.version))?,
     };
-    if let Some(want) = &r.md5 {
-        use md5::Digest;
-        let got: String = md5::Md5::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
-        if !got.eq_ignore_ascii_case(want) {
-            return Err(format!("firmware {}: the download is damaged (checksum {got}, the index says {want})", r.version));
-        }
+    // A `.bin` has no check of its own but the tag: without the index's
+    // checksum a cut download would pass.
+    let want = r.md5.as_ref().ok_or_else(|| format!("firmware {}: the index gives no checksum for it", r.version))?;
+    use md5::Digest;
+    let got: String = md5::Md5::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
+    if !got.eq_ignore_ascii_case(want) {
+        return Err(format!("firmware {}: the download is damaged (checksum {got}, the index says {want})", r.version));
     }
     Ok(bytes)
 }

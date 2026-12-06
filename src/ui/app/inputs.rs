@@ -70,6 +70,7 @@ impl App {
         };
         let name_cell: Element<'a, Message> = match &self.renaming {
             Some((k, t)) if *k == key => text_input("", t)
+                .id(EDIT_FIELD)
                 .on_input({
                     let key = key.clone();
                     move |v| Message::Rename(key.clone(), is_pair, v)

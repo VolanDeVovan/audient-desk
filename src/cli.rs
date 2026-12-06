@@ -169,6 +169,7 @@ pub fn render_status(s: &Status) -> String {
             Problem::UpdateMode { device } => {
                 format!("{device}: interface is in firmware update mode; run `audient-desk firmware update` or `firmware restart`\n")
             }
+            Problem::Stopped { device } => format!("{device}: interface stopped responding; replug its USB cable\n"),
         };
     }
     for d in &s.devices {

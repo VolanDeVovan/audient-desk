@@ -38,7 +38,7 @@ impl App {
             FwMsg::Check => {
                 self.fw_checking = true;
                 // The result comes in the status; an error lands as usual.
-                return self.send_then(Req::FirmwareCheck { device: None }, |_| fw(FwMsg::Checked));
+                return self.send_then(Req::FirmwareCheck { device: self.dev() }, |_| fw(FwMsg::Checked));
             }
             FwMsg::Checked => self.fw_checking = false,
             FwMsg::Ask(a) => {
@@ -59,13 +59,15 @@ impl App {
             }
             FwMsg::Go => {
                 let req = match self.fw_confirm.take() {
-                    Some(FwAction::Update { version, untested }) => Req::FirmwareUpdate { device: None, version, file: None, untested },
+                    Some(FwAction::Update { version, untested }) => {
+                        Req::FirmwareUpdate { device: self.dev(), version, file: None, untested }
+                    }
                     // A file of a version audient-desk has not tested is
                     // installed only with the warning shown, which the
                     // confirmation does.
-                    Some(FwAction::File(f)) => Req::FirmwareUpdate { device: None, version: None, file: Some(f), untested: true },
-                    Some(FwAction::Revert) => Req::FirmwareRevert { device: None },
-                    Some(FwAction::Restart) => Req::FirmwareRestart { device: None },
+                    Some(FwAction::File(f)) => Req::FirmwareUpdate { device: self.dev(), version: None, file: Some(f), untested: true },
+                    Some(FwAction::Revert) => Req::FirmwareRevert { device: self.dev() },
+                    Some(FwAction::Restart) => Req::FirmwareRestart { device: self.dev() },
                     None => return Task::none(),
                 };
                 return self.send(req);
@@ -122,7 +124,7 @@ impl App {
     /// The running or finished update, or the question before one.
     pub(super) fn firmware_sheet(&self) -> Option<Element<'_, Message>> {
         if let Some(job) = self.status.as_ref().and_then(|s| s.firmware.as_ref()) {
-            return Some(job_sheet(job));
+            return Some(job_sheet(job, self.profile.as_deref()));
         }
         let a = self.fw_confirm.as_ref()?;
         let (title, what, go) = match a {
@@ -161,7 +163,7 @@ impl App {
     }
 }
 
-fn job_sheet(job: &FirmwareJob) -> Element<'_, Message> {
+fn job_sheet<'a>(job: &'a FirmwareJob, profile: Option<&Profile>) -> Element<'a, Message> {
     let doing = match &job.task {
         FirmwareTask::Update { version: Some(v) } => format!("Installing firmware {v}"),
         FirmwareTask::Update { version: None } => "Installing firmware".into(),
@@ -194,8 +196,23 @@ fn job_sheet(job: &FirmwareJob) -> Element<'_, Message> {
         Some(Err(e)) => {
             // An interrupted write leaves the factory image running
             // (spec §6.5): installing again or keeping it are both safe.
-            let retry = match &job.task {
-                FirmwareTask::Update { version } => Some(fw(FwMsg::Ask(FwAction::Update { version: version.clone(), untested: true }))),
+            // A card that stopped answering takes nothing more until it
+            // is replugged: no second try from here.
+            if job.hung {
+                return card(column![
+                    text(format!("{doing} failed")).size(18),
+                    text(e.clone()).color(DIM),
+                    text(format!("The {} stopped responding. Unplug its USB cable and plug it in again.", job.name)).color(widgets::AMBER),
+                    button(text("Close")).on_press(fw(FwMsg::Dismiss)),
+                ]);
+            }
+            // The same source again: the file, or the index version.
+            let retry = match (&job.task, &job.file) {
+                (FirmwareTask::Update { .. }, Some(f)) => Some(fw(FwMsg::Ask(FwAction::File(f.clone())))),
+                (FirmwareTask::Update { version }, None) => {
+                    let tested = version.as_ref().is_some_and(|v| profile.is_some_and(|p| p.tested_firmware(v)));
+                    Some(fw(FwMsg::Ask(FwAction::Update { version: version.clone(), untested: !tested })))
+                }
                 _ => None,
             };
             card(column![

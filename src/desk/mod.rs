@@ -380,9 +380,23 @@ impl Desk {
     /// knob for a mix through the knob, the mix's master past it, full
     /// scale for a computer pair past it.
     pub fn heard(&self, p: &Profile, output: &str) -> f32 {
-        let Some(o) = self.output(output) else { return self.monitor.level };
+        let m = &self.monitor;
+        let Some(o) = self.output(output) else { return m.level };
         if !Desk::bypasses_knob(p, output, &o.source) {
-            return self.monitor.level;
+            // Through the knob what is heard is after Mute speakers, Quieter
+            // and the speaker switch: an output that switches to a bypass
+            // starts from that, not from the knob's own position.
+            if output == "phones" {
+                return if m.phones_mute { OFF_DB } else { m.phones };
+            }
+            let switched_off = (output == "alt" && !m.alt) || (output == "speakers" && m.alt);
+            if m.cut || switched_off {
+                return OFF_DB;
+            }
+            // Second speakers play after their trim (protocol §8).
+            let trim = if output == "alt" { m.alt_trim } else { 0.0 };
+            let level = m.level + trim + if m.dim { m.dim_depth } else { 0.0 };
+            return if m.level <= OFF_DB { OFF_DB } else { level.max(OFF_DB) };
         }
         let master = |m: &str| self.mix_idx(m).map_or(0.0, |i| self.mixes[i].master);
         match &o.source {
@@ -397,11 +411,25 @@ impl Desk {
     /// A computer pair has no master to lower, so such an output keeps its
     /// source.
     pub fn guard_bypass(&mut self, p: &Profile, before: &Desk) {
+        self.guard(p, before, false);
+    }
+
+    /// For a whole new desk (Reset, a repeated first run): an output past
+    /// the knob plays no louder than before even if it keeps its mix, whose
+    /// master the new desk may raise.
+    pub fn guard_bypass_all(&mut self, p: &Profile, before: &Desk) {
+        self.guard(p, before, true);
+    }
+
+    fn guard(&mut self, p: &Profile, before: &Desk, unchanged_too: bool) {
         for k in 0..self.outputs.len() {
             let key = self.outputs[k].key.clone();
             let new = self.outputs[k].source.clone();
             let Some(old) = before.output(&key).map(|o| o.source.clone()) else { continue };
-            if new == old || !Desk::bypasses_knob(p, &key, &new) {
+            if (new == old && !unchanged_too) || !Desk::bypasses_knob(p, &key, &new) {
+                continue;
+            }
+            if new == old && matches!(new, OutSource::Direct(_)) {
                 continue;
             }
             let reference = before.heard(p, &key);

@@ -40,9 +40,13 @@ impl History {
     /// one extends that record instead of adding one.
     pub fn record_gesture(&mut self, what: String, gesture: Option<String>, before: Desk, after: Desk) {
         let now = Instant::now();
+        // A move extends the record only if nothing else changed since the
+        // last one: a panel press in between (Mute speakers) must not end up
+        // inside the gesture, where undo would take it back.
         if let (Some(g), Some(last)) = (&gesture, self.undo.last_mut())
             && self.redo.is_empty()
             && last.gesture.as_ref().is_some_and(|(k, t)| k == g && now.duration_since(*t) < GESTURE_GAP)
+            && same_but_volume(&last.after, &before)
         {
             last.after = after;
             last.what = what;
@@ -93,6 +97,17 @@ fn step_back(current: &Desk, from: &Desk, to: &Desk) -> Desk {
     d.monitor.phones_origin = current.monitor.phones_origin;
     d.monitor.knob_last = current.monitor.knob_last.clone();
     d
+}
+
+/// Equal apart from the volumes, which belong to the knob.
+fn same_but_volume(a: &Desk, b: &Desk) -> bool {
+    let mut a = a.clone();
+    a.monitor.level = b.monitor.level;
+    a.monitor.level_origin = b.monitor.level_origin;
+    a.monitor.phones = b.monitor.phones;
+    a.monitor.phones_origin = b.monitor.phones_origin;
+    a.monitor.knob_last = b.monitor.knob_last.clone();
+    a == *b
 }
 
 fn json(d: &Desk) -> Value {
@@ -168,6 +183,24 @@ mod tests {
         let (_, undone) = h.undo(&d).unwrap();
         assert_eq!(undone.inputs[0].sends[1].level, start);
         assert!(h.can_undo().is_none());
+    }
+
+    #[test]
+    fn a_panel_press_inside_a_drag_is_not_undone() {
+        let p = by_model("id14mk2").unwrap();
+        let mut h = History::default();
+        let mut d = Desk::factory(&p);
+        let mv = |h: &mut History, d: &mut Desk, db: f32| {
+            let op = Op::SendLevel { input: "computer1".into(), mix: "main".into(), db };
+            let before = d.clone();
+            apply(&p, d, &op).unwrap();
+            h.record_gesture(op.describe(), op.gesture(), before, d.clone());
+        };
+        mv(&mut h, &mut d, -3.0);
+        d.monitor.cut = true;
+        mv(&mut h, &mut d, -6.0);
+        let (_, undone) = h.undo(&d).unwrap();
+        assert!(undone.monitor.cut, "Mute speakers from the panel stays on");
     }
 
     #[test]

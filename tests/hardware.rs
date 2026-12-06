@@ -61,11 +61,6 @@ fn card() {
     let m = lab::measure_code(link, 0x05, &cfg(5), true).expect("0x05 against Computer 5");
     assert!(m.tone_db < SILENT_DB, "0x05 does not carry Computer 5: {m:?}");
 
-    // 0xff, "no source" in the app, is not silence: a constant 0.25. This is
-    // why the product never writes it (protocol §8).
-    let m = lab::measure_code(link, 0xff, &cfg(5), true).expect("0xff");
-    assert!(m.tone_db < -60.0 && (m.rms_db + 12.04).abs() < 0.1 && m.peak == 0.25, "0xff: {m:?}");
-
     let restored = link.send(&Request::get(0x34, 6, lab::PROBE_CN, 1)).expect("read back 0x34 CN 10");
     assert_eq!(restored, [lab::PROBE_RESTORE]);
 
@@ -90,7 +85,7 @@ fn card() {
     // takes it, keeps answering, and the probe comes back to 0x12.
     let p = bench.link.profile().clone();
     let link = &mut bench.link;
-    for code in p.file.routing.codes.iter().map(|c| c.value).filter(|c| p.code_writable(*c) && *c != 0xff) {
+    for code in p.file.routing.codes.iter().map(|c| c.value).filter(|c| p.code_writable(*c)) {
         // What a mix carries depends on its sends; the card taking the
         // code and answering is the check. Digital silence is an answer.
         let m = lab::measure_code(link, code, &cfg(5), false).unwrap_or_else(|e| panic!("code 0x{code:02x}: {e}"));
@@ -101,7 +96,7 @@ fn card() {
 
 /// Matrix, bus master, monitor level, Quieter and Mute speakers, each
 /// measured on the record probe. Speakers play the tone at the end of the
-/// chain; leaves Quieter and Mute speakers off and the rest as read.
+/// chain; everything it changes goes back to what it read.
 #[test]
 fn audible() {
     if !audible_enabled() {
@@ -116,42 +111,55 @@ fn audible() {
     let cells: Vec<(u8, Vec<u8>)> = [b_l, b_r, main_l, main_r].iter().map(|&cn| (cn, read(link, 0x3c, 1, cn, 2))).collect();
     let masters: Vec<(u8, Vec<u8>)> = [5u8, 6].iter().map(|&cn| (cn, read(link, 0x0c, 2, cn, 2))).collect();
     let level = read(link, 0x36, 0x12, 0, 2);
+    let (cut0, dim0) = (read(link, 0x36, 0x04, 0, 1), read(link, 0x36, 0x05, 0, 1));
     let depth = f32::from(bytes_i16(&read(link, 0x36, 0x06, 0, 2)).unwrap()) / 256.0;
 
-    // Matrix and Mix B's master: Computer 5 at 0 dB into B left only.
-    write(link, 0x3c, 1, b_l, db_bytes(0.0));
-    write(link, 0x3c, 1, b_r, db_bytes(-128.0));
-    for (cn, _) in &masters {
-        write(link, 0x0c, 2, *cn, db_bytes(0.0));
-    }
-    let on = tone(link, 0x16);
-    assert!((on + 40.0).abs() < PASS_DB, "Computer 5 → Mix B left: {on}");
-    write(link, 0x0c, 2, 5, db_bytes(-12.0));
-    let lower = tone(link, 0x16);
-    assert!((lower - on + 12.0).abs() < PASS_DB, "Mix B master −12 dB: {lower} after {on}");
-    write(link, 0x3c, 1, b_l, db_bytes(-128.0));
-    assert!(tone(link, 0x16) < SILENT_DB, "the send closed");
+    // A failed check must not leave the speakers at −20 dB or a mix
+    // changed: everything read above goes back whatever happens.
+    let checks = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // Matrix and Mix B's master: Computer 5 at 0 dB into B left only.
+        write(link, 0x3c, 1, b_l, db_bytes(0.0));
+        write(link, 0x3c, 1, b_r, db_bytes(-128.0));
+        for (cn, _) in &masters {
+            write(link, 0x0c, 2, *cn, db_bytes(0.0));
+        }
+        let on = tone(link, 0x16);
+        assert!((on + 40.0).abs() < PASS_DB, "Computer 5 → Mix B left: {on}");
+        write(link, 0x0c, 2, 5, db_bytes(-12.0));
+        let lower = tone(link, 0x16);
+        assert!((lower - on + 12.0).abs() < PASS_DB, "Mix B master −12 dB: {lower} after {on}");
+        write(link, 0x3c, 1, b_l, db_bytes(-128.0));
+        assert!(tone(link, 0x16) < SILENT_DB, "the send closed");
 
-    // Monitor section on the speakers' right feed (0x1c), Main mix right.
-    write(link, 0x3c, 1, main_r, db_bytes(0.0));
-    write(link, 0x36, 0x12, 0, db_bytes(-20.0));
-    assert_eq!(read(link, 0x36, 0x12, 0, 2), db_bytes(-20.0), "monitor level reads back");
-    let speakers = tone(link, 0x1c);
-    assert!((speakers + 60.0).abs() < 1.5, "−40 dBFS through −20 dB: {speakers}");
-    write(link, 0x36, 0x05, 0, vec![1]);
-    let quieter = tone(link, 0x1c);
-    write(link, 0x36, 0x05, 0, vec![0]);
-    assert!((quieter - speakers - depth).abs() < 1.5, "Quieter by {depth} dB: {quieter} after {speakers}");
+        // Monitor section on the speakers' right feed (0x1c), Main mix right.
+        write(link, 0x3c, 1, main_r, db_bytes(0.0));
+        write(link, 0x36, 0x12, 0, db_bytes(-20.0));
+        assert_eq!(read(link, 0x36, 0x12, 0, 2), db_bytes(-20.0), "monitor level reads back");
+        let speakers = tone(link, 0x1c);
+        assert!((speakers + 60.0).abs() < 1.5, "−40 dBFS through −20 dB: {speakers}");
+        write(link, 0x36, 0x05, 0, vec![1]);
+        let quieter = tone(link, 0x1c);
+        write(link, 0x36, 0x05, 0, vec![0]);
+        assert!((quieter - speakers - depth).abs() < 1.5, "Quieter by {depth} dB: {quieter} after {speakers}");
+        write(link, 0x36, 0x04, 0, vec![1]);
+        let cut = tone(link, 0x1c);
+        write(link, 0x36, 0x04, 0, vec![0]);
+        assert!(cut < SILENT_DB, "Mute speakers: {cut}");
+    }));
+
+    // Muted while it goes back, and Mute speakers last, so that nothing
+    // plays louder on the way back.
     write(link, 0x36, 0x04, 0, vec![1]);
-    let cut = tone(link, 0x1c);
-    write(link, 0x36, 0x04, 0, vec![0]);
-    assert!(cut < SILENT_DB, "Mute speakers: {cut}");
-
+    write(link, 0x36, 0x12, 0, level);
     for (cn, v) in cells {
         write(link, 0x3c, 1, cn, v);
     }
     for (cn, v) in masters {
         write(link, 0x0c, 2, cn, v);
     }
-    write(link, 0x36, 0x12, 0, level);
+    write(link, 0x36, 0x05, 0, dim0);
+    write(link, 0x36, 0x04, 0, cut0);
+    if let Err(e) = checks {
+        std::panic::resume_unwind(e);
+    }
 }

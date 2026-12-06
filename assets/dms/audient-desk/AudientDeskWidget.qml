@@ -18,6 +18,7 @@ PluginComponent {
 
     property var dev: null
     property var presets: []
+    property string listedFor: "\u0000"
     readonly property var mon: dev ? dev.desk.monitor : null
     readonly property real off: -128
 
@@ -35,6 +36,29 @@ PluginComponent {
         if (mon.dim || mon.listen !== "stereo")
             return "volume_down";
         return "volume_up";
+    }
+
+    // The headphone level is known only when this program set it or the card
+    // reported it; after a knob turn a step starts from −∞ (spec §6.3).
+    function phonesKnown() {
+        return mon && (mon.phones_origin === "app" || mon.phones_origin === "hardware");
+    }
+
+    // The wheel steps the volume the knob changed last, as the tray does.
+    function knobTarget() {
+        return mon && mon.knob_last === "phones" ? "phones" : "speakers";
+    }
+
+    // Wheel deltas come in eighths of a degree, 120 to a notch; a touchpad
+    // sends many small ones. Whole notches become 1 dB steps.
+    property real wheelRest: 0
+    function wheel(dy) {
+        wheelRest += dy;
+        const steps = wheelRest > 0 ? Math.floor(wheelRest / 120) : Math.ceil(wheelRest / 120);
+        if (steps === 0)
+            return;
+        wheelRest -= steps * 120;
+        run(["volume", knobTarget(), (steps > 0 ? "+" : "") + steps]);
     }
 
     function phonesKey() {
@@ -58,7 +82,13 @@ PluginComponent {
                     const e = JSON.parse(line);
                     if (e.status) {
                         root.dev = e.status.devices.length > 0 ? e.status.devices[0] : null;
-                        presetList.running = true;
+                        // The list changes with a save or a load, not with
+                        // every fader move.
+                        const p = root.dev ? String(root.dev.preset) : "";
+                        if (p !== root.listedFor) {
+                            root.listedFor = p;
+                            presetList.running = true;
+                        }
                     }
                 } catch (err) {}
             }
@@ -77,7 +107,7 @@ PluginComponent {
 
     Process {
         id: presetList
-        command: ["audient-desk", "preset", "list"]
+        command: root.dev ? ["audient-desk", "--device", root.dev.id, "preset", "list"] : ["audient-desk", "preset", "list"]
         property var found: []
         stdout: SplitParser {
             onRead: line => presetList.found.push(line.replace(/ \(built in\)$/, ""))
@@ -86,24 +116,33 @@ PluginComponent {
         onExited: root.presets = found
     }
 
-    // One command at a time; a newer one replaces the one waiting, so a
-    // dragged slider sends its latest value, not every step.
-    property var pending: null
+    // One command at a time, in order. A newer level for the same target
+    // replaces the one waiting, so a dragged slider sends its latest value;
+    // anything else (a toggle, a wheel step) keeps its place.
+    property var pending: []
 
     Process {
         id: runner
         onExited: {
-            if (root.pending) {
-                command = root.pending;
-                root.pending = null;
+            if (root.pending.length > 0) {
+                command = root.pending[0];
+                root.pending = root.pending.slice(1);
                 running = true;
             }
         }
     }
 
     function run(cmd) {
+        // The card shown, by name: with two connected a command without
+        // one is refused as ambiguous.
+        if (dev)
+            cmd = ["--device", dev.id].concat(cmd);
         if (runner.running) {
-            pending = ["audient-desk"].concat(cmd);
+            const c = ["audient-desk"].concat(cmd);
+            const at = c[1] === "--device" ? 3 : 1;
+            const absolute = c[at] === "volume" && /dB$/.test(c[at + 2]);
+            const rest = absolute ? pending.filter(p => !(p[at] === "volume" && p[at + 1] === c[at + 1] && /dB$/.test(p[at + 2]))) : pending;
+            pending = rest.concat([c]);
             return;
         }
         runner.command = ["audient-desk"].concat(cmd);
@@ -118,7 +157,7 @@ PluginComponent {
             implicitHeight: pill.implicitHeight
             acceptedButtons: Qt.MiddleButton
             onClicked: root.run(["cut", "toggle"])
-            onWheel: wheel => root.run(["volume", "speakers", wheel.angleDelta.y > 0 ? "+1" : "-1"])
+            onWheel: wheel => root.wheel(wheel.angleDelta.y)
 
             Row {
                 id: pill
@@ -146,18 +185,28 @@ PluginComponent {
     }
 
     verticalBarPill: Component {
-        Column {
-            DIcon {
-                name: root.icon()
-                size: root.iconSize
-                color: root.dev && root.mon.cut ? Theme.error : Theme.surfaceText
-                anchors.horizontalCenter: parent.horizontalCenter
-            }
+        MouseArea {
+            implicitWidth: vpill.implicitWidth
+            implicitHeight: vpill.implicitHeight
+            acceptedButtons: Qt.MiddleButton
+            onClicked: root.run(["cut", "toggle"])
+            onWheel: wheel => root.wheel(wheel.angleDelta.y)
 
-            StyledText {
-                text: root.dev ? Math.round(Math.max(root.mon.level, -99)) : "—"
-                font.pixelSize: Theme.fontSizeSmall
-                anchors.horizontalCenter: parent.horizontalCenter
+            Column {
+                id: vpill
+
+                DIcon {
+                    name: root.icon()
+                    size: root.iconSize
+                    color: root.dev && root.mon.cut ? Theme.error : Theme.surfaceText
+                    anchors.horizontalCenter: parent.horizontalCenter
+                }
+
+                StyledText {
+                    text: root.dev ? Math.round(Math.max(root.mon.level, -99)) : "—"
+                    font.pixelSize: Theme.fontSizeSmall
+                    anchors.horizontalCenter: parent.horizontalCenter
+                }
             }
         }
     }
@@ -193,11 +242,16 @@ PluginComponent {
         }
 
         DSlider {
+            id: slider
             width: parent.width
             minimum: -61
             maximum: 0
             showValue: false
-            value: Math.max(-61, Math.round(parent.level))
+            // A drag assigns `value` and would end a plain binding; this one
+            // brings the slider back to the card's level on every change.
+            Binding on value {
+                value: Math.max(-61, Math.round(slider.parent.level))
+            }
             // The slider's bottom notch is −∞.
             onSliderValueChanged: v => root.run(["volume", parent.target, v <= -61 ? "-128dB" : v + "dB"])
         }
@@ -221,8 +275,8 @@ PluginComponent {
                 }
 
                 Level {
-                    label: "Headphones"
-                    level: root.mon ? root.mon.phones : root.off
+                    label: root.phonesKnown() ? "Headphones" : "Headphones · set on the interface"
+                    level: root.phonesKnown() ? root.mon.phones : root.off
                     target: "phones"
                 }
 

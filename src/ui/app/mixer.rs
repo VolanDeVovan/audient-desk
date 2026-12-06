@@ -128,6 +128,7 @@ impl App {
         });
         let value: Element<'a, Message> = match &self.typing {
             Some((ti, tm, t)) if *ti == input && *tm == k => text_input("", t)
+                .id(EDIT_FIELD)
                 .on_input({
                     let input = input.clone();
                     move |v| Message::Typing(input.clone(), k, v)
@@ -213,6 +214,7 @@ impl App {
         } else if audible {
             match &self.typing {
                 Some((ti, tm, t)) if ti.is_empty() && *tm == m => text_input("", t)
+                    .id(EDIT_FIELD)
                     .on_input(move |v| Message::Typing(String::new(), m, v))
                     .on_submit(Message::TypeDone)
                     .width(70)

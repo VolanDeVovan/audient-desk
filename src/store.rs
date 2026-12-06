@@ -26,6 +26,10 @@ pub struct DeviceFile {
     /// The desk the first run wrote: what Reset returns to (spec §8.5).
     #[serde(default)]
     pub first_run_desk: Option<Desk>,
+    /// The USB port of the card this file belongs to when the card has no
+    /// serial number, so that another card of the model never takes it.
+    #[serde(default)]
+    pub port: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -99,6 +103,14 @@ impl Store {
             f.desk.reconcile(p);
         }
         l
+    }
+
+    /// The port a state file was written for, read without judging the
+    /// rest of the file: an unreadable one is reported when it is loaded.
+    pub fn device_port(&self, p: &Profile, id: &str) -> Option<String> {
+        let text = std::fs::read_to_string(self.device_path(p.model(), id)).ok()?;
+        let t: toml::Table = toml::from_str(&text).ok()?;
+        t.get("port")?.as_str().map(str::to_string)
     }
 
     pub fn save_device(&self, p: &Profile, id: &str, f: &DeviceFile) -> Result<(), StoreError> {
@@ -229,6 +241,7 @@ mod tests {
             preset: Some("Call".into()),
             desk,
             first_run_desk: None,
+            port: None,
         };
         s.save_device(&p, "default", &f).unwrap();
         let l = s.load_device(&p, "default");
@@ -266,6 +279,7 @@ mod tests {
             preset: None,
             desk: Desk::factory(&p),
             first_run_desk: None,
+            port: None,
         };
         save(&s.device_path("id14mk2", "x"), &f).unwrap();
         assert!(s.load_device(&p, "x").value.is_none());

@@ -59,7 +59,11 @@ enum Cmd {
 }
 
 struct DeskTray {
+    /// Scroll short of a whole notch, from hosts that send fine deltas.
+    wheel: i32,
     device: Option<DeviceStatus>,
+    /// A firmware update in progress, shown as a line of the menu (§6.5).
+    job: Option<crate::ipc::FirmwareJob>,
     presets: Vec<PresetInfo>,
     tx: Sender<Cmd>,
 }
@@ -134,9 +138,19 @@ impl ksni::Tray for DeskTray {
 
     fn scroll(&mut self, delta: i32, orientation: Orientation) {
         if orientation == Orientation::Vertical && delta != 0 {
-            // Most hosts send ±120 per notch, some ±1.
-            let steps = if delta.abs() >= 120 { delta / 120 } else { delta };
-            self.send(Cmd::Step(-steps));
+            // Most hosts send ±120 per notch, some ±1 and some fine deltas
+            // (15, 30): those add up to a notch before a step goes out.
+            let steps = if delta.abs() == 1 {
+                delta
+            } else {
+                self.wheel += delta;
+                let s = self.wheel / 120;
+                self.wheel -= s * 120;
+                s
+            };
+            if steps != 0 {
+                self.send(Cmd::Step(-steps));
+            }
         }
     }
 
@@ -150,7 +164,17 @@ impl ksni::Tray for DeskTray {
                 .into(),
             MenuItem::Separator,
         ];
-        if let Some(u) = self.device.as_ref().and_then(|d| d.firmware_update.update.as_ref()) {
+        if let Some(j) = self.job.as_ref().filter(|j| j.running) {
+            items.insert(
+                1,
+                StandardItem {
+                    label: format!("{} · do not unplug", crate::cli::render_stage(j.stage.as_ref())),
+                    enabled: false,
+                    ..Default::default()
+                }
+                .into(),
+            );
+        } else if let Some(u) = self.device.as_ref().and_then(|d| d.firmware_update.update.as_ref()) {
             // The window's Device page has the changes and the Update button.
             items.insert(
                 1,
@@ -275,8 +299,10 @@ fn icon_dir() -> Option<PathBuf> {
 /// no session bus or no tray host.
 pub fn run(socket: PathBuf) {
     let (tx, rx) = channel();
-    let tray = DeskTray { device: None, presets: Vec::new(), tx };
-    let handle = match tray.spawn() {
+    let tray = DeskTray { wheel: 0, device: None, job: None, presets: Vec::new(), tx };
+    // The unit starts with the session, often before the bar: register
+    // anyway, and ksni registers again when a tray host appears (§6.4).
+    let handle = match tray.assume_sni_available(true).spawn() {
         Ok(h) => h,
         Err(e) => {
             tracing::info!("no tray: {e}");
@@ -289,16 +315,28 @@ pub fn run(socket: PathBuf) {
         std::thread::Builder::new()
             .name("audient-tray-events".into())
             .spawn(move || {
-                let Ok(mut c) = Client::connect(&socket, Encoding::Binary) else { return };
-                let first = match c.request(Req::Subscribe { meters: false }) {
-                    Ok(Reply::Status(s)) => s,
-                    _ => return,
-                };
-                handle.update(|t| t.device = first.devices.into_iter().next());
-                while let Ok(e) = c.next_event() {
-                    if let Event::Status(s) = e {
-                        handle.update(|t| t.device = s.devices.into_iter().next());
+                // The daemon hangs up on a subscriber that falls behind, and
+                // may restart: subscribe again, so the menu never shows a
+                // state that has gone.
+                loop {
+                    if let Ok(mut c) = Client::connect(&socket, Encoding::Binary)
+                        && let Ok(Reply::Status(first)) = c.request(Req::Subscribe { meters: false })
+                    {
+                        handle.update(|t| {
+                            t.job = first.firmware.clone();
+                            t.device = first.devices.into_iter().next();
+                        });
+                        while let Ok(e) = c.next_event() {
+                            if let Event::Status(s) = e {
+                                handle.update(|t| {
+                                    t.job = s.firmware.clone();
+                                    t.device = s.devices.into_iter().next();
+                                });
+                            }
+                        }
                     }
+                    handle.update(|t| t.device = None);
+                    std::thread::sleep(std::time::Duration::from_secs(2));
                 }
             })
             .ok()
@@ -329,15 +367,22 @@ fn commands(socket: &std::path::Path, rx: Receiver<Cmd>, handle: &ksni::blocking
             }
             continue;
         };
+        // The tray shows the first card and acts on that one.
+        let device = handle.update(|t| t.device.as_ref().map(|d| d.id.clone())).flatten();
         let r = match cmd {
             None => Ok(()),
             Some(Cmd::Refresh) => {
                 refresh = true;
                 Ok(())
             }
-            Some(Cmd::Apply(op)) => c.request(Req::Apply { device: None, op }).map(drop),
+            Some(Cmd::Apply(op)) => c.request(Req::Apply { device: device.clone(), op }).map(drop),
             Some(Cmd::Step(n)) => {
-                let d = handle.update(|t| t.device.clone()).flatten();
+                // A step is relative: it starts from the daemon's state now,
+                // not from the menu's copy, which may be behind.
+                let d = match c.request(Req::Status) {
+                    Ok(Reply::Status(s)) => s.devices.into_iter().find(|d| device.as_ref().is_none_or(|id| *id == d.id)),
+                    _ => None,
+                };
                 match d {
                     Some(d) => {
                         let target = if d.desk.monitor.knob_last.as_deref() == Some("phones") {
@@ -346,7 +391,7 @@ fn commands(socket: &std::path::Path, rx: Receiver<Cmd>, handle: &ksni::blocking
                             VolumeTarget::Speakers
                         };
                         match cli::volume(&d.desk, target, &format!("{n:+}")) {
-                            Ok(op) => c.request(Req::Apply { device: None, op }).map(drop),
+                            Ok(op) => c.request(Req::Apply { device: device.clone(), op }).map(drop),
                             Err(_) => Ok(()),
                         }
                     }
@@ -356,7 +401,7 @@ fn commands(socket: &std::path::Path, rx: Receiver<Cmd>, handle: &ksni::blocking
             Some(Cmd::Preset(name)) => {
                 // The tray has no room for the confirmation: a preset that
                 // needs one is left for the window.
-                let r = c.request(Req::PresetLoad { device: None, name, confirmed: false });
+                let r = c.request(Req::PresetLoad { device: device.clone(), name, confirmed: false });
                 if r.is_err() {
                     open_mixer();
                 }
@@ -375,7 +420,7 @@ fn commands(socket: &std::path::Path, rx: Receiver<Cmd>, handle: &ksni::blocking
             client = None;
             continue;
         }
-        if refresh && let Ok(Reply::Presets(v)) = c.request(Req::Presets { device: None }) {
+        if refresh && let Ok(Reply::Presets(v)) = c.request(Req::Presets { device }) {
             refresh = false;
             handle.update(|t| t.presets = v);
         }

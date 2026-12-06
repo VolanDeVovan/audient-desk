@@ -45,6 +45,8 @@ pub struct State {
     pub mode: dfu::Mode,
     /// Why the control thread stopped; it never recovers.
     pub hung: Option<String>,
+    /// Tests: the next request in update mode is not answered.
+    pub hang_in_dfu: bool,
     pub present: bool,
     /// Bumped on every re-enumeration.
     pub generation: u32,
@@ -112,6 +114,7 @@ impl State {
         State {
             mode: dfu::Mode::Run,
             hung: None,
+            hang_in_dfu: false,
             present: true,
             generation: 0,
             bcd,
@@ -174,6 +177,8 @@ impl State {
 #[derive(Clone)]
 pub struct SimCard {
     inner: Arc<Mutex<State>>,
+    /// The USB bus it sits on; two cards on two buses are two instances.
+    bus: u8,
 }
 
 impl Default for SimCard {
@@ -189,7 +194,13 @@ impl SimCard {
     }
 
     pub fn with_firmware(bcd: u16) -> Self {
-        Self { inner: Arc::new(Mutex::new(State::power_on(bcd))) }
+        Self { inner: Arc::new(Mutex::new(State::power_on(bcd))), bus: 9 }
+    }
+
+    /// The same card on another USB bus, for tests with two cards.
+    pub fn on_bus(mut self, bus: u8) -> Self {
+        self.bus = bus;
+        self
     }
 
     pub fn state(&self) -> MutexGuard<'_, State> {
@@ -220,8 +231,9 @@ impl SimCard {
             product: 0x0008,
             bcd: s.bcd,
             serial: None,
-            bus: 9,
+            bus: self.bus,
             address: 10 + s.generation as u8,
+            port: format!("{}-1", self.bus),
             sysfs: None,
             descriptors,
             interfaces,
@@ -444,6 +456,11 @@ impl SimTransport {
             // After the hang every control request fails (protocol §3).
             return Err(UsbError::Fault);
         }
+        let mut s = s;
+        if s.hang_in_dfu && s.mode == dfu::Mode::Dfu {
+            s.hung = Some("told to hang".into());
+            return Err(UsbError::Timeout);
+        }
         Ok(s)
     }
 }
@@ -524,7 +541,9 @@ impl SimCard {
         let dfu = s.dfu.after_reboot();
         let mode = dfu.boot_mode();
         let bcd = dfu.running_bcd();
+        let hang_in_dfu = s.hang_in_dfu;
         *s = State::power_on(bcd);
+        s.hang_in_dfu = hang_in_dfu;
         s.generation = generation;
         s.mode = mode;
         s.dfu = dfu;

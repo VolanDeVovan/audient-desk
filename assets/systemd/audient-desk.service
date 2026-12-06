@@ -8,6 +8,8 @@ Type=simple
 ExecStart=@bindir@/audient-desk daemon
 Restart=on-failure
 RestartSec=2
+# A stop waits for a firmware update in progress (spec §6.5).
+TimeoutStopSec=5min
 
 [Install]
 WantedBy=graphical-session.target

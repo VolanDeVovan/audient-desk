@@ -69,8 +69,11 @@ impl Preset {
                 i.mute = pi.mute;
                 i.solo = pi.solo;
                 for (k, m) in desk.mixes.iter().enumerate() {
+                    // A preset file is user data: its values pass the same
+                    // limits as a change made by hand.
                     if let Some(s) = pi.sends.get(&m.key) {
-                        i.sends[k] = *s;
+                        let pan = if s.pan.is_nan() { 0.0 } else { s.pan.clamp(-1.0, 1.0) };
+                        i.sends[k] = super::Send { level: super::ops::level(s.level, super::SEND_MAX_DB), pan, on: s.on };
                     }
                 }
             }
@@ -83,7 +86,7 @@ impl Preset {
         }
         for m in &mut d.mixes {
             if let Some(v) = self.masters.get(&m.key) {
-                m.master = v.clamp(super::OFF_DB, 0.0);
+                m.master = super::ops::level(*v, 0.0);
             }
         }
         for o in &mut d.outputs {

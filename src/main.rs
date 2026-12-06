@@ -12,6 +12,10 @@ use audient_desk::protocol::{Request, db_bytes, hex};
 #[derive(Parser)]
 #[command(name = "audient-desk", version, about = "Driver daemon and mixer for Audient iD interfaces")]
 struct Cli {
+    /// The interface to act on, by serial number or USB port, when more
+    /// than one is connected.
+    #[arg(long, global = true)]
+    device: Option<String>,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -26,8 +30,6 @@ enum Cmd {
     Status {
         #[arg(long)]
         json: bool,
-        #[arg(long)]
-        device: Option<String>,
     },
     /// Print every change as it happens.
     Watch {
@@ -43,16 +45,12 @@ enum Cmd {
         /// Confirm that a line output bypasses the volume knob.
         #[arg(long)]
         yes: bool,
-        #[arg(long)]
-        device: Option<String>,
     },
     /// Speakers or headphones volume: `+1`, `-1` or a level such as `-30dB`.
     Volume {
         /// `[speakers|phones] CHANGE`; speakers when only CHANGE is given.
         #[arg(num_args = 1..=2, allow_hyphen_values = true, value_name = "[TARGET] CHANGE")]
         args: Vec<String>,
-        #[arg(long)]
-        device: Option<String>,
     },
     /// Mute speakers.
     Cut {
@@ -73,8 +71,6 @@ enum Cmd {
         /// Load even if an output then bypasses the volume knob.
         #[arg(long)]
         yes: bool,
-        #[arg(long)]
-        device: Option<String>,
     },
     Undo,
     Redo,
@@ -116,8 +112,6 @@ enum Cmd {
         /// Go ahead; without it the command says what it would do.
         #[arg(long)]
         yes: bool,
-        #[arg(long)]
-        device: Option<String>,
     },
     /// Stop the driver.
     Quit,
@@ -237,7 +231,7 @@ fn main() -> Result<()> {
         Cmd::Daemon => daemon::main(),
         Cmd::Mixer => audient_desk::ui::run().map_err(|e| anyhow!("{e}")),
         Cmd::Udev(UdevCmd::Install { print }) => udev_install(print),
-        other => run_client(other),
+        other => run_client(other, cli.device),
     }
 }
 
@@ -320,9 +314,9 @@ fn apply(c: &mut Client, device: Option<String>, op: audient_desk::desk::ops::Op
     Ok(())
 }
 
-fn run_client(cmd: Cmd) -> Result<()> {
+fn run_client(cmd: Cmd, device: Option<String>) -> Result<()> {
     match cmd {
-        Cmd::Status { json, device } => {
+        Cmd::Status { json } => {
             let mut c = connect(json)?;
             let mut s = status(&mut c)?;
             if let Some(id) = device {
@@ -357,11 +351,11 @@ fn run_client(cmd: Cmd) -> Result<()> {
             }
             while show(&c.next_event()?)? {}
         }
-        Cmd::Set { path, value, yes, device } => {
+        Cmd::Set { path, value, yes } => {
             let mut c = connect(false)?;
             apply(&mut c, device, cli::parse_set(&path, &value, yes)?)?;
         }
-        Cmd::Volume { args, device } => {
+        Cmd::Volume { args } => {
             let (t, change) = match &args[..] {
                 [change] => (VolumeTarget::Speakers, change),
                 [target, change] => (
@@ -377,10 +371,10 @@ fn run_client(cmd: Cmd) -> Result<()> {
             let desk = desk_of(&mut c, &device)?;
             apply(&mut c, device, cli::volume(&desk, t, change)?)?;
         }
-        Cmd::Cut { action } => switch(action, "cut")?,
-        Cmd::Dim { action } => switch(action, "dim")?,
-        Cmd::Alt { action } => switch(action, "alt")?,
-        Cmd::Preset { action, name, yes, device } => {
+        Cmd::Cut { action } => switch(action, "cut", device)?,
+        Cmd::Dim { action } => switch(action, "dim", device)?,
+        Cmd::Alt { action } => switch(action, "alt", device)?,
+        Cmd::Preset { action, name, yes } => {
             let mut c = connect(false)?;
             let need = || name.clone().ok_or_else(|| anyhow!("name the preset"));
             match action {
@@ -405,12 +399,12 @@ fn run_client(cmd: Cmd) -> Result<()> {
                 }
             }
         }
-        Cmd::Undo => drop(connect(false)?.request(Req::Undo { device: None })?),
-        Cmd::Redo => drop(connect(false)?.request(Req::Redo { device: None })?),
-        Cmd::Restore => drop(connect(false)?.request(Req::Restore { device: None })?),
-        Cmd::Reset => drop(connect(false)?.request(Req::Reset { device: None })?),
-        Cmd::Firmware { action, version, file, untested, yes, device } => firmware(action, version, file, untested, yes, device)?,
-        Cmd::Accept => drop(connect(false)?.request(Req::Accept { device: None })?),
+        Cmd::Undo => drop(connect(false)?.request(Req::Undo { device })?),
+        Cmd::Redo => drop(connect(false)?.request(Req::Redo { device })?),
+        Cmd::Restore => drop(connect(false)?.request(Req::Restore { device })?),
+        Cmd::Reset => drop(connect(false)?.request(Req::Reset { device })?),
+        Cmd::Firmware { action, version, file, untested, yes } => firmware(action, version, file, untested, yes, device)?,
+        Cmd::Accept => drop(connect(false)?.request(Req::Accept { device })?),
         Cmd::Quit => match Client::connect(&audient_desk::runtime::socket_path(), Encoding::Binary) {
             Ok(mut c) => drop(c.request(Req::Quit)?),
             Err(_) => println!("the driver is not running"),
@@ -418,7 +412,11 @@ fn run_client(cmd: Cmd) -> Result<()> {
         Cmd::Setup { speakers, second_speakers, headphones, mics, hear } => {
             let mut c = connect(false)?;
             let s = status(&mut c)?;
-            let d = s.devices.first().ok_or_else(|| anyhow!("no interface connected"))?;
+            let d = match &device {
+                Some(id) => s.devices.iter().find(|d| &d.id == id).ok_or_else(|| anyhow!("unknown interface {id}"))?,
+                None if s.devices.len() > 1 => bail!("more than one interface; name one with --device"),
+                None => s.devices.first().ok_or_else(|| anyhow!("no interface connected"))?,
+            };
             let p = profile::by_model(&d.model).ok_or_else(|| anyhow!("unknown model {}", d.model))?;
             let mics = mics
                 .iter()
@@ -444,16 +442,16 @@ fn run_client(cmd: Cmd) -> Result<()> {
     Ok(())
 }
 
-fn switch(action: Switch, what: &str) -> Result<()> {
+fn switch(action: Switch, what: &str, device: Option<String>) -> Result<()> {
     use audient_desk::desk::ops::Op;
     let mut c = connect(false)?;
     let op = match (action, what) {
-        (Switch::Toggle, _) => cli::toggle(&desk_of(&mut c, &None)?, what)?,
+        (Switch::Toggle, _) => cli::toggle(&desk_of(&mut c, &device)?, what)?,
         (a, "cut") => Op::Cut { on: matches!(a, Switch::On) },
         (a, "dim") => Op::Dim { on: matches!(a, Switch::On) },
         (a, _) => Op::Alt { on: matches!(a, Switch::On) },
     };
-    apply(&mut c, None, op)
+    apply(&mut c, device, op)
 }
 
 fn udev_install(print: bool) -> Result<()> {
@@ -532,6 +530,11 @@ mod tests {
         for args in [&["volume", "-1"][..], &["volume", "phones", "-30dB"], &["volume", "speakers", "+2"]] {
             let cli = Cli::try_parse_from(std::iter::once("audient-desk").chain(args.iter().copied())).unwrap();
             assert!(matches!(cli.cmd, Cmd::Volume { .. }), "{args:?}");
+        }
+        // --device goes before or after any command.
+        for args in [&["cut", "toggle", "--device", "port-9-12"][..], &["--device", "port-9-12", "undo"]] {
+            let cli = Cli::try_parse_from(std::iter::once("audient-desk").chain(args.iter().copied())).unwrap();
+            assert_eq!(cli.device.as_deref(), Some("port-9-12"), "{args:?}");
         }
     }
 }

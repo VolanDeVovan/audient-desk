@@ -157,9 +157,10 @@ fn power_loss_is_noticed_and_the_state_written_again() {
     wait(|| phones_on_a(&rig.card));
     c.request(Req::Apply { device: None, op: Op::PhonesLevel { db: -20.0 } }).unwrap();
     std::thread::sleep(Duration::from_millis(300));
-    let sent_before = rig.card.received().len();
-    // Losing power without a new USB address: only the pattern tells.
+    // Losing power without a new USB address: only the pattern tells. The
+    // simulated card starts a new request log then.
     rig.card.lose_power_keep_address();
+    let sent_before = 0;
     assert!(!phones_on_a(&rig.card));
     wait(|| phones_on_a(&rig.card) && mic1_in_a(&rig.card));
     // The rewrite leaves both volumes where the power-on put them.
@@ -436,4 +437,115 @@ fn a_card_left_in_update_mode_is_reported_and_restarted() {
     wait_long(|| job_done(&mut c).is_some());
     assert_eq!(job_done(&mut c), Some(Ok("1.1.2".into())));
     wait_long(|| !status(&mut c).devices.is_empty());
+}
+
+#[test]
+fn a_card_that_hangs_in_an_update_gets_nothing_more_until_replugged() {
+    let card = SimCard::with_firmware(0x0112);
+    let rig = Rig::with_index("firmware-hang", card, firmware_index);
+    let mut c = rig.client(Encoding::Binary);
+    wait(|| !status(&mut c).devices.is_empty());
+    c.request(Req::FirmwareCheck { device: None }).unwrap();
+    rig.card.state().hang_in_dfu = true;
+    c.request(Req::FirmwareRevert { device: None }).unwrap();
+    wait_long(|| job_done(&mut c).is_some());
+    let job = status(&mut c).firmware.unwrap();
+    assert!(job.hung, "{job:?}");
+    let sent = rig.card.state().received.len();
+    // Closing the result forgets nothing.
+    c.request(Req::FirmwareDismiss).unwrap();
+    let s = status(&mut c);
+    assert!(s.problems.iter().any(|p| matches!(p, Problem::Stopped { .. })), "{:?}", s.problems);
+    assert!(c.request(Req::FirmwareRestart { device: None }).is_err());
+    assert!(c.request(Req::FirmwareRevert { device: None }).is_err());
+    c.request(Req::Rescan).unwrap();
+    assert_eq!(rig.card.state().received.len(), sent, "not one more request");
+}
+
+#[test]
+fn two_cards_are_told_apart() {
+    let a = SimCard::new();
+    let b = SimCard::new().on_bus(3);
+    let bus = SimBus::with(a.clone());
+    bus.cards.lock().unwrap().push(b.clone());
+    let dir = std::env::temp_dir().join(format!("audient-desk-daemon-{}-two", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let cfg = Config { socket: dir.join("sock"), store: Store::new(dir.join("config")), neighbours: false, firmware_index: None };
+    let h = spawn(cfg, Box::new(bus)).unwrap();
+    let mut c = Client::connect(&dir.join("sock"), Encoding::Binary).unwrap();
+    wait(|| status(&mut c).devices.len() == 2);
+    let ids: Vec<String> = status(&mut c).devices.iter().map(|d| d.id.clone()).collect();
+    assert_ne!(ids[0], ids[1], "two state files");
+    assert!(matches!(c.request(Req::Undo { device: None }), Err(ClientError::Daemon(DaemonError::Ambiguous))));
+    let p = profile::by_model("id14mk2").unwrap();
+    let conn = Connected { speakers: true, second_speakers: false, headphones: true, mics: vec![] };
+    let desk = firstrun::desk(&p, &conn, HearSelf::OwnMix);
+    for id in &ids {
+        c.request(Req::FirstRun { device: Some(id.clone()), desk: desk.clone() }).unwrap();
+    }
+    let second = ids.iter().find(|id| id.starts_with("port-")).cloned().unwrap_or_else(|| ids[1].clone());
+    c.request(Req::Apply { device: Some(second.clone()), op: Op::Mute { input: "mic2".into(), on: true } }).unwrap();
+    let s = status(&mut c);
+    let muted: Vec<bool> = s.devices.iter().map(|d| d.desk.inputs[1].mute).collect();
+    assert_eq!(muted.iter().filter(|m| **m).count(), 1, "only the named card: {muted:?}");
+    assert!(s.devices.iter().find(|d| d.id == second).unwrap().desk.inputs[1].mute);
+    drop(c);
+    h.stop().unwrap();
+    // Only the second card at the next start: it keeps its own state and
+    // does not take the first card's, which belongs to another port.
+    let cfg = Config { socket: dir.join("sock"), store: Store::new(dir.join("config")), neighbours: false, firmware_index: None };
+    let h = spawn(cfg, Box::new(SimBus::with(b.clone()))).unwrap();
+    let mut c = Client::connect(&dir.join("sock"), Encoding::Binary).unwrap();
+    wait(|| status(&mut c).devices.len() == 1);
+    let d = status(&mut c).devices.remove(0);
+    assert_eq!(d.id, second);
+    assert!(d.first_run_done && d.desk.inputs[1].mute);
+    h.stop().unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn reset_and_a_second_first_run_leave_mute_speakers_on() {
+    let rig = Rig::new("reset-cut", SimCard::new());
+    let mut c = rig.client(Encoding::Binary);
+    wait(|| !status(&mut c).devices.is_empty());
+    first_run(&mut c);
+    c.request(Req::Apply { device: None, op: Op::Cut { on: true } }).unwrap();
+    c.request(Req::Apply { device: None, op: Op::Dim { on: true } }).unwrap();
+    c.request(Req::Reset { device: None }).unwrap();
+    let m = status(&mut c).devices[0].desk.monitor.clone();
+    assert!(m.cut && m.dim, "Reset keeps the monitor section");
+    first_run(&mut c);
+    let d = status(&mut c).devices.remove(0);
+    assert!(d.desk.monitor.cut, "a second first run keeps it too");
+    assert_eq!(d.undo.as_deref(), Some("First run"), "and can be undone");
+}
+
+#[test]
+fn the_first_run_keeps_mute_speakers_pressed_on_the_panel() {
+    let rig = Rig::new("first-run-cut", SimCard::new());
+    let mut c = rig.client(Encoding::Binary);
+    wait(|| !status(&mut c).devices.is_empty());
+    rig.card.select_knob(crate::sim::KnobRole::Monitor);
+    rig.card.press_knob();
+    wait(|| status(&mut c).devices[0].desk.monitor.cut);
+    first_run(&mut c);
+    assert!(status(&mut c).devices[0].desk.monitor.cut);
+    wait(|| rig.card.state().received.len() > 50);
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(rig.card.state().monitor_flag(0x04), "the card stays muted");
+}
+
+#[test]
+fn the_first_run_keeps_mute_speakers_whose_flag_was_spent() {
+    // Muted by another program or before the daemon started: no flag.
+    let card = SimCard::new();
+    card.state().monitor[2] = 1;
+    let rig = Rig::new("first-run-spent", card);
+    let mut c = rig.client(Encoding::Binary);
+    wait(|| status(&mut c).devices.first().is_some_and(|d| d.desk.monitor.cut));
+    first_run(&mut c);
+    wait(|| rig.card.state().received.len() > 50);
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(rig.card.state().monitor_flag(0x04), "the card stays muted");
 }

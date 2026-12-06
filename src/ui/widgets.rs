@@ -53,6 +53,7 @@ pub struct Fader<Message> {
 
 #[derive(Default)]
 pub struct FaderState {
+    wheel: f32,
     dragging: Option<(f32, f32)>,
     focused: bool,
     mods: keyboard::Modifiers,
@@ -85,13 +86,30 @@ pub fn step_db(db: f32, up: bool, mods: keyboard::Modifiers, max: f32) -> f32 {
     if v < -89.95 { OFF_DB } else { v.min(max) }
 }
 
-fn wheel_dir(delta: &mouse::ScrollDelta) -> Option<bool> {
+/// Pixels of touchpad scroll that make one wheel step.
+const PIXELS_PER_STEP: f32 = 40.0;
+
+/// One wheel event as at most one step. A notch is a step; a touchpad
+/// sends many small pixel deltas, which `rest` collects into steps, so a
+/// swipe does not run a level from bottom to top.
+fn wheel_dir(delta: &mouse::ScrollDelta, rest: &mut f32) -> Option<bool> {
     // Shift turns the wheel horizontal on some systems.
-    let (x, y) = match delta {
-        mouse::ScrollDelta::Lines { x, y } | mouse::ScrollDelta::Pixels { x, y } => (*x, *y),
-    };
-    let v = if y != 0.0 { y } else { x };
-    (v != 0.0).then_some(v > 0.0)
+    let pick = |x: f32, y: f32| if y != 0.0 { y } else { x };
+    match delta {
+        mouse::ScrollDelta::Lines { x, y } => {
+            let v = pick(*x, *y);
+            (v != 0.0).then_some(v > 0.0)
+        }
+        mouse::ScrollDelta::Pixels { x, y } => {
+            *rest += pick(*x, *y);
+            if rest.abs() < PIXELS_PER_STEP {
+                return None;
+            }
+            let up = *rest > 0.0;
+            *rest -= PIXELS_PER_STEP.copysign(*rest);
+            Some(up)
+        }
+    }
 }
 
 impl<Message> Fader<Message> {
@@ -152,7 +170,7 @@ impl<Message: Clone> canvas::Program<Message> for Fader<Message> {
             }
             Event::Mouse(mouse::Event::WheelScrolled { delta }) if !self.meter_only => {
                 cursor.position_in(bounds)?;
-                let up = wheel_dir(delta)?;
+                let up = wheel_dir(delta, &mut state.wheel)?;
                 set(step_db(self.db, up, state.mods, self.max))
             }
             Event::Keyboard(keyboard::Event::KeyPressed { key: keyboard::Key::Named(k), modifiers, .. }) if state.focused => {
@@ -255,6 +273,7 @@ pub struct Knob<Message> {
 #[derive(Default)]
 pub struct KnobState {
     dragging: Option<(f32, f32)>,
+    wheel: f32,
 }
 
 const KNOB_MIN: f32 = -60.0;
@@ -285,12 +304,13 @@ impl<Message: Clone> canvas::Program<Message> for Knob<Message> {
             }
             Event::Mouse(mouse::Event::WheelScrolled { delta }) => {
                 cursor.position_in(bounds)?;
-                let dy = match delta {
-                    mouse::ScrollDelta::Lines { y, .. } => *y,
-                    mouse::ScrollDelta::Pixels { y, .. } => *y / 20.0,
-                };
+                let up = wheel_dir(delta, &mut state.wheel)?;
+                // Below the knob's range a step down would raise the level.
+                if !up && self.db <= KNOB_MIN {
+                    return None;
+                }
                 let base = if self.db <= OFF_DB { KNOB_MIN } else { self.db };
-                let db = (base + dy.signum()).clamp(KNOB_MIN, 0.0);
+                let db = (base + if up { 1.0 } else { -1.0 }).clamp(KNOB_MIN, 0.0);
                 Some(Action::publish((self.on_change)(db)).and_capture())
             }
             _ => None,
@@ -377,6 +397,7 @@ pub struct DragValue<'a, Message> {
 
 #[derive(Default)]
 pub struct DragState {
+    wheel: f32,
     dragging: Option<(f32, f32)>,
     mods: keyboard::Modifiers,
     last_press: Option<Instant>,
@@ -443,7 +464,7 @@ impl<Message: Clone> canvas::Program<Message> for DragValue<'_, Message> {
             }
             Event::Mouse(mouse::Event::WheelScrolled { delta }) => {
                 cursor.position_in(bounds)?;
-                let up = wheel_dir(delta)?;
+                let up = wheel_dir(delta, &mut state.wheel)?;
                 let v = match self.kind {
                     Value::Level { max } => step_db(self.value, up, state.mods, max),
                     Value::Pan => {

@@ -197,7 +197,7 @@ pub fn parse_pan(s: &str) -> Option<f32> {
     (0.0..=100.0).contains(&v).then_some(sign * v / 100.0)
 }
 
-fn level(db: f32, max: f32) -> f32 {
+pub(crate) fn level(db: f32, max: f32) -> f32 {
     if db.is_nan() || db <= OFF_DB { OFF_DB } else { db.min(max) }
 }
 
@@ -389,6 +389,21 @@ fn apply_inner(p: &Profile, d: &mut Desk, op: &Op) -> Result<(), OpError> {
         Op::Visible { output, on } => {
             d.outputs.iter_mut().find(|o| &o.key == output).ok_or_else(|| unknown("output", output))?.visible = *on;
         }
+    }
+    Ok(())
+}
+
+/// Every name of a desk that came whole from a client (the first run):
+/// the same rule as a rename, since names reach the PipeWire config.
+pub fn clean_names(d: &mut Desk) -> Result<(), OpError> {
+    for n in d
+        .inputs
+        .iter_mut()
+        .map(|x| &mut x.name)
+        .chain(d.pairs.iter_mut().map(|x| &mut x.name))
+        .chain(d.mixes.iter_mut().map(|x| &mut x.name))
+    {
+        *n = clean_name(n)?;
     }
     Ok(())
 }

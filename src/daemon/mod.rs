@@ -215,6 +215,11 @@ struct Session {
     writes_pending: u32,
     /// The last power check found the power-on pattern and rewrote.
     power_rewritten: bool,
+    /// A reading was dropped as stale: read again when the writes are out.
+    /// The panel flags it held, whose registers are read only on a flag.
+    reread_due: Option<Vec<Flag>>,
+    /// Panel flags whose reading has not come in yet.
+    panel_flags: Vec<Flag>,
     standing: crate::access::Standing,
 }
 
@@ -241,6 +246,8 @@ struct Hub {
     pipewire: Option<pipewire::PipeWire>,
     graph: Option<crate::pwnodes::Graph>,
     fw: firmware::State,
+    /// Clients whose event queue overflowed; dropped after the message.
+    lagging: std::cell::RefCell<BTreeSet<u64>>,
 }
 
 impl Hub {
@@ -264,6 +271,7 @@ impl Hub {
             graph: None,
             holders: BTreeMap::new(),
             fw: firmware::State::default(),
+            lagging: Default::default(),
         }
     }
 
@@ -290,6 +298,11 @@ impl Hub {
                 }
                 Ok(Msg::Client(id, m)) => {
                     if matches!(m.req, Req::Quit) {
+                        // Quitting mid-write would cut the image short.
+                        if self.fw.running() {
+                            self.reply(id, m.id, Err(DaemonError::FirmwareBusy));
+                            continue;
+                        }
                         self.reply(id, m.id, Ok(Reply::Done));
                         break;
                     }
@@ -321,11 +334,27 @@ impl Hub {
                 }
                 Err(RecvTimeoutError::Timeout) => {}
             }
+            self.drop_lagging();
         }
         self.save();
         for s in self.sessions.values() {
             if let Some(c) = &s.cmd {
                 let _ = c.send(Cmd::Stop);
+            }
+        }
+        // A stop (SIGTERM) during an update waits for it: a cut write
+        // leaves the card in update mode.
+        if let Some(h) = self.fw.thread.take() {
+            if self.fw.running() {
+                tracing::info!("waiting for the firmware update to finish");
+            }
+            let _ = h.join();
+            // Its result, so that a hang leaves the halt marker for the
+            // next daemon.
+            while let Ok(m) = rx.try_recv() {
+                if let Msg::Firmware(p) = m {
+                    self.firmware_finished_at_exit(p);
+                }
             }
         }
         let _ = std::fs::remove_file(&self.cfg.socket);
@@ -373,6 +402,9 @@ impl Hub {
             // is not touched until it is replugged.
             if self.fw.owns(info) {
                 changed |= self.close(&inst).is_some();
+                if self.fw.hung == Some((info.vendor, info.product)) {
+                    problems.push(Problem::Stopped { device: inst });
+                }
                 continue;
             }
             if crate::firmware::dfu::is_dfu_mode(info) {
@@ -475,24 +507,34 @@ impl Hub {
 
     fn open(&mut self, info: CardInfo, p: Arc<Profile>) -> Result<Session, OpenError> {
         let (standing, policy) = access::decide(Some(&p), &info);
-        // A card without a serial number is "default"; a second one is
-        // told apart by its USB port, so the two never share a state file.
+        // A card without a serial number is "default" when it sits in the
+        // port that file was written for (or the file names none); any
+        // other is known by its port, which a replug into the same socket
+        // keeps. Two cards never share a state file.
+        let port = info.port.clone();
         let id = info.serial.clone().filter(|s| !s.is_empty()).unwrap_or_else(|| {
-            if self.sessions.values().any(|s| s.id == "default") { format!("port-{}", info.instance()) } else { "default".into() }
+            let taken = self.sessions.values().any(|s| s.id == "default");
+            let owner = self.cfg.store.device_port(&p, "default");
+            if !taken && owner.as_ref().is_none_or(|o| *o == port) { "default".into() } else { format!("port-{port}") }
         });
         let loaded = self.cfg.store.load_device(&p, &id);
         let broken_state = loaded.broken.as_ref().map(|b| {
             tracing::warn!("the saved state was unreadable and is kept as {}", b.display());
             b.display().to_string()
         });
-        let mut file = loaded.value.unwrap_or_else(|| DeviceFile {
+        let file = loaded.value.unwrap_or_else(|| DeviceFile {
             schema: SCHEMA,
             model: p.model().into(),
             first_run_done: false,
             preset: None,
             desk: Desk::factory(&p),
             first_run_desk: None,
+            port: None,
         });
+        let mut file = file;
+        if id == "default" {
+            file.port = Some(port);
+        }
         // The card does not report the headphone level, and it may have
         // been power-cycled since the file was written: the saved value is
         // no longer known to be on the card.
@@ -522,6 +564,8 @@ impl Hub {
             names_written: false,
             writes_pending: 0,
             power_rewritten: false,
+            reread_due: None,
+            panel_flags: Vec::new(),
             standing: standing.clone(),
         };
         s.preset = s.file.preset.as_ref().and_then(|n| find_preset(&self.cfg.store, &p, n));
@@ -542,6 +586,12 @@ impl Hub {
         let (cmd, worker) = Worker::spawn(link, move |r| {
             let _ = tx.send(Msg::Report(inst.clone(), r));
         });
+        // Before the first run nothing of ours is on the card: what Mute
+        // speakers, Quieter and the rest read is the panel's or the last
+        // program's, which the first run keeps (spec §8.8).
+        if policy == Policy::Full && !s.file.first_run_done {
+            let _ = cmd.send(Cmd::ReadPanel { flags: None, check_power: false });
+        }
         s.cmd = Some(cmd);
         s.worker = Some(worker);
         s.write_when_ready = policy == Policy::Full && s.file.first_run_done;
@@ -666,11 +716,25 @@ impl Hub {
         match r {
             Report::Wrote { refused, .. } => {
                 s.writes_pending = s.writes_pending.saturating_sub(1);
+                if s.writes_pending == 0
+                    && let Some(flags) = s.reread_due.take()
+                    && let Some(c) = &s.cmd
+                {
+                    let _ = c.send(Cmd::Reread);
+                    if !flags.is_empty() {
+                        // Skipped on the power-on pattern only if that
+                        // brings a rewrite; otherwise the press would be
+                        // lost with its spent flag.
+                        let check_power = s.changed_outside.is_none() && !s.power_rewritten;
+                        let _ = c.send(Cmd::ReadPanel { flags: Some(flags), check_power });
+                    }
+                }
                 for (r, why) in refused {
                     tracing::debug!("{inst}: not sent {r:?}: {why:?}");
                 }
             }
             Report::Panel(flag) => {
+                s.panel_flags.push(flag);
                 let what = panel_change(&mut s.file.desk, flag);
                 let id = s.id.clone();
                 self.dirty.insert(inst.to_string());
@@ -693,9 +757,17 @@ impl Hub {
                 }
                 let clock_moved = clock_status(&s.profile, &s.clock) != clock_before;
                 let before = s.file.desk.clone();
-                // Taken before a write still queued: the next read is current.
+                // Taken before a write still queued: read again once the
+                // writes are out, or a knob turn meanwhile would be lost.
+                let flags = std::mem::take(&mut s.panel_flags);
                 if s.writes_pending == 0 {
                     adopt(&s.profile, &mut s.file.desk, &readings, false);
+                } else {
+                    // The panel flags behind this reading will not come
+                    // again: their registers are read once the writes are
+                    // out (spec §6.3).
+                    let due = s.reread_due.get_or_insert_with(Vec::new);
+                    due.extend(flags);
                 }
                 if s.file.desk == before {
                     if clock_moved {
@@ -784,9 +856,26 @@ impl Hub {
     // ---- clients ----------------------------------------------------------
 
     fn event(&self, e: Event) {
-        for c in self.clients.values().filter(|c| c.subscribed) {
-            let _ = c.tx.try_send(ServerMsg::Event(e.clone()));
+        for (id, c) in self.clients.iter().filter(|(_, c)| c.subscribed) {
+            // A client that missed a change would act on a stale state:
+            // it is hung up on, and reconnects to a fresh one (spec §5.2).
+            if c.tx.try_send(ServerMsg::Event(e.clone())).is_err() {
+                self.lagging.borrow_mut().insert(*id);
+            }
         }
+    }
+
+    /// Hang up on the clients whose queue overflowed.
+    fn drop_lagging(&mut self) {
+        let lagging = std::mem::take(&mut *self.lagging.borrow_mut());
+        if lagging.is_empty() {
+            return;
+        }
+        for id in lagging {
+            tracing::warn!("client {id}: its queue is full; hanging up");
+            self.clients.remove(&id);
+        }
+        self.update_watch();
     }
 
     fn broadcast(&self) {
@@ -957,10 +1046,27 @@ impl Hub {
                     return Err(DaemonError::ReadOnly(reason.clone()));
                 }
                 desk.reconcile(&s.profile);
-                // The volume stays where the knob is (spec §8.8).
-                desk.monitor.level = s.file.desk.monitor.level;
-                desk.monitor.phones = s.file.desk.monitor.phones;
+                crate::desk::ops::clean_names(&mut desk).map_err(|e| DaemonError::Other(e.to_string()))?;
+                // The monitor section stays as the card has it: the volume
+                // where the knob is, Mute speakers or Quieter if pressed on
+                // the panel (spec §8.8).
+                desk.monitor = s.file.desk.monitor.clone();
                 s.file.first_run_desk = Some(desk.clone());
+                // Run again over a written card: a change like any other,
+                // in the safe write order, with the monitor section kept
+                // and an undo record (spec §6.2, §8.8).
+                // Also before the card's first write (waiting for its ALSA
+                // card): commit defers then, as for any change.
+                if s.file.first_run_done {
+                    let before = s.file.desk.clone();
+                    desk.monitor = before.monitor.clone();
+                    desk.guard_bypass_all(&s.profile, &before);
+                    s.file.desk = desk;
+                    s.history.record("First run".into(), before.clone(), s.file.desk.clone());
+                    self.commit(&inst, &before);
+                    self.broadcast();
+                    return Ok(Reply::Done);
+                }
                 s.file.desk = desk;
                 s.file.first_run_done = true;
                 self.cfg.store.save_device(&s.profile, &s.id, &s.file).map_err(|e| DaemonError::Other(e.to_string()))?;
@@ -999,13 +1105,11 @@ impl Hub {
                 let before = s.file.desk.clone();
                 let mut d = s.file.first_run_desk.clone().unwrap_or_else(|| Desk::factory(&s.profile));
                 d.reconcile(&s.profile);
-                // Volume belongs to the knob (spec §6.2).
-                let m = &before.monitor;
-                d.monitor.level = m.level;
-                d.monitor.level_origin = m.level_origin;
-                d.monitor.phones = m.phones;
-                d.monitor.phones_origin = m.phones_origin;
-                d.monitor.knob_last = m.knob_last.clone();
+                // Reset clears mixes, outputs and names; the monitor section
+                // (volume, Mute speakers, Quieter, headphone mute) stays as
+                // the user left it, so nothing gets louder (spec §8.5).
+                d.monitor = before.monitor.clone();
+                d.guard_bypass_all(&s.profile, &before);
                 s.file.desk = d;
                 s.file.preset = None;
                 s.preset = None;
@@ -1037,8 +1141,8 @@ impl Hub {
             }
             Req::FirmwareCheck { .. } => Ok(Reply::Done),
             Req::FirmwareUpdate { device, version, file, untested } => self.firmware_update(&device, version, file, untested),
-            Req::FirmwareRevert { device } => self.firmware_start(&device, ipc::FirmwareTask::Revert, None),
-            Req::FirmwareRestart { device } => self.firmware_start(&device, ipc::FirmwareTask::Restart, None),
+            Req::FirmwareRevert { device } => self.firmware_start(&device, ipc::FirmwareTask::Revert, None, None),
+            Req::FirmwareRestart { device } => self.firmware_start(&device, ipc::FirmwareTask::Restart, None, None),
             Req::FirmwareDismiss => {
                 if self.fw.job.as_ref().is_some_and(|j| !j.status.running) {
                     self.fw.job = None;

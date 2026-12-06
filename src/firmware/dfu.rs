@@ -100,6 +100,12 @@ impl DfuLink {
 
     fn answer(&mut self, setup: Setup) -> Result<Vec<u8>, UsbError> {
         let d = self.raw.control_in(setup)?;
+        // A short answer whose length is a multiple of 64 (none at all
+        // included) ends in a zero-length packet the control thread is
+        // parked on (protocol §3): the card is hung, as after a timeout.
+        if d.len() < usize::from(setup.length) && d.len() % 64 == 0 {
+            return Err(UsbError::Timeout);
+        }
         if d.len() != usize::from(setup.length) {
             return Err(UsbError::Other(format!("short DFU answer: {} of {} bytes", d.len(), setup.length)));
         }
@@ -246,7 +252,17 @@ impl Updater<'_> {
             reset_request(&mut link, Op::Enter)?;
         }
         let info = self.wait_for(true)?;
-        let mut link = self.open(&info)?;
+        // udev grants access a moment after the node appears: an open that
+        // is refused is tried again while the card may still enumerate.
+        // Opening sends the card nothing.
+        let start = Instant::now();
+        let mut link = loop {
+            match self.open(&info) {
+                Ok(l) => break l,
+                Err(DfuError::Open(_)) if start.elapsed() < ENUMERATE => std::thread::sleep(self.poll),
+                Err(e) => return Err(e),
+            }
+        };
         to_idle(&mut link)?;
         Ok(link)
     }
@@ -288,10 +304,12 @@ impl Updater<'_> {
 }
 
 /// A request after which the chip resets: the status stage may be lost
-/// with the device, which is no error.
+/// with the device, as a disconnect or a protocol error, which is no
+/// error. Whether the card restarted is then decided by looking for it on
+/// the bus, which sends it nothing; a timeout still means it hung.
 fn reset_request(link: &mut DfuLink, op: Op) -> Result<(), DfuError> {
     match link.send(op) {
-        Ok(_) | Err(UsbError::Disconnected) => Ok(()),
+        Ok(_) | Err(UsbError::Disconnected | UsbError::Fault) => Ok(()),
         Err(e) => Err(e.into()),
     }
 }
