@@ -6,6 +6,7 @@ pub mod daemon;
 pub mod descriptor;
 pub mod desk;
 pub mod device;
+pub mod firmware;
 pub mod ipc;
 pub mod lab;
 pub mod neighbours;

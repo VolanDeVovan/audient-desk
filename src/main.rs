@@ -99,6 +99,26 @@ enum Cmd {
     Restore,
     /// Changed outside audient-desk: take the change into the model.
     Accept,
+    /// Firmware of the interface: check, update, revert, restart.
+    Firmware {
+        action: FirmwareAction,
+        /// Install this version from the index rather than the newest
+        /// tested one.
+        #[arg(long)]
+        version: Option<String>,
+        /// Install from a file (`.img` or `.bin`).
+        #[arg(long)]
+        file: Option<std::path::PathBuf>,
+        /// Accept a version audient-desk has not tested (the mixer is then
+        /// read-only).
+        #[arg(long)]
+        untested: bool,
+        /// Go ahead; without it the command says what it would do.
+        #[arg(long)]
+        yes: bool,
+        #[arg(long)]
+        device: Option<String>,
+    },
     /// Stop the driver.
     Quit,
     /// Install the udev rule that lets the logged-in user open the interface.
@@ -132,6 +152,18 @@ enum PresetAction {
     Export,
     /// Add the preset in the file NAME.
     Import,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum FirmwareAction {
+    /// Ask the vendor's index for a newer version.
+    Check,
+    /// Install the newest tested version, `--version` or `--file`.
+    Update,
+    /// Delete the update and run the factory firmware.
+    Revert,
+    /// Restart an interface left in firmware update mode.
+    Restart,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -211,6 +243,59 @@ fn main() -> Result<()> {
 
 fn connect(json: bool) -> Result<Client> {
     Ok(daemon::connect(if json { Encoding::Json } else { Encoding::Binary })?)
+}
+
+fn firmware(
+    action: FirmwareAction,
+    version: Option<String>,
+    file: Option<std::path::PathBuf>,
+    untested: bool,
+    yes: bool,
+    device: Option<String>,
+) -> Result<()> {
+    let mut c = connect(false)?;
+    if action == FirmwareAction::Check {
+        let r = c.request(Req::FirmwareCheck { device })?;
+        let Reply::Firmware(f) = r else { bail!("unexpected reply {r:?}") };
+        print!("{}", cli::render_firmware(&f));
+        return Ok(());
+    }
+    if !yes {
+        println!(
+            "{}\nThe interface plays no sound while this runs; do not unplug it. Add --yes to go ahead.",
+            match action {
+                FirmwareAction::Update => "This writes new firmware to the interface.",
+                FirmwareAction::Revert => "This deletes the firmware update and runs the factory firmware, which may be older.",
+                _ => "This restarts the interface in its normal mode.",
+            }
+        );
+        return Ok(());
+    }
+    let Reply::Status(_) = c.request(Req::Subscribe { meters: false })? else { bail!("unexpected reply") };
+    let file = file.map(|f| std::path::absolute(&f).map(|p| p.display().to_string())).transpose()?;
+    c.request(match action {
+        FirmwareAction::Update => Req::FirmwareUpdate { device, version, file, untested },
+        FirmwareAction::Revert => Req::FirmwareRevert { device },
+        _ => Req::FirmwareRestart { device },
+    })?;
+    let mut last = String::new();
+    loop {
+        let Event::Status(s) = c.next_event()? else { continue };
+        let Some(job) = s.firmware else { continue };
+        if let Some(out) = &job.outcome {
+            match out {
+                Ok(v) => println!("Done: the interface runs firmware {v}."),
+                Err(e) => bail!("{e}"),
+            }
+            let _ = c.request(Req::FirmwareDismiss);
+            return Ok(());
+        }
+        let line = cli::render_stage(job.stage.as_ref());
+        if line != last {
+            println!("{line}");
+            last = line;
+        }
+    }
 }
 
 fn status(c: &mut Client) -> Result<Status> {
@@ -324,6 +409,7 @@ fn run_client(cmd: Cmd) -> Result<()> {
         Cmd::Redo => drop(connect(false)?.request(Req::Redo { device: None })?),
         Cmd::Restore => drop(connect(false)?.request(Req::Restore { device: None })?),
         Cmd::Reset => drop(connect(false)?.request(Req::Reset { device: None })?),
+        Cmd::Firmware { action, version, file, untested, yes, device } => firmware(action, version, file, untested, yes, device)?,
         Cmd::Accept => drop(connect(false)?.request(Req::Accept { device: None })?),
         Cmd::Quit => match Client::connect(&audient_desk::runtime::socket_path(), Encoding::Binary) {
             Ok(mut c) => drop(c.request(Req::Quit)?),

@@ -3,6 +3,7 @@
 //! socket.
 
 pub mod bus;
+mod firmware;
 mod pipewire;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -45,6 +46,9 @@ pub struct Config {
     pub store: Store,
     /// PipeWire, ALSA and the process scan; off in tests.
     pub neighbours: bool,
+    /// Where the firmware index comes from: a URL or a file. `None` never
+    /// looks.
+    pub firmware_index: Option<String>,
 }
 
 enum Msg {
@@ -54,6 +58,8 @@ enum Msg {
     Report(String, Report),
     Outside(String, String),
     Graph(crate::pwnodes::Graph),
+    Index(String, Result<Vec<crate::firmware::index::Release>, String>),
+    Firmware(firmware::Progress),
     Stop,
 }
 
@@ -182,6 +188,7 @@ struct Session {
     state: CardState,
     policy: Policy,
     cmd: Option<Sender<Cmd>>,
+    worker: Option<std::thread::JoinHandle<()>>,
     file: DeviceFile,
     history: History,
     /// What the card holds from our writes; `None` until the first write.
@@ -233,6 +240,7 @@ struct Hub {
     watching: bool,
     pipewire: Option<pipewire::PipeWire>,
     graph: Option<crate::pwnodes::Graph>,
+    fw: firmware::State,
 }
 
 impl Hub {
@@ -255,6 +263,7 @@ impl Hub {
             pipewire,
             graph: None,
             holders: BTreeMap::new(),
+            fw: firmware::State::default(),
         }
     }
 
@@ -287,10 +296,19 @@ impl Hub {
                     if matches!(m.req, Req::Rescan) {
                         self.scan();
                     }
+                    // The reply waits for the index to come in.
+                    if let Req::FirmwareCheck { device } = &m.req {
+                        if let Err(e) = self.firmware_check(device, id, m.id) {
+                            self.reply(id, m.id, Err(e));
+                        }
+                        continue;
+                    }
                     let result = self.handle(id, m.req);
                     self.reply(id, m.id, result);
                 }
                 Ok(Msg::Report(inst, r)) => self.report(&inst, r),
+                Ok(Msg::Index(slug, r)) => self.index_in(slug, r),
+                Ok(Msg::Firmware(p)) => self.firmware_progress(p),
                 Ok(Msg::Graph(g)) => {
                     self.graph = Some(g);
                     self.broadcast();
@@ -348,8 +366,24 @@ impl Hub {
         }
         let mut problems = Vec::new();
         let check_neighbours = self.bus.real() && self.cfg.neighbours;
+        let mut in_update_mode = Vec::new();
         for info in &found {
             let inst = info.instance();
+            // An update owns the card until it is done; a card it left hung
+            // is not touched until it is replugged.
+            if self.fw.owns(info) {
+                changed |= self.close(&inst).is_some();
+                continue;
+            }
+            if crate::firmware::dfu::is_dfu_mode(info) {
+                changed |= self.close(&inst).is_some();
+                problems.push(Problem::UpdateMode { device: inst });
+                in_update_mode.push(info.clone());
+                if let Some(p) = profile::for_usb(info.vendor, info.product) {
+                    self.fetch_index(&p, false);
+                }
+                continue;
+            }
             if let Some(s) = self.sessions.get_mut(&inst) {
                 // A writer that starts later, or a VM that takes the card,
                 // must stop us too (§6.2); /proc is scanned every few seconds.
@@ -393,6 +427,7 @@ impl Hub {
             match self.open(info.clone(), Arc::new(p)) {
                 Ok(s) => {
                     tracing::info!("{} connected: {:?}", inst, s.state);
+                    self.fetch_index(&s.profile, false);
                     if let (Some(pw), Some(card)) = (&self.pipewire, &s.profile.file.device.pipewire_card) {
                         pw.card(card);
                     }
@@ -407,6 +442,9 @@ impl Hub {
         if found.is_empty() {
             problems.push(Problem::NotFound);
         }
+        self.fw.in_update_mode = in_update_mode;
+        changed |= self.fw.forget_replugged(&found);
+        self.fetch_daily();
         if problems != self.problems {
             self.problems = problems;
             changed = true;
@@ -422,16 +460,17 @@ impl Hub {
     }
 
     /// Stop the worker, keep the state on disk and forget the session.
-    fn close(&mut self, inst: &str) {
-        if let Some(s) = self.sessions.remove(inst) {
-            if let Some(c) = &s.cmd {
-                let _ = c.send(Cmd::Stop);
-            }
-            if let Err(e) = self.cfg.store.save_device(&s.profile, &s.id, &s.file) {
-                tracing::error!("saving the state: {e}");
-            }
-            self.dirty.remove(inst);
+    /// Returns the worker's thread, to wait until it let go of the card.
+    fn close(&mut self, inst: &str) -> Option<std::thread::JoinHandle<()>> {
+        let mut s = self.sessions.remove(inst)?;
+        if let Some(c) = &s.cmd {
+            let _ = c.send(Cmd::Stop);
         }
+        if let Err(e) = self.cfg.store.save_device(&s.profile, &s.id, &s.file) {
+            tracing::error!("saving the state: {e}");
+        }
+        self.dirty.remove(inst);
+        s.worker.take()
     }
 
     fn open(&mut self, info: CardInfo, p: Arc<Profile>) -> Result<Session, OpenError> {
@@ -467,6 +506,7 @@ impl Hub {
             state: CardState::Ok,
             policy,
             cmd: None,
+            worker: None,
             file,
             history: History::default(),
             written: None,
@@ -499,10 +539,11 @@ impl Hub {
         }
         let tx = self.tx.clone();
         let inst = info.instance();
-        let (cmd, _) = Worker::spawn(link, move |r| {
+        let (cmd, worker) = Worker::spawn(link, move |r| {
             let _ = tx.send(Msg::Report(inst.clone(), r));
         });
         s.cmd = Some(cmd);
+        s.worker = Some(worker);
         s.write_when_ready = policy == Policy::Full && s.file.first_run_done;
         Ok(s)
     }
@@ -757,8 +798,13 @@ impl Hub {
     fn status(&self) -> Status {
         Status {
             version: env!("CARGO_PKG_VERSION").into(),
-            devices: self.sessions.values().map(|s| device_status(s, self.graph.as_ref(), self.pipewire.is_some())).collect(),
+            devices: self
+                .sessions
+                .values()
+                .map(|s| device_status(s, self.graph.as_ref(), self.pipewire.is_some(), self.firmware_status(&s.profile, s.info.bcd)))
+                .collect(),
             problems: self.problems.clone(),
+            firmware: self.fw.job.as_ref().map(|j| j.status.clone()),
         }
     }
 
@@ -989,6 +1035,17 @@ impl Hub {
                 self.broadcast();
                 Ok(Reply::Done)
             }
+            Req::FirmwareCheck { .. } => Ok(Reply::Done),
+            Req::FirmwareUpdate { device, version, file, untested } => self.firmware_update(&device, version, file, untested),
+            Req::FirmwareRevert { device } => self.firmware_start(&device, ipc::FirmwareTask::Revert, None),
+            Req::FirmwareRestart { device } => self.firmware_start(&device, ipc::FirmwareTask::Restart, None),
+            Req::FirmwareDismiss => {
+                if self.fw.job.as_ref().is_some_and(|j| !j.status.running) {
+                    self.fw.job = None;
+                    self.broadcast();
+                }
+                Ok(Reply::Done)
+            }
             Req::Quit => Ok(Reply::Done),
         }
     }
@@ -1008,7 +1065,7 @@ fn find_preset(store: &Store, p: &Profile, name: &str) -> Option<Preset> {
     preset::builtin(p, name).or_else(|| store.presets(p.model()).into_iter().find(|x| x.name == name))
 }
 
-fn device_status(s: &Session, graph: Option<&crate::pwnodes::Graph>, pipewire: bool) -> DeviceStatus {
+fn device_status(s: &Session, graph: Option<&crate::pwnodes::Graph>, pipewire: bool, firmware_update: ipc::FirmwareStatus) -> DeviceStatus {
     let preset_changed = s.preset.as_ref().is_some_and(|x| x.differs(&s.profile, &s.file.desk));
     DeviceStatus {
         id: s.id.clone(),
@@ -1029,6 +1086,7 @@ fn device_status(s: &Session, graph: Option<&crate::pwnodes::Graph>, pipewire: b
         pipewire: pipewire.then(|| pipewire_status(s, graph)),
         serial: s.info.serial.clone().filter(|x| !x.is_empty()),
         standing: s.standing.clone(),
+        firmware_update,
     }
 }
 
@@ -1176,13 +1234,22 @@ pub fn main() -> Result<()> {
             card.set_input_level(ch, db);
         }
         let store = Store::new(std::env::temp_dir().join(format!("audient-desk-sim-{}", rustix::process::getuid().as_raw())));
-        (None, Config { socket: crate::runtime::socket_path(), store, neighbours: false }, Box::new(bus::SimBus::with(card)))
+        (
+            None,
+            Config { socket: crate::runtime::socket_path(), store, neighbours: false, firmware_index: firmware::index_source() },
+            Box::new(bus::SimBus::with(card)),
+        )
     } else {
         let lock =
             crate::runtime::Lock::try_acquire()?.ok_or_else(|| anyhow::anyhow!("another audient-desk daemon or lab run is active"))?;
         (
             Some(lock),
-            Config { socket: crate::runtime::socket_path(), store: Store::default_location(), neighbours: true },
+            Config {
+                socket: crate::runtime::socket_path(),
+                store: Store::default_location(),
+                neighbours: true,
+                firmware_index: firmware::index_source(),
+            },
             Box::new(bus::UsbBus),
         )
     };

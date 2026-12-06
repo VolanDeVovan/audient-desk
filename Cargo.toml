@@ -11,6 +11,7 @@ anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 iced = { version = "0.14", features = ["canvas", "tokio", "advanced"] }
 ksni = { version = "0.3", features = ["blocking"] }
+md-5 = "0.10"
 nusb = "0.2"
 postcard = { version = "1", features = ["use-std"] }
 rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "tokio"] }
@@ -23,6 +24,7 @@ tokio = { version = "1", features = ["rt", "time"] }
 toml = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+ureq = "3"
 
 [profile.release]
 lto = "thin"

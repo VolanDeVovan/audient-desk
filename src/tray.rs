@@ -150,6 +150,18 @@ impl ksni::Tray for DeskTray {
                 .into(),
             MenuItem::Separator,
         ];
+        if let Some(u) = self.device.as_ref().and_then(|d| d.firmware_update.update.as_ref()) {
+            // The window's Device page has the changes and the Update button.
+            items.insert(
+                1,
+                StandardItem {
+                    label: format!("Firmware {} is available…", u.version),
+                    activate: Box::new(|t: &mut Self| t.send(Cmd::OpenMixer)),
+                    ..Default::default()
+                }
+                .into(),
+            );
+        }
         if let Some(d) = &self.device {
             let m = &d.desk.monitor;
             let (cut, dim) = (m.cut, m.dim);

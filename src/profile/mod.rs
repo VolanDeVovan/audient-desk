@@ -197,6 +197,9 @@ pub struct DeviceInfo {
     /// The card's name in PipeWire, without the `alsa_card.` prefix.
     #[serde(default)]
     pub pipewire_card: Option<String>,
+    /// The product's slug in the vendor's firmware index.
+    #[serde(default)]
+    pub update_slug: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize)]

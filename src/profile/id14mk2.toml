@@ -14,6 +14,7 @@ sample_rates = [44100, 48000, 88200, 96000]
 control_interface = 4
 verified = true
 pipewire_card = "usb-Audient_Audient_iD14-00"
+update_slug = "id14-mkii"
 
 [entities]
 input_fu = { id = 0x0b, kind = "feature", channels = 12 }

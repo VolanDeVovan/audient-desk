@@ -10,20 +10,32 @@ struct Rig {
     dir: PathBuf,
     card: SimCard,
     handle: Option<Handle>,
+    index: Option<String>,
 }
 
 impl Rig {
     fn new(name: &str, card: SimCard) -> Rig {
+        Rig::with_index(name, card, |_| None)
+    }
+
+    /// A rig whose daemon reads the firmware index `index(dir)` returns.
+    fn with_index(name: &str, card: SimCard, index: impl FnOnce(&std::path::Path) -> Option<String>) -> Rig {
         let dir = std::env::temp_dir().join(format!("audient-desk-daemon-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let mut r = Rig { dir, card, handle: None };
+        let index = index(&dir);
+        let mut r = Rig { dir, card, handle: None, index };
         r.start();
         r
     }
 
     fn start(&mut self) {
-        let cfg = Config { socket: self.dir.join("sock"), store: Store::new(self.dir.join("config")), neighbours: false };
+        let cfg = Config {
+            socket: self.dir.join("sock"),
+            store: Store::new(self.dir.join("config")),
+            neighbours: false,
+            firmware_index: self.index.clone(),
+        };
         self.handle = Some(spawn(cfg, Box::new(SimBus::with(self.card.clone()))).unwrap());
     }
 
@@ -338,4 +350,90 @@ fn a_headphone_level_after_a_knob_turn_is_sent_even_if_the_model_had_it() {
     wait(|| status(&mut c).devices[0].desk.monitor.phones_origin != crate::desk::Origin::App);
     c.request(Req::Apply { device: None, op: Op::PhonesLevel { db: -20.0 } }).unwrap();
     wait(|| (raw(&rig.card) + 20.0).abs() < 0.1);
+}
+
+/// An index with 1.1.2 (tested) and 1.1.3 (not), and their files.
+fn firmware_index(dir: &std::path::Path) -> Option<String> {
+    use crate::firmware::container::{sample_container, sample_payload};
+    use md5::Digest;
+    let mut rel = Vec::new();
+    for (v, n) in [("1.1.3", 3u8), ("1.1.2", 2u8)] {
+        let file = sample_container((0x2708, 0x0008), (1, 1, n), &sample_payload((1, 1, n), 3000 + usize::from(n)));
+        let path = dir.join(format!("fw-{v}.img"));
+        std::fs::write(&path, &file).unwrap();
+        let md5: String = md5::Md5::digest(&file).iter().map(|b| format!("{b:02x}")).collect();
+        rel.push((v, 0x0110 + u16::from(n), path.display().to_string(), md5));
+    }
+    let rel: Vec<(&str, u16, &str, &str)> = rel.iter().map(|(v, b, p, m)| (*v, *b, p.as_str(), m.as_str())).collect();
+    let index = dir.join("products.json");
+    std::fs::write(&index, crate::firmware::index::sample_index("id14-mkii", &rel)).unwrap();
+    Some(index.display().to_string())
+}
+
+fn job_done(c: &mut Client) -> Option<Result<String, String>> {
+    status(c).firmware.and_then(|j| j.outcome)
+}
+
+fn wait_long(mut f: impl FnMut() -> bool) {
+    let start = Instant::now();
+    while !f() {
+        assert!(start.elapsed() < Duration::from_secs(20), "timed out");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn firmware_is_offered_installed_and_reverted() {
+    let rig = Rig::with_index("firmware", SimCard::with_firmware(0x0110), firmware_index);
+    let mut c = rig.client(Encoding::Binary);
+    wait(|| !status(&mut c).devices.is_empty());
+    let Reply::Firmware(f) = c.request(Req::FirmwareCheck { device: None }).unwrap() else { panic!() };
+    assert_eq!(f.update.as_ref().map(|u| u.version.as_str()), Some("1.1.2"));
+    assert_eq!(f.untested.as_ref().map(|u| u.version.as_str()), Some("1.1.3"));
+    // A version audient-desk has not tested needs the user's yes.
+    let untested = c.request(Req::FirmwareUpdate { device: None, version: Some("1.1.3".into()), file: None, untested: false });
+    assert!(matches!(untested, Err(ClientError::Daemon(DaemonError::UntestedFirmware(v))) if v == "1.1.3"));
+
+    c.request(Req::FirmwareUpdate { device: None, version: None, file: None, untested: false }).unwrap();
+    wait_long(|| job_done(&mut c).is_some());
+    assert_eq!(job_done(&mut c), Some(Ok("1.1.2".into())));
+    wait_long(|| status(&mut c).devices.first().is_some_and(|d| d.firmware == "1.1.2"));
+    let d = status(&mut c).devices.remove(0);
+    assert_eq!(d.state, CardState::Ok, "the driver took the card back and nothing hung");
+    assert!(d.firmware_update.update.is_none());
+    assert!(rig.card.state().hung.is_none());
+
+    c.request(Req::FirmwareDismiss).unwrap();
+    c.request(Req::FirmwareRevert { device: None }).unwrap();
+    wait_long(|| job_done(&mut c).is_some());
+    assert_eq!(job_done(&mut c), Some(Ok("1.0.0".into())));
+}
+
+#[test]
+fn a_file_for_another_device_is_refused_before_the_card_is_touched() {
+    let rig = Rig::new("firmware-file", SimCard::with_firmware(0x0112));
+    let mut c = rig.client(Encoding::Binary);
+    wait(|| !status(&mut c).devices.is_empty());
+    let path = rig.dir.join("other.img");
+    let payload = crate::firmware::container::sample_payload((1, 0, 0), 500);
+    std::fs::write(&path, crate::firmware::container::sample_container((0x2708, 0x0009), (1, 0, 0), &payload)).unwrap();
+    let sent = rig.card.state().received.len();
+    let r = c.request(Req::FirmwareUpdate { device: None, version: None, file: Some(path.display().to_string()), untested: true });
+    assert!(matches!(r, Err(ClientError::Daemon(DaemonError::Other(e))) if e.contains("another device")));
+    assert!(status(&mut c).firmware.is_none());
+    assert!(rig.card.state().received[sent..].iter().all(|s| s.request_type != 0x21 || s.request < 0xf0));
+}
+
+#[test]
+fn a_card_left_in_update_mode_is_reported_and_restarted() {
+    let card = SimCard::with_firmware(0x0112);
+    crate::firmware::dfu::DfuLink::new(Box::new(card.transport()), 4).send(crate::firmware::dfu::Op::Enter).unwrap();
+    let rig = Rig::new("firmware-dfu", card);
+    let mut c = rig.client(Encoding::Binary);
+    wait(|| status(&mut c).problems.iter().any(|p| matches!(p, Problem::UpdateMode { .. })));
+    assert!(status(&mut c).devices.is_empty());
+    c.request(Req::FirmwareRestart { device: None }).unwrap();
+    wait_long(|| job_done(&mut c).is_some());
+    assert_eq!(job_done(&mut c), Some(Ok("1.1.2".into())));
+    wait_long(|| !status(&mut c).devices.is_empty());
 }

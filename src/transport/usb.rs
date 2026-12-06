@@ -93,6 +93,7 @@ fn iface_driver(dev: &Path, number: u8) -> Option<String> {
 /// The claimed DFU interface of a real card.
 pub struct UsbRaw {
     iface: nusb::Interface,
+    timeout: Duration,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -130,7 +131,13 @@ impl UsbRaw {
         // Plain claim, never detach: a kernel driver on it means someone
         // else uses the card.
         let iface = device.claim_interface(interface).wait().map_err(map_open)?;
-        Ok(Self { iface })
+        Ok(Self { iface, timeout: TIMEOUT })
+    }
+
+    /// DFU requests write flash and take longer than [`TIMEOUT`].
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
     }
 }
 
@@ -174,7 +181,7 @@ impl RawTransport for UsbRaw {
         self.iface
             .control_in(
                 ControlIn { control_type, recipient, request: setup.request, value: setup.value, index: setup.index, length: setup.length },
-                TIMEOUT,
+                self.timeout,
             )
             .wait()
             .map_err(map_err)
@@ -185,7 +192,7 @@ impl RawTransport for UsbRaw {
         self.iface
             .control_out(
                 ControlOut { control_type, recipient, request: setup.request, value: setup.value, index: setup.index, data },
-                TIMEOUT,
+                self.timeout,
             )
             .wait()
             .map_err(map_err)

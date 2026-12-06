@@ -114,6 +114,29 @@ pub enum Req {
         device: Option<String>,
         toml: String,
     },
+    /// Fetch the firmware index now; the reply comes when it is in.
+    FirmwareCheck {
+        device: Option<String>,
+    },
+    /// Install a release from the index (`version`, or the newest tested
+    /// one) or a file on disk.
+    FirmwareUpdate {
+        device: Option<String>,
+        version: Option<String>,
+        file: Option<String>,
+        /// The user accepted a version audient-desk has not tested.
+        untested: bool,
+    },
+    /// Delete the update image and run the factory one.
+    FirmwareRevert {
+        device: Option<String>,
+    },
+    /// Restart a card left in firmware update mode normally.
+    FirmwareRestart {
+        device: Option<String>,
+    },
+    /// Forget the finished job's outcome.
+    FirmwareDismiss,
     Quit,
 }
 
@@ -131,6 +154,7 @@ pub enum Reply {
     Status(Status),
     Presets(Vec<PresetInfo>),
     Text(String),
+    Firmware(FirmwareStatus),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, thiserror::Error)]
@@ -152,6 +176,10 @@ pub enum DaemonError {
     Unverified(String),
     #[error(transparent)]
     Op(#[from] OpError),
+    #[error("firmware {0} is not yet tested with audient-desk: the mixer stays read-only with it")]
+    UntestedFirmware(String),
+    #[error("a firmware update is running")]
+    FirmwareBusy,
     #[error("{0}")]
     Other(String),
 }
@@ -183,15 +211,68 @@ pub struct Status {
     pub devices: Vec<DeviceStatus>,
     /// Why no card is in use, one line each (spec §8.9).
     pub problems: Vec<Problem>,
+    /// The firmware update running or just finished.
+    #[serde(default)]
+    pub firmware: Option<FirmwareJob>,
+}
+
+/// What the firmware index offers a card (spec §6.5).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct FirmwareStatus {
+    /// The newest release audient-desk is tested with, if newer than the
+    /// running firmware.
+    pub update: Option<FirmwareOffer>,
+    /// A release newer still, not yet tested with audient-desk.
+    pub untested: Option<FirmwareOffer>,
+    /// The index was read at least once.
+    pub checked: bool,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FirmwareOffer {
+    pub version: String,
+    pub changelog: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FirmwareTask {
+    Update { version: Option<String> },
+    Revert,
+    Restart,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FirmwareJob {
+    /// The model's name, "iD14 MKII".
+    pub name: String,
+    pub task: FirmwareTask,
+    pub stage: Option<crate::firmware::dfu::Stage>,
+    pub running: bool,
+    /// The version running after it, or why it failed.
+    pub outcome: Option<Result<String, String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Problem {
     NotFound,
-    NoAccess { device: String },
-    UsedBy { device: String, process: String, pid: u32 },
-    InVirtualMachine { device: String },
+    NoAccess {
+        device: String,
+    },
+    UsedBy {
+        device: String,
+        process: String,
+        pid: u32,
+    },
+    InVirtualMachine {
+        device: String,
+    },
+    /// The card is in firmware update mode, with no audio.
+    UpdateMode {
+        device: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -224,6 +305,8 @@ pub struct DeviceStatus {
     /// The named PipeWire nodes; `None` where the daemon does not manage
     /// PipeWire (the simulator).
     pub pipewire: Option<PipeWireStatus>,
+    #[serde(default)]
+    pub firmware_update: FirmwareStatus,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

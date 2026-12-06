@@ -20,7 +20,7 @@ fn line<'a>(label: &'a str, value: impl Into<Element<'a, Message>>) -> Element<'
     row![text(label).size(13).color(DIM).width(LABEL_W), value.into()].spacing(10).align_y(Alignment::Center).into()
 }
 
-fn action(label: &str, msg: Option<Message>) -> button::Button<'_, Message> {
+pub(super) fn action(label: &str, msg: Option<Message>) -> button::Button<'_, Message> {
     button(text(label).size(13)).padding([4, 12]).on_press_maybe(msg).style(|_, st| button::Style {
         background: Some(Background::Color(match st {
             button::Status::Hovered | button::Status::Pressed => Color::from_rgb(0.22, 0.225, 0.24),
@@ -40,12 +40,7 @@ impl App {
     }
 
     fn interface<'a>(&'a self, p: &'a Profile, d: &'a DeviceStatus) -> Element<'a, Message> {
-        let tested = p.file.device.tested_firmware.contains(&d.firmware);
-        let fw = row![
-            text(d.firmware.clone()).size(13),
-            text(if tested { "tested" } else { "not tested with audient-desk" }).size(12).color(DIM)
-        ]
-        .spacing(8);
+        let fw = self.firmware_lines(p, d);
         let mut body = column![
             line("Model", text(p.file.device.name.clone()).size(13)),
             line("Serial number", text(d.serial.clone().unwrap_or_else(|| "not reported by the interface".into())).size(13)),

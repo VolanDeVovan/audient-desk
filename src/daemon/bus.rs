@@ -15,6 +15,8 @@ pub trait Bus: Send {
     /// A real bus: other programs, virtual machines and the kernel's ALSA
     /// card matter.
     fn real(&self) -> bool;
+    /// The bus as the firmware updater sees it.
+    fn firmware_port(&self) -> Box<dyn crate::firmware::dfu::Port>;
 }
 
 pub struct UsbBus;
@@ -41,6 +43,10 @@ impl Bus for UsbBus {
 
     fn real(&self) -> bool {
         true
+    }
+
+    fn firmware_port(&self) -> Box<dyn crate::firmware::dfu::Port> {
+        Box::new(crate::firmware::dfu::UsbPort)
     }
 }
 
@@ -71,5 +77,9 @@ impl Bus for SimBus {
 
     fn real(&self) -> bool {
         false
+    }
+
+    fn firmware_port(&self) -> Box<dyn crate::firmware::dfu::Port> {
+        Box::new(crate::firmware::dfu::SimPort(self.cards.clone()))
     }
 }

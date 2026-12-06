@@ -127,6 +127,37 @@ pub fn toggle(desk: &Desk, what: &str) -> Result<Op> {
     })
 }
 
+/// What the firmware index offers, for `firmware check`.
+pub fn render_firmware(f: &crate::ipc::FirmwareStatus) -> String {
+    let mut o = String::new();
+    if let Some(e) = &f.error {
+        o += &format!("Could not check: {e}\n");
+    }
+    match &f.update {
+        Some(u) => o += &format!("Firmware {} is available: {}\nInstall it with `audient-desk firmware update`.\n", u.version, u.changelog),
+        None if f.checked => o += "The firmware is up to date.\n",
+        None => {}
+    }
+    if let Some(u) = &f.untested {
+        o += &format!("Firmware {} is available, not yet tested with audient-desk: {}\n", u.version, u.changelog);
+    }
+    o
+}
+
+pub fn render_stage(s: Option<&crate::firmware::dfu::Stage>) -> String {
+    use crate::firmware::dfu::Stage;
+    match s {
+        None => "Starting".into(),
+        Some(Stage::Downloading) => "Downloading".into(),
+        Some(Stage::Entering) => "Switching the interface to update mode".into(),
+        // Tens of percent: a line per block would scroll the terminal away.
+        Some(Stage::Writing { done, total }) => format!("Writing {}%", done * 10 / (*total).max(1) * 10),
+        Some(Stage::Checking { done, total }) => format!("Checking {}%", done * 10 / (*total).max(1) * 10),
+        Some(Stage::Reverting) => "Deleting the update".into(),
+        Some(Stage::Restarting) => "Restarting the interface".into(),
+    }
+}
+
 pub fn render_status(s: &Status) -> String {
     let mut out = String::new();
     for p in &s.problems {
@@ -135,6 +166,9 @@ pub fn render_status(s: &Status) -> String {
             Problem::NoAccess { device } => format!("{device}: no access to the interface; run `audient-desk udev install`\n"),
             Problem::UsedBy { device, process, pid } => format!("{device}: interface is used by {process} (pid {pid})\n"),
             Problem::InVirtualMachine { device } => format!("{device}: interface is in a virtual machine\n"),
+            Problem::UpdateMode { device } => {
+                format!("{device}: interface is in firmware update mode; run `audient-desk firmware update` or `firmware restart`\n")
+            }
         };
     }
     for d in &s.devices {
@@ -151,6 +185,9 @@ fn render_device(d: &DeviceStatus) -> String {
         CardState::Halted { why } => o += &format!(" — stopped responding ({why}); replug its USB cable"),
     }
     o += "\n";
+    if let Some(u) = &d.firmware_update.update {
+        o += &format!("  firmware {} is available (you have {}): `audient-desk firmware update`\n", u.version, d.firmware);
+    }
     if !d.first_run_done {
         o += "  first run not done: open the mixer or run `audient-desk setup`\n";
     }

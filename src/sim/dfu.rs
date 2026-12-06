@@ -65,11 +65,7 @@ pub struct Dfu {
     pub blocks: u32,
 }
 
-/// Nibble-swapped `libflash` image tag (protocol §14).
-pub fn image_tag_ok(payload: &[u8]) -> bool {
-    let swap = |b: u8| b.rotate_left(4);
-    payload.len() >= 4 && u32::from_le_bytes([swap(payload[0]), swap(payload[1]), swap(payload[2]), swap(payload[3])]) == 0x00FF_51DE
-}
+pub use crate::firmware::container::image_tag_ok;
 
 /// The simulator reads the version of an image from a marker `SIMVER` and
 /// three bytes; images without it count as 1.1.2.

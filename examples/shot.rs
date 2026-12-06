@@ -1,6 +1,6 @@
 //! Render the mixer window to a PNG without a display: the daemon runs on
 //! a simulated card in-process.
-//! `cargo run --example shot -- out.png [mixer|matrix|inputs|device|presets|firstrun1..4]`.
+//! `cargo run --example shot -- out.png [mixer|matrix|inputs|device|presets|firmware|firstrun1..4]`.
 
 use std::time::Duration;
 
@@ -22,7 +22,12 @@ fn main() -> anyhow::Result<()> {
         card.set_input_level(ch, db);
     }
     let h = daemon::spawn(
-        Config { socket: dir.join("sock"), store: Store::new(dir.join("cfg")), neighbours: false },
+        Config {
+            socket: dir.join("sock"),
+            store: Store::new(dir.join("cfg")),
+            neighbours: false,
+            firmware_index: std::env::var("AUDIENT_DESK_FIRMWARE_INDEX").ok(),
+        },
         Box::new(SimBus::with(card)),
     )?;
     let mut c = loop {
@@ -58,9 +63,22 @@ fn main() -> anyhow::Result<()> {
         }
     }
     c.request(Req::PresetSave { device: None, name: "Streaming".into() })?;
+    if std::env::var("AUDIENT_DESK_FIRMWARE_INDEX").is_ok() {
+        c.request(Req::FirmwareCheck { device: None })?;
+    }
     let Reply::Presets(presets) = c.request(Req::Presets { device: None })? else { anyhow::bail!("no presets") };
     let mut w = Client::connect(&dir.join("sock"), Encoding::Binary)?;
-    let Reply::Status(status) = w.request(Req::Subscribe { meters: true })? else { anyhow::bail!("no status") };
+    let Reply::Status(mut status) = w.request(Req::Subscribe { meters: true })? else { anyhow::bail!("no status") };
+    // The sheet while an update writes.
+    if page == "firmware" {
+        status.firmware = Some(audient_desk::ipc::FirmwareJob {
+            name: "iD14 MKII".into(),
+            task: audient_desk::ipc::FirmwareTask::Update { version: Some("1.1.2".into()) },
+            stage: Some(audient_desk::firmware::dfu::Stage::Writing { done: 30000, total: 80640 }),
+            running: true,
+            outcome: None,
+        });
+    }
     let meters = loop {
         if let Event::Meters { meters, .. } = w.next_event()? {
             break meters;

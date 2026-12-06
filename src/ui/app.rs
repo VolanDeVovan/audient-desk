@@ -19,6 +19,7 @@ use crate::profile::{self, Profile};
 use crate::ui::driver;
 
 mod device;
+mod firmware;
 mod inputs;
 mod matrix;
 mod mixer;
@@ -116,6 +117,7 @@ pub enum Message {
     Wizard(WizardMsg),
     MetersOnly,
     GoUpdate,
+    Firmware(firmware::FwMsg),
     PresetSave,
     PresetRevert,
     SaveAsOpen(bool),
@@ -141,6 +143,9 @@ pub struct App {
     /// The preset waiting for confirmation, and the output it concerns.
     confirm_preset: Option<(String, String)>,
     confirm_reset: bool,
+    fw_confirm: Option<firmware::FwAction>,
+    /// A firmware check is on its way.
+    fw_checking: bool,
     pending_preset: Option<String>,
     wizard: Option<Wizard>,
     older: Option<String>,
@@ -191,6 +196,8 @@ impl App {
             save_as: String::new(),
             confirm_preset: None,
             confirm_reset: false,
+            fw_confirm: None,
+            fw_checking: false,
             pending_preset: None,
             wizard: None,
             older: None,
@@ -469,6 +476,7 @@ impl App {
             Message::CloseLog => self.log = None,
             Message::Wizard(m) => return self.wizard_update(m),
             Message::MetersOnly => self.meters_only = true,
+            Message::Firmware(m) => return self.firmware_update(m),
             Message::GoUpdate => {
                 self.meters_only = true;
                 self.tab = Tab::Device;
@@ -747,6 +755,28 @@ impl App {
             Some(Problem::UsedBy { process, pid, .. }) => {
                 action = button(text(format!("Quit {process}"))).on_press(Message::QuitProcess(*pid));
             }
+            Some(Problem::UpdateMode { .. }) => {
+                use firmware::{FwAction, FwMsg};
+                let ask = |a| Message::Firmware(FwMsg::Ask(a));
+                action = button(text("Restart normally")).on_press(ask(FwAction::Restart));
+                let more = iced::widget::row![
+                    button(text("Install firmware")).on_press(ask(FwAction::Update { version: None, untested: false })),
+                    button(text("Install from file…")).on_press(Message::Firmware(FwMsg::PickFile)),
+                    action,
+                ]
+                .spacing(8);
+                return center(
+                    column![
+                        text("Interface is in firmware update mode").size(20),
+                        text("It plays no sound until it restarts. Install the firmware again, or restart it with the firmware it has.")
+                            .color(DIM),
+                        more
+                    ]
+                    .spacing(12)
+                    .align_x(Alignment::Center),
+                )
+                .into();
+            }
             _ => {}
         }
         let (title, what) = match problems.first() {
@@ -761,6 +791,7 @@ impl App {
                 (format!("Interface is used by {process}"), format!("Quit {process} (pid {pid}); audient-desk takes over then."))
             }
             Some(Problem::InVirtualMachine { .. }) => ("Interface is in a virtual machine".into(), "Give it back to this computer.".into()),
+            Some(Problem::UpdateMode { .. }) => ("Interface is in firmware update mode".into(), String::new()),
         };
         center(column![text(title).size(20), text(what).color(DIM), action].spacing(12).align_x(Alignment::Center)).into()
     }
@@ -770,6 +801,9 @@ impl App {
             return Some(device::sheet_log(log));
         }
         if let Some(s) = self.older_sheet() {
+            return Some(s);
+        }
+        if let Some(s) = self.firmware_sheet() {
             return Some(s);
         }
         let d = self.device()?;
