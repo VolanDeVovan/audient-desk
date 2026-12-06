@@ -1,0 +1,188 @@
+//! The real card over usbfs (nusb). Requests go to the card's free DFU
+//! interface; the audio interfaces stay with snd-usb-audio (spec §6.1).
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use nusb::MaybeFuture;
+use nusb::transfer::{ControlIn, ControlOut, ControlType, Recipient, TransferError};
+
+use super::{RawTransport, UsbError};
+use crate::profile::AUDIENT_VENDOR;
+use crate::protocol::Setup;
+
+/// Requests from the safe list are answered at once (protocol §1).
+pub const TIMEOUT: Duration = Duration::from_millis(250);
+
+/// Interface class of the DFU interface; the only one we claim.
+pub const DFU_CLASS: u8 = 0xfe;
+
+/// A card as enumeration sees it, without opening it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CardInfo {
+    pub vendor: u16,
+    pub product: u16,
+    /// bcdDevice: the firmware version.
+    pub bcd: u16,
+    pub serial: Option<String>,
+    pub bus: u8,
+    pub address: u8,
+    pub sysfs: Option<PathBuf>,
+    /// Device and configuration descriptors as the kernel cached them.
+    pub descriptors: Vec<u8>,
+    pub interfaces: Vec<IfaceInfo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IfaceInfo {
+    pub number: u8,
+    pub class: u8,
+    pub driver: Option<String>,
+}
+
+impl CardInfo {
+    /// Stable within one plug-in of the card; a replug changes the address.
+    pub fn instance(&self) -> String {
+        format!("{:03}-{:03}", self.bus, self.address)
+    }
+
+    pub fn dfu_interface(&self) -> Option<u8> {
+        self.interfaces.iter().find(|i| i.class == DFU_CLASS).map(|i| i.number)
+    }
+
+    pub fn audio_driver(&self) -> Option<&str> {
+        self.interfaces.iter().find(|i| i.class == 1).and_then(|i| i.driver.as_deref())
+    }
+}
+
+/// List Audient cards. Reads sysfs only: nothing is sent to the cards.
+pub fn enumerate() -> Vec<CardInfo> {
+    let Ok(list) = nusb::list_devices().wait() else {
+        return Vec::new();
+    };
+    list.filter(|d| d.vendor_id() == AUDIENT_VENDOR).map(|d| card_info(&d)).collect()
+}
+
+fn card_info(d: &nusb::DeviceInfo) -> CardInfo {
+    let sysfs = d.sysfs_path().to_path_buf();
+    let descriptors = std::fs::read(sysfs.join("descriptors")).unwrap_or_default();
+    let interfaces = d
+        .interfaces()
+        .map(|i| IfaceInfo { number: i.interface_number(), class: i.class(), driver: iface_driver(&sysfs, i.interface_number()) })
+        .collect();
+    CardInfo {
+        vendor: d.vendor_id(),
+        product: d.product_id(),
+        bcd: d.device_version(),
+        serial: d.serial_number().map(str::to_string),
+        bus: d.busnum(),
+        address: d.device_address(),
+        sysfs: Some(sysfs),
+        descriptors,
+        interfaces,
+    }
+}
+
+fn iface_driver(dev: &Path, number: u8) -> Option<String> {
+    let name = dev.file_name()?.to_str()?;
+    let link = dev.join(format!("{name}:1.{number}")).join("driver");
+    let target = std::fs::read_link(link).ok()?;
+    Some(target.file_name()?.to_string_lossy().into_owned())
+}
+
+/// The claimed DFU interface of a real card.
+pub struct UsbRaw {
+    iface: nusb::Interface,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum OpenError {
+    #[error("the card is gone")]
+    Gone,
+    #[error("no access to the USB device")]
+    Access,
+    #[error("another program holds the interface")]
+    Busy,
+    #[error("interface {0} is not the DFU interface")]
+    NotDfu(u8),
+    #[error("{0}")]
+    Other(String),
+}
+
+impl UsbRaw {
+    pub fn open(info: &CardInfo, interface: u8) -> Result<Self, OpenError> {
+        // Claiming an audio interface would take it from snd-usb-audio and
+        // end the sound; only the driverless DFU interface is ours.
+        if info.dfu_interface() != Some(interface) {
+            return Err(OpenError::NotDfu(interface));
+        }
+        let dev = nusb::list_devices()
+            .wait()
+            .map_err(|e| OpenError::Other(e.to_string()))?
+            .find(|d| d.busnum() == info.bus && d.device_address() == info.address)
+            .ok_or(OpenError::Gone)?;
+        let device = dev.open().wait().map_err(map_open)?;
+        // Plain claim, never detach: a kernel driver on it means someone
+        // else uses the card.
+        let iface = device.claim_interface(interface).wait().map_err(map_open)?;
+        Ok(Self { iface })
+    }
+}
+
+fn map_open(e: nusb::Error) -> OpenError {
+    match e.kind() {
+        nusb::ErrorKind::PermissionDenied => OpenError::Access,
+        nusb::ErrorKind::Busy => OpenError::Busy,
+        nusb::ErrorKind::Disconnected | nusb::ErrorKind::NotFound => OpenError::Gone,
+        _ => OpenError::Other(e.to_string()),
+    }
+}
+
+fn map_err(e: TransferError) -> UsbError {
+    match e {
+        TransferError::Cancelled => UsbError::Timeout,
+        TransferError::Stall => UsbError::Stall,
+        TransferError::Disconnected => UsbError::Disconnected,
+        TransferError::Fault => UsbError::Fault,
+        other => UsbError::Other(other.to_string()),
+    }
+}
+
+fn parts(setup: &Setup) -> (ControlType, Recipient) {
+    let ty = match (setup.request_type >> 5) & 3 {
+        0 => ControlType::Standard,
+        1 => ControlType::Class,
+        _ => ControlType::Vendor,
+    };
+    let rcpt = match setup.request_type & 0x1f {
+        0 => Recipient::Device,
+        1 => Recipient::Interface,
+        2 => Recipient::Endpoint,
+        _ => Recipient::Other,
+    };
+    (ty, rcpt)
+}
+
+impl RawTransport for UsbRaw {
+    fn control_in(&mut self, setup: Setup) -> Result<Vec<u8>, UsbError> {
+        let (control_type, recipient) = parts(&setup);
+        self.iface
+            .control_in(
+                ControlIn { control_type, recipient, request: setup.request, value: setup.value, index: setup.index, length: setup.length },
+                TIMEOUT,
+            )
+            .wait()
+            .map_err(map_err)
+    }
+
+    fn control_out(&mut self, setup: Setup, data: &[u8]) -> Result<(), UsbError> {
+        let (control_type, recipient) = parts(&setup);
+        self.iface
+            .control_out(
+                ControlOut { control_type, recipient, request: setup.request, value: setup.value, index: setup.index, data },
+                TIMEOUT,
+            )
+            .wait()
+            .map_err(map_err)
+    }
+}

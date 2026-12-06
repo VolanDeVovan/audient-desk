@@ -1,0 +1,812 @@
+# Audient iD14 MKII. Every number comes from the protocol document; the
+# section named in `source` holds the evidence. `verified` is set only for
+# what was tested on the owner's card (protocol §13).
+
+schema = 1
+
+[device]
+model = "id14mk2"
+name = "iD14 MKII"
+app_name = "iD14-MkII"
+usb = { vendor = 0x2708, product = 0x0008 }
+tested_firmware = ["1.1.2"]
+sample_rates = [44100, 48000, 88200, 96000]
+control_interface = 4
+verified = true
+
+[entities]
+input_fu = { id = 0x0b, kind = "feature", channels = 12 }
+mixer = { id = 0x3c, kind = "mixer", inputs = 16, outputs = 6 }
+bus_fu = { id = 0x0c, kind = "feature", channels = 6 }
+output_fu = { id = 0x0a, kind = "feature", channels = 6 }
+optical_in = { id = 0x01, kind = "input_terminal", channels = 12 }
+out_routing = { id = 0x33, kind = "extension", channels = 6 }
+rec_routing = { id = 0x34, kind = "extension", channels = 12 }
+monitor = { id = 0x36, kind = "extension", channels = 6 }
+events = { id = 0x3e, kind = "extension", channels = 1 }
+clock_select = { id = 0x28, kind = "clock_selector" }
+
+[[clock_sources]]
+id = 0x29
+name = "Internal"
+[[clock_sources]]
+id = 0x2c
+name = "Optical 1"
+
+# Matrix rows, in order. Rows are also the input meter slots.
+[[inputs]]
+key = "mic1"
+label = "Mic 1"
+hw_name = "Mic/Line 1"
+kind = "analogue"
+row = 0
+source_code = 0x06
+pair = "mics"
+input_fu_cn = 1
+caps = { boost = true, polarity = true, pad = "none", phantom = "hardware", hpf = "none", di = false }
+
+[[inputs]]
+key = "mic2"
+label = "Mic 2"
+hw_name = "Mic/Line 2"
+kind = "analogue"
+row = 1
+source_code = 0x07
+pair = "mics"
+input_fu_cn = 2
+caps = { boost = true, polarity = true, pad = "none", phantom = "hardware", hpf = "none", di = false }
+
+[[inputs]]
+key = "digi1"
+label = "Digital 1"
+hw_name = "ADAT 1"
+kind = "digital"
+row = 2
+source_code = 0x08
+pair = "digi12"
+input_fu_cn = 3
+max_rate = 96000
+caps = { boost = false, polarity = true }
+
+[[inputs]]
+key = "digi2"
+label = "Digital 2"
+hw_name = "ADAT 2"
+kind = "digital"
+row = 3
+source_code = 0x09
+pair = "digi12"
+input_fu_cn = 4
+max_rate = 96000
+caps = { boost = false, polarity = true }
+
+[[inputs]]
+key = "digi3"
+label = "Digital 3"
+hw_name = "ADAT 3"
+kind = "digital"
+row = 4
+source_code = 0x0a
+pair = "digi34"
+input_fu_cn = 5
+max_rate = 96000
+caps = { boost = false, polarity = true }
+
+[[inputs]]
+key = "digi4"
+label = "Digital 4"
+hw_name = "ADAT 4"
+kind = "digital"
+row = 5
+source_code = 0x0b
+pair = "digi34"
+input_fu_cn = 6
+max_rate = 96000
+caps = { boost = false, polarity = true }
+
+[[inputs]]
+key = "digi5"
+label = "Digital 5"
+hw_name = "ADAT 5"
+kind = "digital"
+row = 6
+source_code = 0x0c
+pair = "digi56"
+input_fu_cn = 7
+max_rate = 48000
+caps = { boost = false, polarity = true }
+
+[[inputs]]
+key = "digi6"
+label = "Digital 6"
+hw_name = "ADAT 6"
+kind = "digital"
+row = 7
+source_code = 0x0d
+pair = "digi56"
+input_fu_cn = 8
+max_rate = 48000
+caps = { boost = false, polarity = true }
+
+[[inputs]]
+key = "digi7"
+label = "Digital 7"
+hw_name = "ADAT 7"
+kind = "digital"
+row = 8
+source_code = 0x0e
+pair = "digi78"
+input_fu_cn = 9
+max_rate = 48000
+caps = { boost = false, polarity = true }
+
+[[inputs]]
+key = "digi8"
+label = "Digital 8"
+hw_name = "ADAT 8"
+kind = "digital"
+row = 9
+source_code = 0x0f
+pair = "digi78"
+input_fu_cn = 10
+max_rate = 48000
+caps = { boost = false, polarity = true }
+
+[[inputs]]
+key = "computer1"
+label = "Computer 1"
+hw_name = "DAW 1"
+kind = "daw"
+row = 10
+source_code = 0x00
+pair = "computer12"
+usb_channel = 0
+
+[[inputs]]
+key = "computer2"
+label = "Computer 2"
+hw_name = "DAW 2"
+kind = "daw"
+row = 11
+source_code = 0x01
+pair = "computer12"
+usb_channel = 1
+
+[[inputs]]
+key = "computer3"
+label = "Computer 3"
+hw_name = "DAW 3"
+kind = "daw"
+row = 12
+source_code = 0x02
+pair = "computer34"
+usb_channel = 2
+
+[[inputs]]
+key = "computer4"
+label = "Computer 4"
+hw_name = "DAW 4"
+kind = "daw"
+row = 13
+source_code = 0x03
+pair = "computer34"
+usb_channel = 3
+
+[[inputs]]
+key = "computer5"
+label = "Computer 5"
+hw_name = "DAW 5"
+kind = "daw"
+row = 14
+source_code = 0x04
+pair = "computer56"
+usb_channel = 4
+
+[[inputs]]
+key = "computer6"
+label = "Computer 6"
+hw_name = "DAW 6"
+kind = "daw"
+row = 15
+source_code = 0x05
+pair = "computer56"
+usb_channel = 5
+
+# Pairs: which inputs a stereo link joins, and whether it starts linked.
+[[pairs]]
+key = "mics"
+label = "Mics"
+inputs = ["mic1", "mic2"]
+stereo = false
+[[pairs]]
+key = "digi12"
+label = "Digital 1–2"
+inputs = ["digi1", "digi2"]
+stereo = true
+[[pairs]]
+key = "digi34"
+label = "Digital 3–4"
+inputs = ["digi3", "digi4"]
+stereo = true
+[[pairs]]
+key = "digi56"
+label = "Digital 5–6"
+inputs = ["digi5", "digi6"]
+stereo = true
+[[pairs]]
+key = "digi78"
+label = "Digital 7–8"
+inputs = ["digi7", "digi8"]
+stereo = true
+[[pairs]]
+key = "computer12"
+label = "Computer 1–2"
+inputs = ["computer1", "computer2"]
+stereo = true
+[[pairs]]
+key = "computer34"
+label = "Computer 3–4"
+inputs = ["computer3", "computer4"]
+stereo = true
+[[pairs]]
+key = "computer56"
+label = "Computer 5–6"
+inputs = ["computer5", "computer6"]
+stereo = true
+
+# Mixer buses, in column order. Columns are also the bus meter slots.
+[[buses]]
+key = "main"
+label = "Main mix"
+hw_name = "Main"
+kind = "main"
+columns = [0, 1]
+master = { cn = [1, 2], audible = false }
+
+[[buses]]
+key = "a"
+label = "Mix A"
+hw_name = "Cue A"
+kind = "cue"
+columns = [2, 3]
+master = { cn = [3, 4], audible = true }
+
+[[buses]]
+key = "b"
+label = "Mix B"
+hw_name = "Cue B"
+kind = "cue"
+columns = [4, 5]
+master = { cn = [5, 6], audible = true }
+
+[[outputs]]
+key = "speakers"
+label = "Speakers"
+hw_name = "Line 1/2"
+kind = "line"
+routing_cn = [0, 1]
+level = "monitor"
+monitor_role = "main"
+
+[[outputs]]
+key = "alt"
+label = "Second speakers"
+hw_name = "Line 3/4"
+kind = "line"
+routing_cn = [2, 3]
+level = "monitor"
+monitor_role = "alt"
+
+[[outputs]]
+key = "phones"
+label = "Headphones"
+hw_name = "Phones"
+kind = "phones"
+routing_cn = [4, 5]
+level = "phones_fu"
+monitor_role = "none"
+phones_index = 0
+
+# Registers. `unit` names a role in [entities].
+[matrix]
+unit = "mixer"
+cs = 0x01
+enc = { db256 = { min = -128.0, max = 6.0 } }
+read = "shadow"
+source = "protocol §7; app code; firmware code"
+verified = { date = "2026-12-06", method = "loopback" }
+
+[bus_master]
+unit = "bus_fu"
+cs = 0x02
+enc = { db256 = { min = -128.0, max = 0.0 } }
+read = "shadow"
+source = "protocol §9; app code; firmware code"
+verified = { date = "2026-12-06", method = "loopback" }
+
+[routing.out_reg]
+unit = "out_routing"
+cs = 0x06
+enc = "u8"
+read = "shadow"
+source = "protocol §8; app code; firmware code"
+# Never written by our tests: the owner listens through it. BiD wrote it on
+# this card for two days and the owner heard the result (protocol §13); the
+# codes themselves are verified through 0x34, which has the same input pins.
+verified = { date = "2026-12-06", method = "listening" }
+
+[routing.rec_reg]
+unit = "rec_routing"
+cs = 0x06
+enc = "u8"
+read = "shadow"
+source = "protocol §8; firmware code"
+verified = { date = "2026-12-06", method = "loopback" }
+
+# Source codes on the input pins of XU 0x33 / 0x34 (protocol §8).
+[[routing.codes]]
+value = 0x00
+means = "computer1"
+source = "protocol §8"
+[[routing.codes]]
+value = 0x01
+means = "computer2"
+source = "protocol §8"
+[[routing.codes]]
+value = 0x02
+means = "computer3"
+source = "protocol §8"
+[[routing.codes]]
+value = 0x03
+means = "computer4"
+source = "protocol §8"
+[[routing.codes]]
+value = 0x04
+means = "computer5"
+source = "protocol §8"
+verified = { date = "2026-12-06", method = "loopback" }
+[[routing.codes]]
+value = 0x05
+means = "computer6"
+source = "protocol §8"
+[[routing.codes]]
+value = 0x06
+means = "mic1"
+source = "protocol §8"
+verified = { date = "2026-12-06", method = "loopback" }
+[[routing.codes]]
+value = 0x07
+means = "mic2"
+source = "protocol §8"
+[[routing.codes]]
+value = 0x08
+means = "digi1"
+source = "protocol §8"
+[[routing.codes]]
+value = 0x09
+means = "digi2"
+source = "protocol §8"
+[[routing.codes]]
+value = 0x0a
+means = "digi3"
+source = "protocol §8"
+[[routing.codes]]
+value = 0x0b
+means = "digi4"
+source = "protocol §8"
+[[routing.codes]]
+value = 0x0c
+means = "digi5"
+source = "protocol §8"
+[[routing.codes]]
+value = 0x0d
+means = "digi6"
+source = "protocol §8"
+[[routing.codes]]
+value = 0x0e
+means = "digi7"
+source = "protocol §8"
+[[routing.codes]]
+value = 0x0f
+means = "digi8"
+source = "protocol §8"
+[[routing.codes]]
+value = 0x10
+means = "spdif_l"
+source = "protocol §8 (inferred)"
+[[routing.codes]]
+value = 0x11
+means = "spdif_r"
+source = "protocol §8 (inferred)"
+[[routing.codes]]
+value = 0x12
+means = "main_l"
+source = "protocol §8"
+verified = { date = "2026-12-06", method = "loopback" }
+[[routing.codes]]
+value = 0x13
+means = "main_r"
+source = "protocol §8"
+verified = { date = "2026-12-06", method = "loopback" }
+[[routing.codes]]
+value = 0x14
+means = "a_l"
+source = "protocol §8"
+verified = { date = "2026-12-06", method = "loopback" }
+[[routing.codes]]
+value = 0x15
+means = "a_r"
+source = "protocol §8"
+verified = { date = "2026-12-06", method = "loopback" }
+[[routing.codes]]
+value = 0x16
+means = "b_l"
+source = "protocol §8"
+verified = { date = "2026-12-06", method = "loopback" }
+[[routing.codes]]
+value = 0x17
+means = "b_r"
+source = "protocol §8"
+verified = { date = "2026-12-06", method = "loopback" }
+[[routing.codes]]
+value = 0x18
+means = "main_mono"
+source = "protocol §8"
+verified = { date = "2026-12-06", method = "loopback" }
+[[routing.codes]]
+value = 0x19
+means = "a_mono"
+source = "protocol §8"
+verified = { date = "2026-12-06", method = "loopback" }
+[[routing.codes]]
+value = 0x1a
+means = "b_mono"
+source = "protocol §8"
+verified = { date = "2026-12-06", method = "loopback" }
+[[routing.codes]]
+value = 0x1b
+means = "speakers_l"
+source = "protocol §8"
+verified = { date = "2026-12-06", method = "loopback" }
+[[routing.codes]]
+value = 0x1c
+means = "speakers_r"
+source = "protocol §8"
+verified = { date = "2026-12-06", method = "loopback" }
+[[routing.codes]]
+value = 0x1d
+means = "alt_l"
+source = "protocol §8"
+verified = { date = "2026-12-06", method = "loopback" }
+[[routing.codes]]
+value = 0x1e
+means = "alt_r"
+source = "protocol §8"
+verified = { date = "2026-12-06", method = "loopback" }
+[[routing.codes]]
+value = 0x1f
+means = "phones_feed_l"
+source = "protocol §8"
+verified = { date = "2026-12-06", method = "loopback" }
+[[routing.codes]]
+value = 0x20
+means = "phones_feed_r"
+source = "protocol §8"
+verified = { date = "2026-12-06", method = "loopback" }
+[[routing.codes]]
+value = 0xff
+means = "none"
+source = "protocol §8; app"
+
+[routing.out]
+none = 0xff
+daw_thru = true
+main = { line = [0x1b, 0x1c], phones = [0x1f, 0x20] }
+alt = [0x1d, 0x1e]
+cue = { a = [0x14, 0x15], b = [0x16, 0x17] }
+mono_sum = { main = 0x18, a = 0x19, b = 0x1a }
+
+[routing.rec]
+none = 0xff
+main = [0x12, 0x13]
+cue = { a = [0x14, 0x15], b = [0x16, 0x17] }
+mono_sum = { main = 0x18, a = 0x19, b = 0x1a }
+loopback_cn = [10, 11]
+channels = 12
+
+[monitor]
+knob = "shared"
+buttons = []
+dim_depth_default = -15.0
+level = { unit = "monitor", cs = 0x12, cn = 0, enc = { db256 = { min = -128.0, max = 0.0 } }, read = "truth", source = "protocol §9", verified = { date = "2026-12-06", method = "loopback" } }
+cut = { unit = "monitor", cs = 0x04, cn = 0, enc = "bool8", read = "unknown", source = "protocol §9", verified = { date = "2026-12-06", method = "loopback" } }
+dim = { unit = "monitor", cs = 0x05, cn = 0, enc = "bool8", read = "unknown", source = "protocol §9", verified = { date = "2026-12-06", method = "loopback" } }
+dim_depth = { unit = "monitor", cs = 0x06, cn = 0, enc = { db256 = { min = -128.0, max = 0.0 } }, read = "truth", source = "protocol §9", verified = { date = "2026-12-06", method = "loopback" } }
+alt = { unit = "monitor", cs = 0x0c, cn = 0, enc = "bool8", read = "unknown", source = "protocol §9", verified = { date = "2026-12-06", method = "loopback" } }
+alt_trim = { unit = "monitor", cs = 0x17, cn = 1, enc = { db256 = { min = -12.0, max = 12.0 } }, read = "truth", source = "protocol §9", verified = { date = "2026-12-06", method = "loopback" } }
+mono = { unit = "monitor", cs = 0x00, cn = 0, enc = "bool8", read = "unknown", source = "protocol §9", verified = { date = "2026-12-06", method = "loopback" } }
+mono_mode = { unit = "monitor", cs = 0x01, cn = 0, enc = { u8 = { max = 2 } }, read = "unknown", source = "protocol §9", verified = { date = "2026-12-06", method = "loopback" } }
+polarity = { unit = "monitor", cs = 0x03, cn = 0, enc = "bool8", read = "unknown", source = "protocol §9" }
+talkback = { unit = "monitor", cs = 0x07, cn = 0, enc = "bool8", read = "unknown", source = "protocol §9" }
+talkback_src = { unit = "monitor", cs = 0x08, cn = 0, enc = "u8", read = "unknown", source = "protocol §9" }
+cue_solo = { unit = "monitor", cs = 0x15, cn = 0, enc = { u8 = { max = 2 } }, read = "unknown", source = "protocol §9" }
+phones_level = { unit = "output_fu", cs = 0x02, cn = 5, enc = { db256 = { min = -128.0, max = 0.0 } }, read = "shadow", source = "protocol §9; FU 0x0a CN 5 + 2k, the pair repeats on CN + 1", verified = { date = "2026-12-06", method = "loopback", note = "write accepted and read back; not checked by ear" } }
+phones_mute = { unit = "output_fu", cs = 0x01, cn = 5, enc = "bool8", read = "truth", source = "protocol §9", verified = { date = "2026-12-06", method = "loopback", note = "write accepted and read back; not checked by ear" } }
+
+[input_controls]
+polarity = { unit = "input_fu", cs = 0x0d, enc = "bool8", read = "shadow", source = "protocol §5; app code" }
+gain = { unit = "input_fu", cs = 0x0b, enc = { db256 = { min = -10.0, max = 10.0 } }, read = "shadow", source = "protocol §5; app code" }
+
+[optical]
+reg = { unit = "optical_in", cs = 0x00, cn = 0, enc = "bytes4", read = "truth", source = "protocol §6; app code" }
+adat = 0
+spdif = 1
+
+[function_keys]
+count = 1
+reg = { unit = "monitor", cs = 0x10, cn = 0, enc = "i16", read = "forbidden", source = "protocol §9; app code" }
+defaults = [-1]
+forbidden = []
+codes = { scroll = -1, mono = 0x00, mono_polarity = 0x03, dim = 0x05, talkback = 0x07, alt = 0x0c }
+
+[events]
+unit = "events"
+cs = 0x06
+len = 4
+source = "protocol §11"
+
+[meters]
+unit = "mixer"
+inputs = { block = 0, len = 32 }
+buses = { block = 1, len = 12 }
+in_clip = { block = 2, len = 16 }
+bus_clip = { block = 3, len = 6 }
+verified = { date = "2026-12-06", method = "loopback" }
+
+# Safe list: protocol §3, line for line, for the firmware versions below.
+[safe]
+firmware = ["1.1.2"]
+
+[[safe.get]]
+unit = 0x01
+cs = [0]
+cn = [0, 0]
+len = 4
+[[safe.get]]
+unit = 0x0a
+cs = [1]
+cn = [1, 6]
+len = 1
+[[safe.get]]
+unit = 0x0a
+cs = [2]
+cn = [1, 6]
+len = 2
+[[safe.get]]
+unit = 0x0b
+cs = [1, 0x0d]
+cn = [0, 12]
+len = 1
+[[safe.get]]
+unit = 0x0b
+cs = [2, 0x0b]
+cn = [0, 12]
+len = 2
+[[safe.get]]
+unit = 0x0c
+cs = [2]
+cn = [0, 6]
+len = 2
+[[safe.get]]
+unit = 0x28
+cs = [1]
+cn = [0, 0]
+len = 1
+[[safe.get]]
+unit = 0x29
+cs = [1]
+cn = [0, 0]
+len = 4
+[[safe.get]]
+unit = 0x2c
+cs = [1]
+cn = [0, 0]
+len = 4
+[[safe.get]]
+unit = 0x29
+cs = [2]
+cn = [0, 0]
+len = 1
+[[safe.get]]
+unit = 0x2c
+cs = [2]
+cn = [0, 0]
+len = 1
+[[safe.get]]
+unit = 0x32
+cs = [6]
+cn = [0, 15]
+len = 1
+[[safe.get]]
+unit = 0x33
+cs = [6]
+cn = [0, 5]
+len = 1
+[[safe.get]]
+unit = 0x34
+cs = [6]
+cn = [0, 11]
+len = 1
+[[safe.get]]
+unit = 0x36
+cs = [0, 1, 3, 4, 5, 7, 8, 0x0c, 0x15]
+cn = [0, 0]
+len = 1
+[[safe.get]]
+unit = 0x36
+cs = [6, 0x12]
+cn = [0, 0]
+len = 2
+[[safe.get]]
+unit = 0x36
+cs = [0x17]
+cn = [1, 1]
+len = 2
+[[safe.get]]
+unit = 0x3c
+cs = [1]
+cn = [0, 95]
+len = 2
+[[safe.get]]
+unit = 0x3e
+cs = [0]
+cn = [0, 0]
+len = 4
+[[safe.get]]
+unit = 0x3e
+cs = [1, 2]
+cn = [0, 0]
+len = 1
+[[safe.get]]
+unit = 0x3e
+cs = [6]
+cn = [0, 0]
+len = 4
+
+[[safe.get_mem]]
+unit = 0x3c
+block = 0
+len = 32
+[[safe.get_mem]]
+unit = 0x3c
+block = 1
+len = 12
+[[safe.get_mem]]
+unit = 0x3c
+block = 2
+len = 16
+[[safe.get_mem]]
+unit = 0x3c
+block = 3
+len = 6
+
+[[safe.set]]
+unit = 0x01
+cs = [0]
+cn = [0, 0]
+len = 4
+values = { bytes = [[0, 0, 0, 0], [1, 0, 0, 0]] }
+[[safe.set]]
+unit = 0x0a
+cs = [1]
+cn = [1, 6]
+len = 1
+values = { u8 = [0, 1] }
+[[safe.set]]
+unit = 0x0a
+cs = [2]
+cn = [1, 6]
+len = 2
+values = { db256 = [-128.0, 0.0] }
+[[safe.set]]
+unit = 0x0b
+cs = [1, 0x0d]
+cn = [1, 12]
+len = 1
+values = { u8 = [0, 1] }
+[[safe.set]]
+unit = 0x0b
+cs = [2]
+cn = [1, 12]
+len = 2
+values = { db256 = [-128.0, 0.0] }
+[[safe.set]]
+unit = 0x0b
+cs = [0x0b]
+cn = [1, 12]
+len = 2
+values = { i16 = [0, 2560, -2560] }
+[[safe.set]]
+unit = 0x0c
+cs = [2]
+cn = [1, 6]
+len = 2
+values = { db256 = [-128.0, 0.0] }
+[[safe.set]]
+unit = 0x28
+cs = [1]
+cn = [0, 0]
+len = 1
+values = { u8 = [1, 2] }
+[[safe.set]]
+unit = 0x29
+cs = [1]
+cn = [0, 0]
+len = 4
+values = { u32 = [44100, 48000, 88200, 96000] }
+[[safe.set]]
+unit = 0x32
+cs = [6]
+cn = [0, 15]
+len = 1
+values = { u8_range = [0, 0x18] }
+[[safe.set]]
+unit = 0x33
+cs = [6]
+cn = [0, 5]
+len = 1
+values = { codes = true }
+[[safe.set]]
+unit = 0x34
+cs = [6]
+cn = [0, 11]
+len = 1
+values = { codes = true }
+[[safe.set]]
+unit = 0x36
+cs = [0, 3, 4, 5, 7, 0x0c]
+cn = [0, 0]
+len = 1
+values = { u8 = [0, 1] }
+[[safe.set]]
+unit = 0x36
+cs = [1, 0x15]
+cn = [0, 0]
+len = 1
+values = { u8 = [0, 1, 2] }
+[[safe.set]]
+unit = 0x36
+cs = [8]
+cn = [0, 0]
+len = 1
+values = { u8 = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 0xff] }
+[[safe.set]]
+unit = 0x36
+cs = [6, 0x12]
+cn = [0, 0]
+len = 2
+values = { db256 = [-128.0, 0.0] }
+[[safe.set]]
+unit = 0x36
+cs = [0x10]
+cn = [0, 0]
+len = 2
+values = { i16 = [-1, 0, 3, 5, 7, 0x0c] }
+[[safe.set]]
+unit = 0x36
+cs = [0x17]
+cn = [1, 1]
+len = 2
+values = { db256 = [-12.0, 12.0] }
+[[safe.set]]
+unit = 0x3c
+cs = [1]
+cn = [0, 95]
+len = 2
+values = { db256 = [-128.0, 6.0] }
+[[safe.set]]
+unit = 0x3e
+cs = [1, 2]
+cn = [0, 0]
+len = 1
+values = { u8 = [0, 1, 2] }
