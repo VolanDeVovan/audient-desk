@@ -369,6 +369,7 @@ verified = { date = "2026-12-06", method = "loopback" }
 value = 0x05
 means = "computer6"
 source = "protocol §8"
+verified = { date = "2026-12-06", method = "loopback" }
 [[routing.codes]]
 value = 0x06
 means = "mic1"
@@ -496,10 +497,11 @@ verified = { date = "2026-12-06", method = "loopback" }
 [[routing.codes]]
 value = 0xff
 means = "none"
+# Loop 2026-12-06: not silence but a constant 0.25 (−12 dBFS DC) on the
+# record channel. The product never writes it.
 source = "protocol §8; app"
 
 [routing.out]
-none = 0xff
 daw_thru = true
 main = { line = [0x1b, 0x1c], phones = [0x1f, 0x20] }
 alt = [0x1d, 0x1e]
@@ -507,7 +509,6 @@ cue = { a = [0x14, 0x15], b = [0x16, 0x17] }
 mono_sum = { main = 0x18, a = 0x19, b = 0x1a }
 
 [routing.rec]
-none = 0xff
 main = [0x12, 0x13]
 cue = { a = [0x14, 0x15], b = [0x16, 0x17] }
 mono_sum = { main = 0x18, a = 0x19, b = 0x1a }
@@ -525,11 +526,11 @@ dim_depth = { unit = "monitor", cs = 0x06, cn = 0, enc = { db256 = { min = -128.
 alt = { unit = "monitor", cs = 0x0c, cn = 0, enc = "bool8", read = "unknown", source = "protocol §9", verified = { date = "2026-12-06", method = "loopback" } }
 alt_trim = { unit = "monitor", cs = 0x17, cn = 1, enc = { db256 = { min = -12.0, max = 12.0 } }, read = "truth", source = "protocol §9", verified = { date = "2026-12-06", method = "loopback" } }
 mono = { unit = "monitor", cs = 0x00, cn = 0, enc = "bool8", read = "unknown", source = "protocol §9", verified = { date = "2026-12-06", method = "loopback" } }
-mono_mode = { unit = "monitor", cs = 0x01, cn = 0, enc = { u8 = { max = 2 } }, read = "unknown", source = "protocol §9", verified = { date = "2026-12-06", method = "loopback" } }
+mono_mode = { unit = "monitor", cs = 0x01, cn = 0, enc = { u8 = { max = 2 } }, read = "truth", source = "protocol §9", verified = { date = "2026-12-06", method = "loopback" } }
 polarity = { unit = "monitor", cs = 0x03, cn = 0, enc = "bool8", read = "unknown", source = "protocol §9" }
 talkback = { unit = "monitor", cs = 0x07, cn = 0, enc = "bool8", read = "unknown", source = "protocol §9" }
 talkback_src = { unit = "monitor", cs = 0x08, cn = 0, enc = "u8", read = "unknown", source = "protocol §9" }
-cue_solo = { unit = "monitor", cs = 0x15, cn = 0, enc = { u8 = { max = 2 } }, read = "unknown", source = "protocol §9" }
+cue_solo = { unit = "monitor", cs = 0x15, cn = 0, enc = { u8 = { max = 2 } }, read = "truth", source = "protocol §9" }
 phones_level = { unit = "output_fu", cs = 0x02, cn = 5, enc = { db256 = { min = -128.0, max = 0.0 } }, read = "shadow", source = "protocol §9; FU 0x0a CN 5 + 2k, the pair repeats on CN + 1", verified = { date = "2026-12-06", method = "loopback", note = "write accepted and read back; not checked by ear" } }
 phones_mute = { unit = "output_fu", cs = 0x01, cn = 5, enc = "bool8", read = "truth", source = "protocol §9", verified = { date = "2026-12-06", method = "loopback", note = "write accepted and read back; not checked by ear" } }
 
@@ -725,7 +726,7 @@ unit = 0x0b
 cs = [0x0b]
 cn = [1, 12]
 len = 2
-values = { i16 = [0, 2560, -2560] }
+values = { i16 = [0, 2560] }
 [[safe.set]]
 unit = 0x0c
 cs = [2]
@@ -809,4 +810,4 @@ unit = 0x3e
 cs = [1, 2]
 cn = [0, 0]
 len = 1
-values = { u8 = [0, 1, 2] }
+values = { u8 = [1, 2] }

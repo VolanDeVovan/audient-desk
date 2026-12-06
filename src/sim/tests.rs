@@ -49,6 +49,9 @@ fn event_flags_are_destructive_collapsed_and_carry_no_value() {
     }
     assert_eq!(ev(&mut t), [0x17, 0, 0, 0x36]);
     assert_eq!(ev(&mut t), [0, 0, 0, 0xff]);
+    // The same value again: no flag, as on the card.
+    set(&mut t, Request::set(0x36, 0x17, 1, db_bytes(-3.0)));
+    assert_eq!(ev(&mut t), [0, 0, 0, 0xff]);
     // Phones knob: event with output index 4, value only by reading.
     card.select_knob(KnobRole::Phones);
     card.turn_knob(-10.0);

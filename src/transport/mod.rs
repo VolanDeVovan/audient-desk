@@ -93,14 +93,30 @@ pub struct Link {
 const HISTORY: usize = 64;
 
 impl Link {
-    pub fn new(raw: Box<dyn RawTransport>, profile: Arc<Profile>, policy: Policy, gate: WriteGate) -> Result<Self, Refusal> {
+    /// A link to a real card: only codes verified on hardware are written.
+    pub fn new(raw: Box<dyn RawTransport>, profile: Arc<Profile>, policy: Policy) -> Result<Self, Refusal> {
+        Self::build(raw, profile, policy, WriteGate::VerifiedOnly)
+    }
+
+    /// A link to the simulator, which takes every register of the profile.
+    /// The type keeps this gate away from real cards.
+    pub fn simulated(raw: crate::sim::SimTransport, profile: Arc<Profile>, policy: Policy) -> Result<Self, Refusal> {
+        Self::build(Box::new(raw), profile, policy, WriteGate::Simulated)
+    }
+
+    pub fn gate(&self) -> WriteGate {
+        self.gate
+    }
+
+    fn build(raw: Box<dyn RawTransport>, profile: Arc<Profile>, policy: Policy, gate: WriteGate) -> Result<Self, Refusal> {
         let interface = profile.interface().ok_or(Refusal::NothingAllowed)?;
         Ok(Self { raw, profile, policy, gate, interface, halted: None, halt_marker: None, history: VecDeque::new(), allow_once: None })
     }
 
     /// Persist a hang across restarts of the process: while the marker
-    /// exists, the link starts stopped. Replugging the card removes the
-    /// marker (spec §6.4), because the kernel gives it a new address.
+    /// exists, the link starts stopped. The marker is named after the bus
+    /// address of this plug-in of the card; markers of cards no longer on
+    /// the bus are removed by [`crate::runtime::clear_stale_halt_markers`].
     pub fn with_halt_marker(mut self, path: PathBuf) -> Self {
         if let Ok(text) = std::fs::read_to_string(&path) {
             self.halted = Some(text.trim().to_string());
@@ -125,8 +141,11 @@ impl Link {
         self.history.iter()
     }
 
-    /// Let exactly this request through once even if its code is not
-    /// verified. The safe list and value ranges still apply.
+    /// Let exactly the next request through even if its code is not
+    /// verified, when it is the same request. Only registers the profile
+    /// models qualify; clock, rate, optical mode and the other registers
+    /// in [`never_on_real_card`] never do. The safe list and value ranges
+    /// still apply.
     pub fn allow_unverified_once(&mut self, req: Request) {
         self.allow_once = Some(req);
     }
@@ -145,22 +164,24 @@ impl Link {
             return Err(Refusal::NothingAllowed);
         }
         self.profile.safe.check(req)?;
-        if req.dir == Dir::Set
-            && self.gate == WriteGate::VerifiedOnly
-            && self.allow_once.as_ref() != Some(req)
-            && !write_verified(&self.profile, req)
-        {
-            return Err(Refusal::NotVerified);
+        if req.dir == Dir::Set && self.gate == WriteGate::VerifiedOnly {
+            if never_on_real_card(req) {
+                return Err(Refusal::NotVerified);
+            }
+            let confirmed = self.allow_once.as_ref() == Some(req) && is_write_target(&self.profile, req);
+            if !confirmed && !write_verified(&self.profile, req) {
+                return Err(Refusal::NotVerified);
+            }
         }
         Ok(())
     }
 
     /// Send one request. A GET returns exactly `req.len` bytes.
     pub fn send(&mut self, req: &Request) -> Result<Vec<u8>, LinkError> {
-        self.check(req).map_err(LinkError::Refused)?;
-        if self.allow_once.as_ref() == Some(req) {
-            self.allow_once = None;
-        }
+        let checked = self.check(req);
+        // A confirmation covers the very next request only.
+        self.allow_once = None;
+        checked.map_err(LinkError::Refused)?;
         let setup = req.setup(self.interface);
         let result = match req.dir {
             Dir::Set => self.raw.control_out(setup, &req.data).map(|()| Vec::new()),
@@ -169,6 +190,10 @@ impl Link {
         self.record(req, &result);
         match result {
             Ok(data) if req.dir != Dir::Set && data.len() != usize::from(req.len) => {
+                // A request from the list is answered in full. A short or
+                // empty data stage is how the zero-length hang looks from
+                // the host (protocol §3, mechanism 2).
+                self.halt(format!("short answer ({} of {} bytes) to {req}", data.len(), req.len));
                 Err(LinkError::Short { want: req.len, got: data.len() })
             }
             Ok(data) => Ok(data),
@@ -192,13 +217,27 @@ impl Link {
     fn halt(&mut self, why: String) {
         tracing::error!("card stopped responding: {why}; all requests to it are off until it is replugged");
         if let Some(path) = &self.halt_marker {
-            if let Some(dir) = path.parent() {
-                let _ = std::fs::create_dir_all(dir);
+            let written = path.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| std::fs::write(path, &why));
+            if let Err(e) = written {
+                tracing::error!("could not record the stop in {}: {e}", path.display());
             }
-            let _ = std::fs::write(path, &why);
         }
         self.halted = Some(why);
     }
+}
+
+/// Clock source, sample rate, optical mode, the mixer input selector and
+/// the line-output and input volume shadows: the kernel and the panel own
+/// these, and the owner's rules forbid changing them on the real card.
+pub fn never_on_real_card(req: &Request) -> bool {
+    matches!(req.unit, 0x01 | 0x28 | 0x29 | 0x2c | 0x32)
+        || (req.unit == 0x3e && req.cs != 6)
+        || (req.unit == 0x0a && req.cn <= 4)
+        || (req.unit == 0x0b && matches!(req.cs, 1 | 2))
+}
+
+fn is_write_target(profile: &Profile, req: &Request) -> bool {
+    write_targets(profile).iter().any(|t| t.unit == req.unit && t.cs == req.cs && t.cns.contains(&req.cn))
 }
 
 /// Is this SET a register and value the profile marks as verified?
@@ -236,7 +275,7 @@ pub fn write_targets(profile: &Profile) -> Vec<WriteTarget> {
             out.push(WriteTarget { unit, cs: d.cs, cns, writable: writable(&d.verified), routing });
         }
     };
-    let cells = (f.inputs.len() * f.buses.len() * 2) as u8;
+    let cells = u8::try_from(f.inputs.len() * f.buses.len() * 2).unwrap_or(u8::MAX);
     push(&f.matrix, (0..cells).collect(), false);
     push(&f.bus_master, f.buses.iter().filter_map(|b| b.master.as_ref()).flat_map(|m| m.cn).collect(), false);
     push(&f.routing.out_reg, f.outputs.iter().flat_map(|o| o.channels().to_vec()).collect(), true);

@@ -1,0 +1,265 @@
+//! State, presets and settings on disk (spec §5.5). Every file carries a
+//! schema version, is written through a temporary file and `rename`, and an
+//! unreadable file is renamed to `.broken` and replaced by defaults.
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+
+use crate::desk::Desk;
+use crate::desk::preset::Preset;
+use crate::profile::Profile;
+
+pub const SCHEMA: u32 = 1;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DeviceFile {
+    pub schema: u32,
+    pub model: String,
+    /// The first run was finished in the window: the daemon may write.
+    pub first_run_done: bool,
+    /// The preset last loaded or saved, for the "changed" mark.
+    #[serde(default)]
+    pub preset: Option<String>,
+    pub desk: Desk,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Settings {
+    pub schema: u32,
+    #[serde(default = "yes")]
+    pub check_firmware: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings { schema: SCHEMA, check_firmware: true }
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum StoreError {
+    #[error("{path}: {source}")]
+    Io { path: PathBuf, source: std::io::Error },
+    #[error("{path} could not be read and was renamed to {broken}")]
+    Broken { path: PathBuf, broken: PathBuf },
+}
+
+/// The result of a load: the value and, if the file was broken, why.
+pub struct Loaded<T> {
+    pub value: Option<T>,
+    pub broken: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Store {
+    root: PathBuf,
+}
+
+impl Store {
+    pub fn new(root: PathBuf) -> Self {
+        Store { root }
+    }
+
+    pub fn default_location() -> Self {
+        Store::new(crate::runtime::config_dir())
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn device_path(&self, model: &str, id: &str) -> PathBuf {
+        self.root.join("devices").join(format!("{model}-{id}.toml"))
+    }
+
+    pub fn presets_dir(&self, model: &str) -> PathBuf {
+        self.root.join("presets").join(model)
+    }
+
+    pub fn preset_path(&self, model: &str, name: &str) -> PathBuf {
+        self.presets_dir(model).join(format!("{}.toml", file_stem(name)))
+    }
+
+    pub fn settings_path(&self) -> PathBuf {
+        self.root.join("settings.toml")
+    }
+
+    pub fn load_device(&self, p: &Profile, id: &str) -> Loaded<DeviceFile> {
+        let mut l: Loaded<DeviceFile> = load(&self.device_path(p.model(), id), |f: &DeviceFile| f.schema == SCHEMA && f.model == p.model());
+        if let Some(f) = &mut l.value {
+            f.desk.reconcile(p);
+        }
+        l
+    }
+
+    pub fn save_device(&self, p: &Profile, id: &str, f: &DeviceFile) -> Result<(), StoreError> {
+        save(&self.device_path(p.model(), id), f)
+    }
+
+    pub fn load_settings(&self) -> Loaded<Settings> {
+        load(&self.settings_path(), |s: &Settings| s.schema == SCHEMA)
+    }
+
+    pub fn save_settings(&self, s: &Settings) -> Result<(), StoreError> {
+        save(&self.settings_path(), s)
+    }
+
+    /// Saved presets of a model, by name.
+    pub fn presets(&self, model: &str) -> Vec<Preset> {
+        let Ok(dir) = std::fs::read_dir(self.presets_dir(model)) else { return vec![] };
+        let mut out: Vec<Preset> = dir
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().extension().is_some_and(|x| x == "toml"))
+            .filter_map(|e| load(&e.path(), |p: &Preset| p.schema == crate::desk::preset::SCHEMA && p.model == model).value)
+            .collect();
+        out.sort_by_key(|a| a.name.to_lowercase());
+        out
+    }
+
+    pub fn save_preset(&self, preset: &Preset) -> Result<(), StoreError> {
+        save(&self.preset_path(&preset.model, &preset.name), preset)
+    }
+
+    pub fn delete_preset(&self, model: &str, name: &str) -> Result<(), StoreError> {
+        let path = self.preset_path(model, name);
+        std::fs::remove_file(&path).map_err(|source| StoreError::Io { path, source })
+    }
+}
+
+/// A file name from a preset name: no separators, no leading dots.
+fn file_stem(name: &str) -> String {
+    let s: String = name.chars().map(|c| if c == '/' || c == '\\' || c.is_control() { '_' } else { c }).collect();
+    s.trim_start_matches('.').to_string()
+}
+
+/// Load a TOML file. A missing file is `None`; a file that does not parse
+/// or fails `ok` is renamed to `.broken`.
+pub fn load<T: DeserializeOwned>(path: &Path, ok: impl Fn(&T) -> bool) -> Loaded<T> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Loaded { value: None, broken: None },
+        Err(_) => return Loaded { value: None, broken: quarantine(path) },
+    };
+    match toml::from_str::<T>(&text) {
+        Ok(v) if ok(&v) => Loaded { value: Some(v), broken: None },
+        Ok(_) | Err(_) => {
+            tracing::warn!("{} could not be read; starting with defaults", path.display());
+            Loaded { value: None, broken: quarantine(path) }
+        }
+    }
+}
+
+fn quarantine(path: &Path) -> Option<PathBuf> {
+    let mut broken = path.with_extension("toml.broken");
+    let mut n = 1;
+    while broken.exists() {
+        broken = path.with_extension(format!("toml.broken.{n}"));
+        n += 1;
+    }
+    std::fs::rename(path, &broken).ok().map(|()| broken)
+}
+
+/// Write through a temporary file in the same directory and rename it over
+/// the target, so a crash leaves either the old or the new file.
+pub fn save<T: Serialize>(path: &Path, value: &T) -> Result<(), StoreError> {
+    let io = |source| StoreError::Io { path: path.to_path_buf(), source };
+    let text = toml::to_string_pretty(value).map_err(|e| io(std::io::Error::other(e)))?;
+    let dir = path.parent().unwrap_or(Path::new("."));
+    std::fs::create_dir_all(dir).map_err(io)?;
+    let tmp = dir.join(format!(".{}.tmp-{}", path.file_name().unwrap().to_string_lossy(), std::process::id()));
+    let mut f = std::fs::File::create(&tmp).map_err(io)?;
+    f.write_all(text.as_bytes()).map_err(io)?;
+    f.sync_all().map_err(io)?;
+    drop(f);
+    std::fs::rename(&tmp, path).map_err(io)?;
+    if let Ok(d) = std::fs::File::open(dir) {
+        let _ = d.sync_all();
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::desk::ops::{Op, apply};
+    use crate::profile::by_model;
+
+    fn tmp(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("audient-desk-store-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        d
+    }
+
+    #[test]
+    fn device_state_round_trips() {
+        let p = by_model("id14mk2").unwrap();
+        let s = Store::new(tmp("rt"));
+        let mut desk = Desk::factory(&p);
+        apply(&p, &mut desk, &Op::SendPan { input: "mic1".into(), mix: "a".into(), pan: -0.3 }).unwrap();
+        apply(&p, &mut desk, &Op::Loopback { mix: None }).unwrap();
+        apply(
+            &p,
+            &mut desk,
+            &Op::OutputSource { output: "phones".into(), source: crate::desk::OutSource::Split("a".into(), "b".into()), confirmed: true },
+        )
+        .unwrap();
+        let f = DeviceFile { schema: SCHEMA, model: p.model().into(), first_run_done: true, preset: Some("Call".into()), desk };
+        s.save_device(&p, "default", &f).unwrap();
+        let l = s.load_device(&p, "default");
+        assert_eq!(l.value.unwrap(), f);
+        assert!(l.broken.is_none());
+        let _ = std::fs::remove_dir_all(s.root());
+    }
+
+    #[test]
+    fn broken_file_is_set_aside() {
+        let p = by_model("id14mk2").unwrap();
+        let s = Store::new(tmp("broken"));
+        let path = s.device_path("id14mk2", "default");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "schema = 1\ndesk = [garbage").unwrap();
+        let l = s.load_device(&p, "default");
+        assert!(l.value.is_none());
+        let broken = l.broken.unwrap();
+        assert!(broken.exists() && !path.exists());
+        assert!(std::fs::read_to_string(broken).unwrap().contains("garbage"));
+        // A second broken file does not overwrite the first.
+        std::fs::write(&path, "x").unwrap();
+        assert_ne!(s.load_device(&p, "default").broken.unwrap(), path.with_extension("toml.broken"));
+        let _ = std::fs::remove_dir_all(s.root());
+    }
+
+    #[test]
+    fn newer_schema_is_not_trusted() {
+        let p = by_model("id14mk2").unwrap();
+        let s = Store::new(tmp("schema"));
+        let f = DeviceFile { schema: SCHEMA + 1, model: "id14mk2".into(), first_run_done: true, preset: None, desk: Desk::factory(&p) };
+        save(&s.device_path("id14mk2", "x"), &f).unwrap();
+        assert!(s.load_device(&p, "x").value.is_none());
+        let _ = std::fs::remove_dir_all(s.root());
+    }
+
+    #[test]
+    fn save_replaces_atomically_and_leaves_no_temp() {
+        let dir = tmp("atomic");
+        let path = dir.join("settings.toml");
+        save(&path, &Settings::default()).unwrap();
+        save(&path, &Settings { schema: SCHEMA, check_firmware: false }).unwrap();
+        let names: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(names.len(), 1, "{names:?}");
+        assert!(!load::<Settings>(&path, |_| true).value.unwrap().check_firmware);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn preset_names_cannot_escape_the_directory() {
+        let s = Store::new(PathBuf::from("/x"));
+        assert_eq!(s.preset_path("id14mk2", "../../etc/passwd"), PathBuf::from("/x/presets/id14mk2/_.._etc_passwd.toml"));
+    }
+}

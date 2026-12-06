@@ -4,6 +4,7 @@
 use std::io::{Read, Write};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -13,7 +14,7 @@ use crate::profile::{self, Profile};
 use crate::protocol::{Dir, Request, hex};
 use crate::runtime::{self, Lock};
 use crate::transport::usb::{self, CardInfo, UsbRaw};
-use crate::transport::{Link, LinkError, Policy, WriteGate};
+use crate::transport::{Link, LinkError, Policy};
 
 /// Raw PipeWire nodes of the card (spec §9).
 pub const RAW_SINK: &str = "alsa_output.hw_iD14_0";
@@ -33,6 +34,7 @@ pub struct Bench {
 pub fn open() -> Result<Bench> {
     let lock = Lock::try_acquire()?.ok_or_else(|| anyhow!("the daemon or another lab run holds the card; stop it first"))?;
     let cards: Vec<CardInfo> = usb::enumerate().into_iter().filter(|c| profile::for_usb(c.vendor, c.product).is_some()).collect();
+    runtime::clear_stale_halt_markers(&cards.iter().map(CardInfo::instance).collect::<Vec<_>>());
     let info = match cards.as_slice() {
         [one] => one.clone(),
         [] => bail!("no supported interface found"),
@@ -45,9 +47,8 @@ pub fn open() -> Result<Bench> {
     }
     let iface = profile.interface().ok_or_else(|| anyhow!("profile has no control interface"))?;
     let raw = UsbRaw::open(&info, iface).context("opening the DFU interface")?;
-    let link = Link::new(Box::new(raw), profile, policy, WriteGate::VerifiedOnly)
-        .map_err(|e| anyhow!("{e}"))?
-        .with_halt_marker(runtime::halt_marker(&info.instance()));
+    let link =
+        Link::new(Box::new(raw), profile, policy).map_err(|e| anyhow!("{e}"))?.with_halt_marker(runtime::halt_marker(&info.instance()));
     if let Some(why) = link.halted() {
         bail!("this card stopped responding earlier ({why}); replug its USB cable");
     }
@@ -95,15 +96,25 @@ pub fn print_probe(results: &[(Request, Result<Vec<u8>, LinkError>)]) {
     }
 }
 
+/// System parameters whose flag reads like "no event" (protocol §11,
+/// category 3 "others"): that many empty answers in a row mean empty.
+const SILENT_FLAGS: usize = 8;
+
 /// Read up to `max` event flags until the card reports none.
 pub fn drain_events(link: &mut Link, max: usize) -> Result<Vec<[u8; 4]>> {
     let mut out = Vec::new();
+    let mut empty = 0;
     for _ in 0..max {
         let d = link.send(&Request::get(0x3e, 6, 0, 4))?;
         let ev = [d[0], d[1], d[2], d[3]];
         if ev[3] == 0xff {
-            break;
+            empty += 1;
+            if empty > SILENT_FLAGS {
+                break;
+            }
+            continue;
         }
+        empty = 0;
         out.push(ev);
     }
     Ok(out)
@@ -157,10 +168,19 @@ pub struct Measure {
 /// Switch record channel 11 to `code`, play the tone, measure, restore.
 /// `0x34` CN 10 goes back to 0x12 also when the measurement fails.
 pub fn measure_code(link: &mut Link, code: u8, cfg: &LoopConfig, confirmed: bool) -> Result<Measure> {
+    // Ctrl-C or a TERM during the capture ends the capture, not the
+    // process, so the restore below still goes out.
+    let stop = Arc::new(AtomicBool::new(false));
+    let ids: Vec<_> = [signal_hook::consts::SIGINT, signal_hook::consts::SIGTERM]
+        .into_iter()
+        .map(|s| signal_hook::flag::register(s, stop.clone()))
+        .collect::<std::io::Result<_>>()?;
     let set = Request::set(0x34, 6, PROBE_CN, vec![code]);
-    write(link, set, confirmed)?;
-    let result = play_and_capture(cfg);
+    let result = write(link, set, confirmed).and_then(|()| play_and_capture(cfg, &stop));
     let restore = link.send(&Request::set(0x34, 6, PROBE_CN, vec![PROBE_RESTORE]));
+    for id in ids {
+        signal_hook::low_level::unregister(id);
+    }
     let samples = result?;
     restore.context("restoring record channel 11 to 0x12")?;
     let ch11: Vec<f32> = samples.iter().map(|f| f[10]).collect();
@@ -181,7 +201,7 @@ impl Drop for Kill {
 
 /// Tone into the raw sink, all 12 record channels from the raw source.
 /// Returns 0.5 s of frames after the tone settled.
-pub fn play_and_capture(cfg: &LoopConfig) -> Result<Vec<[f32; 12]>> {
+pub fn play_and_capture(cfg: &LoopConfig, stop: &AtomicBool) -> Result<Vec<[f32; 12]>> {
     let rate = cfg.rate.to_string();
     let mut rec = Kill(
         Command::new("pw-cat")
@@ -218,19 +238,24 @@ pub fn play_and_capture(cfg: &LoopConfig) -> Result<Vec<[f32; 12]>> {
     let frame = 12 * 4;
     let skip = (cfg.rate as usize * 6 / 10) * frame;
     let want = (cfg.rate as usize / 2) * frame;
-    let mut data = vec![0u8; skip + want];
+    // The read runs on its own thread: a capture that delivers nothing must
+    // not block the restore. Killing pw-cat ends the read.
+    let (tx, rx) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        let mut data = vec![0u8; skip + want];
+        let r = out.read_exact(&mut data).map(|()| data);
+        let _ = tx.send(r);
+    });
     let start = Instant::now();
-    let mut got = 0;
-    while got < data.len() {
-        if start.elapsed() > Duration::from_secs(5) {
-            bail!("capture timed out");
+    let data = loop {
+        match rx.recv_timeout(Duration::from_millis(50)) {
+            Ok(r) => break r.context("capture ended early")?,
+            Err(_) if stop.load(Ordering::Relaxed) => bail!("interrupted"),
+            Err(_) if start.elapsed() > Duration::from_secs(5) => bail!("capture timed out"),
+            Err(_) => {}
         }
-        let n = out.read(&mut data[got..])?;
-        if n == 0 {
-            bail!("capture ended early");
-        }
-        got += n;
-    }
+    };
+    let _ = reader.join();
     drop(play);
     let _ = writer.join();
     Ok(data[skip..]

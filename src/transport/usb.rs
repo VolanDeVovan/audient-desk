@@ -119,7 +119,12 @@ impl UsbRaw {
         let dev = nusb::list_devices()
             .wait()
             .map_err(|e| OpenError::Other(e.to_string()))?
-            .find(|d| d.busnum() == info.bus && d.device_address() == info.address)
+            .find(|d| {
+                d.busnum() == info.bus
+                    && d.device_address() == info.address
+                    && d.vendor_id() == info.vendor
+                    && d.product_id() == info.product
+            })
             .ok_or(OpenError::Gone)?;
         let device = dev.open().wait().map_err(map_open)?;
         // Plain claim, never detach: a kernel driver on it means someone

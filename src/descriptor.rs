@@ -59,7 +59,9 @@ fn parse_unit(d: &[u8]) -> Option<(u8, Unit)> {
             Unit { kind: EntityKind::Mixer, channels: *d.get(5 + p)?, sources: d.get(5..5 + p)?.to_vec() }
         }
         // FEATURE_UNIT: one bmaControls word per channel plus the master.
-        0x06 => Unit { kind: EntityKind::Feature, channels: ((d.len() - 6) / 4).saturating_sub(1) as u8, sources: vec![*d.get(4)?] },
+        0x06 if d.len() >= 6 => {
+            Unit { kind: EntityKind::Feature, channels: ((d.len() - 6) / 4).saturating_sub(1) as u8, sources: vec![*d.get(4)?] }
+        }
         // EXTENSION_UNIT: wExtensionCode, bNrInPins at 6, sources, bNrChannels.
         0x09 => {
             let p = usize::from(*d.get(6)?);

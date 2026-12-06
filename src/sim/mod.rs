@@ -208,7 +208,11 @@ impl SimCard {
             ],
             dfu::Mode::Dfu => vec![IfaceInfo { number: 0, class: 0xfe, driver: None }],
         };
-        let mut descriptors = DESCRIPTORS.to_vec();
+        // In DFU mode only the device descriptor is left of the audio card.
+        let mut descriptors = match s.mode {
+            dfu::Mode::Run => DESCRIPTORS.to_vec(),
+            dfu::Mode::Dfu => DESCRIPTORS[..18].to_vec(),
+        };
         // bcdDevice sits at offset 12 of the device descriptor.
         descriptors[12..14].copy_from_slice(&s.bcd.to_le_bytes());
         CardInfo {
@@ -695,19 +699,27 @@ fn set(s: &mut State, setup: Setup, data: &[u8]) -> Answer {
             0x17
                 // Alt trim lives on CN 1 only; another CN is ignored.
                 if cn == 1 => {
-                    s.monitor[9] = v16.unwrap_or(0);
-                    s.store_set((CAT_MON, 0, 9), true);
+                    let v = v16.unwrap_or(0);
+                    // A write of the value already stored raises no flag
+                    // (alt trim on the card, protocol §11).
+                    let changed = s.monitor[9] != v;
+                    s.monitor[9] = v;
+                    s.store_set((CAT_MON, 0, 9), changed);
                 }
             0x12 | 0x06 => {
                 // The monitor section takes any int16 (protocol §3).
                 let p = mon_param(cs).unwrap();
-                s.monitor[p as usize] = v16.unwrap_or(0);
-                s.store_set((CAT_MON, 0, p), true);
+                let v = v16.unwrap_or(0);
+                let changed = s.monitor[p as usize] != v;
+                s.monitor[p as usize] = v;
+                s.store_set((CAT_MON, 0, p), changed);
             }
             0x00 | 0x03 | 0x04 | 0x05 | 0x07 | 0x08 | 0x0c => {
                 let p = mon_param(cs).unwrap();
-                s.monitor[p as usize] = i16::from(data[0]);
-                s.store_set((CAT_MON, 0, p), true);
+                let v = i16::from(data[0]);
+                let changed = s.monitor[p as usize] != v;
+                s.monitor[p as usize] = v;
+                s.store_set((CAT_MON, 0, p), changed);
             }
             0x01 => s.mono_mode = data[0],
             0x15 => s.cue_solo = data[0],

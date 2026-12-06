@@ -4,10 +4,13 @@ use std::fs::File;
 use std::os::fd::AsFd;
 use std::path::PathBuf;
 
+/// `$XDG_RUNTIME_DIR`, or the directory logind gives the user when the
+/// variable is missing (sudo, a bare shell): the lock and the halt markers
+/// must be the same files for the daemon and `lab`.
 pub fn runtime_dir() -> PathBuf {
     std::env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
-        .unwrap_or_else(|| std::env::temp_dir().join(format!("audient-desk-{}", rustix::process::getuid().as_raw())))
+        .unwrap_or_else(|| PathBuf::from(format!("/run/user/{}", rustix::process::getuid().as_raw())))
 }
 
 pub fn config_dir() -> PathBuf {
@@ -29,6 +32,21 @@ pub fn lock_path() -> PathBuf {
 /// Marker of a card that stopped responding, per plug-in of the card.
 pub fn halt_marker(instance: &str) -> PathBuf {
     runtime_dir().join("audient-desk").join(format!("halted-{instance}"))
+}
+
+/// Remove halt markers of card instances that left the bus: replugging is
+/// the cure for a stopped card (spec §6.4).
+pub fn clear_stale_halt_markers(present: &[String]) {
+    let dir = runtime_dir().join("audient-desk");
+    let Ok(entries) = std::fs::read_dir(&dir) else { return };
+    for e in entries.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if let Some(inst) = name.strip_prefix("halted-")
+            && !present.iter().any(|p| p == inst)
+        {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
 }
 
 /// Exclusive lock held by whoever talks to the cards: the daemon or `lab`.

@@ -130,6 +130,9 @@ impl SafeList {
             });
         }
         for r in &rows {
+            if r.len == 0 {
+                return Err(format!("unit 0x{:02x}: wLength 0", r.unit));
+            }
             if r.unit == 0 {
                 return Err("the safe list names unit 0".into());
             }
@@ -211,6 +214,94 @@ mod tests {
 
     fn list() -> SafeList {
         by_model("id14mk2").unwrap().safe
+    }
+
+    /// Protocol §3 copied by hand, independent of the profile TOML:
+    /// (unit, CS list, CN range, wLength).
+    type Row = (u8, &'static [u8], (u8, u8), u16);
+    const GET_3: &[Row] = &[
+        (0x01, &[0], (0, 0), 4),
+        (0x0a, &[1], (1, 6), 1),
+        (0x0a, &[2], (1, 6), 2),
+        (0x0b, &[1, 0x0d], (0, 12), 1),
+        (0x0b, &[2, 0x0b], (0, 12), 2),
+        (0x0c, &[2], (0, 6), 2),
+        (0x28, &[1], (0, 0), 1),
+        (0x29, &[1], (0, 0), 4),
+        (0x2c, &[1], (0, 0), 4),
+        (0x29, &[2], (0, 0), 1),
+        (0x2c, &[2], (0, 0), 1),
+        (0x32, &[6], (0, 15), 1),
+        (0x33, &[6], (0, 5), 1),
+        (0x34, &[6], (0, 11), 1),
+        (0x36, &[0, 1, 3, 4, 5, 7, 8, 0x0c, 0x15], (0, 0), 1),
+        (0x36, &[6, 0x12], (0, 0), 2),
+        (0x36, &[0x17], (1, 1), 2),
+        (0x3c, &[1], (0, 95), 2),
+        (0x3e, &[0], (0, 0), 4),
+        (0x3e, &[1, 2], (0, 0), 1),
+        (0x3e, &[6], (0, 0), 4),
+    ];
+    const SET_3: &[Row] = &[
+        (0x01, &[0], (0, 0), 4),
+        (0x0a, &[1], (1, 6), 1),
+        (0x0a, &[2], (1, 6), 2),
+        (0x0b, &[1, 0x0d], (1, 12), 1),
+        (0x0b, &[2, 0x0b], (1, 12), 2),
+        (0x0c, &[2], (1, 6), 2),
+        (0x28, &[1], (0, 0), 1),
+        (0x29, &[1], (0, 0), 4),
+        (0x32, &[6], (0, 15), 1),
+        (0x33, &[6], (0, 5), 1),
+        (0x34, &[6], (0, 11), 1),
+        (0x36, &[0, 1, 3, 4, 5, 7, 8, 0x0c, 0x15], (0, 0), 1),
+        (0x36, &[6, 0x12], (0, 0), 2),
+        (0x36, &[0x10], (0, 0), 2),
+        (0x36, &[0x17], (1, 1), 2),
+        (0x3c, &[1], (0, 95), 2),
+        (0x3e, &[1, 2], (0, 0), 1),
+    ];
+    const MEM_3: [u16; 4] = [32, 12, 16, 6];
+
+    fn in_table(t: &[Row], r: &Request) -> bool {
+        t.iter().any(|(u, cs, (lo, hi), len)| *u == r.unit && cs.contains(&r.cs) && (*lo..=*hi).contains(&r.cn) && *len == r.len)
+    }
+
+    /// Passes the structural part of the check (a value refusal still means
+    /// the shape is in the list).
+    fn shape_ok(list: &SafeList, r: &Request) -> bool {
+        matches!(list.check(r), Ok(()) | Err(Refusal::BadValue(_)))
+    }
+
+    #[test]
+    fn every_request_the_list_passes_is_in_protocol_3() {
+        let p = by_model("id14mk2").unwrap();
+        let lens = [1u16, 2, 3, 4, 5, 6, 8, 12, 16, 32, 64];
+        // Every unit and CS of the descriptor and the firmware tables lie
+        // below 0x40; the high values stand for the rest.
+        let units: Vec<u8> = (0..=0x40).chain([0x7f, 0x80, 0xfe, 0xff]).collect();
+        let css: Vec<u8> = (0..=0x20).chain([0x7f, 0x80, 0xff]).collect();
+        for &unit in &units {
+            for &cs in &css {
+                for cn in 0..=0xffu8 {
+                    for &len in &lens {
+                        let g = Request::get(unit, cs, cn, len);
+                        assert!(!shape_ok(&p.safe, &g) || in_table(GET_3, &g), "GET {g}");
+                        let s = Request::set(unit, cs, cn, vec![0; usize::from(len)]);
+                        assert!(!shape_ok(&p.safe, &s) || in_table(SET_3, &s), "SET {s}");
+                    }
+                }
+            }
+        }
+        for unit in 0..=0xffu8 {
+            for block in 0..=0xffu8 {
+                for len in 0..=64u16 {
+                    let m = Request::get_mem(unit, block, len);
+                    let ok = unit == 0x3c && usize::from(block) < MEM_3.len() && MEM_3[usize::from(block)] == len;
+                    assert!(!shape_ok(&p.safe, &m) || ok, "MEM {m}");
+                }
+            }
+        }
     }
 
     #[test]

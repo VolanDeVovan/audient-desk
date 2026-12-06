@@ -402,7 +402,6 @@ pub struct MainCodes {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OutRouting {
-    pub none: Known<u8>,
     pub daw_thru: bool,
     #[serde(default)]
     pub main: MainCodes,
@@ -417,7 +416,6 @@ pub struct OutRouting {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RecRouting {
-    pub none: Known<u8>,
     #[serde(default)]
     pub main: Option<[u8; 2]>,
     #[serde(default)]
@@ -738,11 +736,9 @@ impl Profile {
             used.extend(r.out.alt.iter().flatten());
             used.extend(r.out.cue.values().flatten());
             used.extend(r.out.mono_sum.values());
-            used.extend(r.out.none.get());
             used.extend(r.rec.main.iter().flatten());
             used.extend(r.rec.cue.values().flatten());
             used.extend(r.rec.mono_sum.values());
-            used.extend(r.rec.none.get());
             used.extend(f.inputs.iter().filter_map(|i| i.source_code.get()));
             for c in used {
                 if self.code(c).is_none() {

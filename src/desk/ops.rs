@@ -1,0 +1,409 @@
+//! Changes to the desk. One user gesture is one [`Op`].
+
+use serde::{Deserialize, Serialize};
+
+use super::{Desk, FKey, Listen, OFF_DB, Optical, Origin, OutSource, SEND_MAX_DB, Send};
+use crate::profile::{BusKind, InputKind, OutKind, Profile};
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "op")]
+pub enum Op {
+    SendLevel {
+        input: String,
+        mix: String,
+        db: f32,
+    },
+    SendPan {
+        input: String,
+        mix: String,
+        pan: f32,
+    },
+    SendOn {
+        input: String,
+        mix: String,
+        on: bool,
+    },
+    Mute {
+        input: String,
+        on: bool,
+    },
+    Solo {
+        input: String,
+        on: bool,
+    },
+    Stereo {
+        pair: String,
+        on: bool,
+    },
+    SumToMono {
+        pair: String,
+        on: bool,
+    },
+    Master {
+        mix: String,
+        db: f32,
+    },
+    /// `confirmed` answers the "bypasses the volume knob" question.
+    OutputSource {
+        output: String,
+        source: OutSource,
+        confirmed: bool,
+    },
+    Loopback {
+        mix: Option<String>,
+    },
+    MonitorLevel {
+        db: f32,
+    },
+    PhonesLevel {
+        db: f32,
+    },
+    PhonesMute {
+        on: bool,
+    },
+    Dim {
+        on: bool,
+    },
+    DimDepth {
+        db: f32,
+    },
+    Cut {
+        on: bool,
+    },
+    Alt {
+        on: bool,
+    },
+    AltTrim {
+        db: f32,
+    },
+    Listen {
+        mode: Listen,
+    },
+    Talkback {
+        on: bool,
+    },
+    TalkbackSource {
+        input: Option<String>,
+    },
+    Polarity {
+        input: String,
+        on: bool,
+    },
+    Boost {
+        input: String,
+        on: bool,
+    },
+    FunctionKey {
+        key: u8,
+        mode: FKey,
+    },
+    OpticalMode {
+        mode: Optical,
+    },
+    RenameInput {
+        input: String,
+        name: String,
+    },
+    RenamePair {
+        pair: String,
+        name: String,
+    },
+    RenameMix {
+        mix: String,
+        name: String,
+    },
+    /// Copy every send of one mix into another ("Copy from Main mix").
+    CopyMix {
+        from: String,
+        to: String,
+    },
+    Visible {
+        output: String,
+        on: bool,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, thiserror::Error)]
+#[serde(rename_all = "snake_case", tag = "kind")]
+pub enum OpError {
+    #[error("unknown {what} {key}")]
+    Unknown { what: String, key: String },
+    #[error("{output} will bypass the volume knob; confirm first")]
+    NeedsConfirm { output: String, lowers_master_to: Option<f32> },
+    #[error("{0}")]
+    Invalid(String),
+}
+
+fn unknown(what: &str, key: &str) -> OpError {
+    OpError::Unknown { what: what.into(), key: key.into() }
+}
+
+impl Op {
+    /// Volume belongs to the knob: such changes are not undo records.
+    pub fn is_volume(&self) -> bool {
+        matches!(self, Op::MonitorLevel { .. } | Op::PhonesLevel { .. })
+    }
+
+    /// Text for the history list.
+    pub fn describe(&self) -> String {
+        match self {
+            Op::SendLevel { input, mix, db } => format!("{input} in {mix}: {}", fmt_db(*db)),
+            Op::SendPan { input, mix, pan } => format!("{input} pan in {mix}: {}", fmt_pan(*pan)),
+            Op::Master { mix, db } => format!("{mix} master: {}", fmt_db(*db)),
+            Op::OutputSource { output, .. } => format!("{output} source"),
+            other => format!("{other:?}").split_whitespace().next().unwrap_or("change").to_string(),
+        }
+    }
+}
+
+pub fn fmt_db(db: f32) -> String {
+    if super::is_off(db) { "−∞".into() } else { format!("{db:+.1} dB").replace('-', "−") }
+}
+
+/// Pan as text: `L30`, `C`, `R100` (spec §8.6).
+pub fn fmt_pan(pan: f32) -> String {
+    let v = (pan * 100.0).round() as i32;
+    match v {
+        0 => "C".into(),
+        v if v < 0 => format!("L{}", -v),
+        v => format!("R{v}"),
+    }
+}
+
+pub fn parse_pan(s: &str) -> Option<f32> {
+    let s = s.trim().to_ascii_uppercase();
+    if s == "C" || s == "0" {
+        return Some(0.0);
+    }
+    let (sign, rest) = match s.split_at(1) {
+        ("L", r) => (-1.0, r),
+        ("R", r) => (1.0, r),
+        _ => return s.parse::<f32>().ok().filter(|v| (-100.0..=100.0).contains(v)).map(|v| v / 100.0),
+    };
+    let v: f32 = rest.trim().parse().ok()?;
+    (0.0..=100.0).contains(&v).then_some(sign * v / 100.0)
+}
+
+fn level(db: f32, max: f32) -> f32 {
+    if db.is_nan() || db <= OFF_DB { OFF_DB } else { db.min(max) }
+}
+
+/// Apply one change. The desk is left untouched on error.
+pub fn apply(p: &Profile, desk: &mut Desk, op: &Op) -> Result<(), OpError> {
+    let mut d = desk.clone();
+    apply_inner(p, &mut d, op)?;
+    *desk = d;
+    Ok(())
+}
+
+fn send_mut<'a>(p: &Profile, d: &'a mut Desk, input: &str, mix: &str) -> Result<&'a mut Send, OpError> {
+    let lead = d.leader(p, input).to_string();
+    let m = d.mix_idx(mix).ok_or_else(|| unknown("mix", mix))?;
+    let i = d.input_idx(&lead).ok_or_else(|| unknown("input", input))?;
+    Ok(&mut d.inputs[i].sends[m])
+}
+
+fn input_mut<'a>(p: &Profile, d: &'a mut Desk, input: &str) -> Result<&'a mut super::InputState, OpError> {
+    let lead = d.leader(p, input).to_string();
+    let i = d.input_idx(&lead).ok_or_else(|| unknown("input", input))?;
+    Ok(&mut d.inputs[i])
+}
+
+fn apply_inner(p: &Profile, d: &mut Desk, op: &Op) -> Result<(), OpError> {
+    match op {
+        Op::SendLevel { input, mix, db } => {
+            let s = send_mut(p, d, input, mix)?;
+            s.level = level(*db, SEND_MAX_DB);
+            s.on = true;
+        }
+        Op::SendPan { input, mix, pan } => {
+            if !pan.is_finite() {
+                return Err(OpError::Invalid("pan".into()));
+            }
+            send_mut(p, d, input, mix)?.pan = pan.clamp(-1.0, 1.0);
+        }
+        Op::SendOn { input, mix, on } => send_mut(p, d, input, mix)?.on = *on,
+        Op::Mute { input, on } => input_mut(p, d, input)?.mute = *on,
+        Op::Solo { input, on } => input_mut(p, d, input)?.solo = *on,
+        Op::Stereo { pair, on } => {
+            let pdef = p.file.pairs.iter().find(|x| &x.key == pair).ok_or_else(|| unknown("pair", pair))?;
+            let [l, r] = &pdef.inputs;
+            let (li, ri) = (d.input_idx(l).unwrap(), d.input_idx(r).unwrap());
+            let st = d.pairs.iter_mut().find(|x| &x.key == pair).unwrap();
+            if st.stereo == *on {
+                return Ok(());
+            }
+            st.stereo = *on;
+            if *on {
+                // The left side's settings become the pair's, centred.
+                for s in &mut d.inputs[li].sends {
+                    s.pan = 0.0;
+                }
+            } else {
+                // Split into two mono channels that sound the same as before.
+                let left = d.inputs[li].clone();
+                let right = &mut d.inputs[ri];
+                right.mute = left.mute;
+                right.solo = left.solo;
+                for (rs, ls) in right.sends.iter_mut().zip(&left.sends) {
+                    *rs = Send { pan: 1.0, ..*ls };
+                }
+                for s in &mut d.inputs[li].sends {
+                    s.pan = -1.0;
+                }
+            }
+        }
+        Op::SumToMono { pair, on } => {
+            d.pairs.iter_mut().find(|x| &x.key == pair).ok_or_else(|| unknown("pair", pair))?.sum_to_mono = *on;
+        }
+        Op::Master { mix, db } => {
+            let m = d.mix_idx(mix).ok_or_else(|| unknown("mix", mix))?;
+            if p.file.buses[m].master.as_ref().is_none_or(|x| !x.audible) {
+                return Err(OpError::Invalid(format!("{} has no master; the knob sets its volume", d.mixes[m].name)));
+            }
+            d.mixes[m].master = level(*db, 0.0);
+        }
+        Op::OutputSource { output, source, confirmed } => {
+            let def = p.output(output).ok_or_else(|| unknown("output", output))?;
+            validate_source(p, def.kind, source)?;
+            if super::image::out_codes(p, output, source).is_none() {
+                return Err(OpError::Invalid(format!("{output} cannot play this source on this model")));
+            }
+            let cur = d.output(output).unwrap().source.clone();
+            if cur != *source && Desk::bypasses_knob(p, output, source) {
+                let lowered = match source {
+                    OutSource::Mix(m) => d.mix_idx(m).map(|i| d.mixes[i].master.min(d.monitor.level)),
+                    _ => None,
+                };
+                if !confirmed {
+                    return Err(OpError::NeedsConfirm { output: output.clone(), lowers_master_to: lowered });
+                }
+                // The mix now goes past the knob: start no louder than the
+                // speakers were (spec §6.2).
+                if let (OutSource::Mix(m), Some(to)) = (source, lowered) {
+                    let i = d.mix_idx(m).unwrap();
+                    d.mixes[i].master = to;
+                }
+            }
+            d.outputs.iter_mut().find(|o| &o.key == output).unwrap().source = source.clone();
+        }
+        Op::Loopback { mix } => {
+            if let Some(m) = mix {
+                d.mix_idx(m).ok_or_else(|| unknown("mix", m))?;
+            }
+            d.loopback = mix.clone();
+        }
+        Op::MonitorLevel { db } => {
+            d.monitor.level = level(*db, 0.0);
+            d.monitor.level_origin = Origin::App;
+        }
+        Op::PhonesLevel { db } => {
+            d.monitor.phones = level(*db, 0.0);
+            d.monitor.phones_origin = Origin::App;
+        }
+        Op::PhonesMute { on } => d.monitor.phones_mute = *on,
+        Op::Dim { on } => d.monitor.dim = *on,
+        Op::DimDepth { db } => d.monitor.dim_depth = level(*db, 0.0),
+        Op::Cut { on } => d.monitor.cut = *on,
+        Op::Alt { on } => d.monitor.alt = *on,
+        Op::AltTrim { db } => {
+            if !db.is_finite() {
+                return Err(OpError::Invalid("trim".into()));
+            }
+            d.monitor.alt_trim = db.clamp(-12.0, 12.0);
+        }
+        Op::Listen { mode } => d.monitor.listen = *mode,
+        Op::Talkback { on } => d.monitor.talkback = *on,
+        Op::TalkbackSource { input } => {
+            if let Some(k) = input {
+                p.input(k).ok_or_else(|| unknown("input", k))?;
+            }
+            d.monitor.talkback_source = input.clone();
+        }
+        Op::Polarity { input, on } => {
+            let def = p.input(input).ok_or_else(|| unknown("input", input))?;
+            if def.caps.polarity.get() != Some(true) {
+                return Err(OpError::Invalid(format!("{input} has no polarity switch")));
+            }
+            let i = d.input_idx(input).unwrap();
+            d.inputs[i].polarity = *on;
+        }
+        Op::Boost { input, on } => {
+            let def = p.input(input).ok_or_else(|| unknown("input", input))?;
+            if !def.caps.boost {
+                return Err(OpError::Invalid(format!("{input} has no boost")));
+            }
+            let i = d.input_idx(input).unwrap();
+            d.inputs[i].boost = *on;
+        }
+        Op::FunctionKey { key, mode } => {
+            let code = p.file.function_keys.codes.get(mode.key()).copied().unwrap_or(-1);
+            if p.file.function_keys.forbidden.contains(&code) {
+                return Err(OpError::Invalid("this key cannot take that function".into()));
+            }
+            *d.fkeys.get_mut(usize::from(*key)).ok_or_else(|| unknown("function key", &key.to_string()))? = *mode;
+        }
+        Op::OpticalMode { mode } => {
+            if p.file.optical.is_none() {
+                return Err(OpError::Invalid("no optical input".into()));
+            }
+            d.optical = *mode;
+        }
+        Op::RenameInput { input, name } => {
+            let i = d.input_idx(input).ok_or_else(|| unknown("input", input))?;
+            d.inputs[i].name = clean_name(name)?;
+        }
+        Op::RenamePair { pair, name } => {
+            let name = clean_name(name)?;
+            d.pairs.iter_mut().find(|x| &x.key == pair).ok_or_else(|| unknown("pair", pair))?.name = name;
+        }
+        Op::RenameMix { mix, name } => {
+            let i = d.mix_idx(mix).ok_or_else(|| unknown("mix", mix))?;
+            d.mixes[i].name = clean_name(name)?;
+        }
+        Op::CopyMix { from, to } => {
+            let f = d.mix_idx(from).ok_or_else(|| unknown("mix", from))?;
+            let t = d.mix_idx(to).ok_or_else(|| unknown("mix", to))?;
+            for i in &mut d.inputs {
+                i.sends[t] = i.sends[f];
+            }
+        }
+        Op::Visible { output, on } => {
+            d.outputs.iter_mut().find(|o| &o.key == output).ok_or_else(|| unknown("output", output))?.visible = *on;
+        }
+    }
+    Ok(())
+}
+
+fn clean_name(name: &str) -> Result<String, OpError> {
+    let n = name.trim();
+    if n.is_empty() || n.chars().count() > 32 || n.chars().any(char::is_control) {
+        return Err(OpError::Invalid("a name has 1 to 32 printable characters".into()));
+    }
+    Ok(n.to_string())
+}
+
+fn validate_source(p: &Profile, kind: OutKind, source: &OutSource) -> Result<(), OpError> {
+    match source {
+        OutSource::Mix(m) => {
+            let b = p.bus(m).ok_or_else(|| unknown("mix", m))?;
+            if b.kind == BusKind::Loopback {
+                return Err(OpError::Invalid("the loop-back mix goes to the computer only".into()));
+            }
+        }
+        OutSource::Direct(pk) => {
+            let pdef = p.file.pairs.iter().find(|x| &x.key == pk).ok_or_else(|| unknown("pair", pk))?;
+            if p.input(&pdef.inputs[0]).is_none_or(|i| i.kind != InputKind::Daw) {
+                return Err(OpError::Invalid("only computer pairs play directly".into()));
+            }
+        }
+        OutSource::Split(a, b) => {
+            if kind != OutKind::Phones {
+                return Err(OpError::Invalid("only headphones split two mixes".into()));
+            }
+            p.bus(a).ok_or_else(|| unknown("mix", a))?;
+            p.bus(b).ok_or_else(|| unknown("mix", b))?;
+        }
+    }
+    Ok(())
+}

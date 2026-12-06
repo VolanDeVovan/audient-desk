@@ -10,7 +10,12 @@ fn profile() -> Arc<Profile> {
 }
 
 fn link(card: &SimCard, gate: WriteGate) -> Link {
-    Link::new(Box::new(card.transport()), profile(), Policy::Full, gate).unwrap()
+    if gate == WriteGate::Simulated {
+        Link::simulated(card.transport(), profile(), Policy::Full)
+    } else {
+        Link::new(Box::new(card.transport()), profile(), Policy::Full)
+    }
+    .unwrap()
 }
 
 #[test]
@@ -123,9 +128,7 @@ fn first_timeout_stops_everything_and_survives_a_restart() {
     let _ = std::fs::remove_file(&marker);
     let calls = Arc::new(Mutex::new(0));
     let script = Arc::new(Mutex::new(vec![Ok(vec![0x1b]), Err(UsbError::Timeout), Ok(vec![0])]));
-    let mut l = Link::new(Box::new(Scripted(script, calls.clone())), profile(), Policy::Full, WriteGate::VerifiedOnly)
-        .unwrap()
-        .with_halt_marker(marker.clone());
+    let mut l = Link::new(Box::new(Scripted(script, calls.clone())), profile(), Policy::Full).unwrap().with_halt_marker(marker.clone());
     assert!(l.send(&Request::get(0x33, 6, 0, 1)).is_ok());
     assert_eq!(l.send(&Request::get(0x33, 6, 1, 1)), Err(LinkError::Usb(UsbError::Timeout)));
     assert_eq!(l.send(&Request::get_mem(0x3c, 0, 32)), Err(LinkError::Refused(Refusal::Halted)));
@@ -134,10 +137,9 @@ fn first_timeout_stops_everything_and_survives_a_restart() {
 
     // A new process on the same plug-in of the card starts stopped.
     let calls2 = Arc::new(Mutex::new(0));
-    let mut l2 =
-        Link::new(Box::new(Scripted(Arc::new(Mutex::new(vec![])), calls2.clone())), profile(), Policy::Full, WriteGate::VerifiedOnly)
-            .unwrap()
-            .with_halt_marker(marker.clone());
+    let mut l2 = Link::new(Box::new(Scripted(Arc::new(Mutex::new(vec![])), calls2.clone())), profile(), Policy::Full)
+        .unwrap()
+        .with_halt_marker(marker.clone());
     assert!(l2.halted().is_some());
     assert_eq!(l2.send(&Request::get_mem(0x3c, 0, 32)), Err(LinkError::Refused(Refusal::Halted)));
     assert_eq!(*calls2.lock().unwrap(), 0);
@@ -145,29 +147,81 @@ fn first_timeout_stops_everything_and_survives_a_restart() {
 }
 
 #[test]
-fn stall_and_short_answers_also_stop_or_fail() {
+fn short_answer_and_stall_both_halt() {
+    // An empty data stage is the zero-length hang seen from the host.
     let calls = Arc::new(Mutex::new(0));
-    let script = Arc::new(Mutex::new(vec![Ok(vec![]), Err(UsbError::Stall)]));
-    let mut l = Link::new(Box::new(Scripted(script, calls)), profile(), Policy::Full, WriteGate::VerifiedOnly).unwrap();
+    let script = Arc::new(Mutex::new(vec![Ok(vec![])]));
+    let mut l = Link::new(Box::new(Scripted(script, calls.clone())), profile(), Policy::Full).unwrap();
     assert_eq!(l.send(&Request::get(0x36, 0x12, 0, 2)), Err(LinkError::Short { want: 2, got: 0 }));
+    assert!(l.halted().is_some());
+    assert_eq!(l.send(&Request::get(0x36, 0x12, 0, 2)), Err(LinkError::Refused(Refusal::Halted)));
+    assert_eq!(*calls.lock().unwrap(), 1);
+    let calls = Arc::new(Mutex::new(0));
+    let script = Arc::new(Mutex::new(vec![Err(UsbError::Stall)]));
+    let mut l = Link::new(Box::new(Scripted(script, calls)), profile(), Policy::Full).unwrap();
     assert_eq!(l.send(&Request::get(0x36, 0x12, 0, 2)), Err(LinkError::Usb(UsbError::Stall)));
     assert!(l.halted().is_some());
 }
 
 #[test]
+fn a_confirmation_never_reaches_clock_rate_or_optical() {
+    let card = SimCard::new();
+    let mut l = link(&card, WriteGate::VerifiedOnly);
+    for r in [
+        Request::set(0x29, 1, 0, 48000u32.to_le_bytes().to_vec()),
+        Request::set(0x28, 1, 0, vec![2]),
+        Request::set(0x3e, 1, 0, vec![2]),
+        Request::set(0x01, 0, 0, vec![1]),
+    ] {
+        if l.profile().safe.check(&r).is_err() {
+            continue;
+        }
+        l.allow_unverified_once(r.clone());
+        assert_eq!(l.send(&r), Err(LinkError::Refused(Refusal::NotVerified)), "{r}");
+    }
+    assert!(card.received().is_empty());
+}
+
+#[test]
+fn a_confirmation_lasts_one_request() {
+    let card = SimCard::new();
+    let mut l = link(&card, WriteGate::VerifiedOnly);
+    let talkback = Request::set(0x36, 7, 0, vec![1]);
+    l.allow_unverified_once(talkback.clone());
+    l.send(&Request::get(0x36, 0x12, 0, 2)).unwrap();
+    assert_eq!(l.send(&talkback), Err(LinkError::Refused(Refusal::NotVerified)));
+    l.allow_unverified_once(talkback.clone());
+    assert!(l.send(&talkback).is_ok());
+}
+
+#[test]
+fn every_modelled_register_is_a_write_target() {
+    let p = profile();
+    let targets = super::write_targets(&p);
+    for def in p.reg_defs() {
+        let Some(r) = p.reg(def) else { continue };
+        if r.writable {
+            // Array registers (matrix, masters, routing) name their first
+            // channel only; their targets list the channels in use.
+            assert!(targets.iter().any(|t| t.unit == r.unit && t.cs == r.cs && !t.cns.is_empty()), "{:02x}/{:02x}/{}", r.unit, r.cs, r.cn);
+        }
+    }
+}
+
+#[test]
 fn read_only_modes() {
     let card = SimCard::new();
-    let mut l = Link::new(Box::new(card.transport()), profile(), Policy::MetersOnly, WriteGate::VerifiedOnly).unwrap();
+    let mut l = Link::new(Box::new(card.transport()), profile(), Policy::MetersOnly).unwrap();
     assert!(l.send(&Request::get_mem(0x3c, 1, 12)).is_ok());
     assert_eq!(l.send(&Request::get(0x36, 0x12, 0, 2)), Err(LinkError::Refused(Refusal::MetersOnly)));
     assert_eq!(l.send(&Request::set(0x36, 0x12, 0, db_bytes(-40.0))), Err(LinkError::Refused(Refusal::MetersOnly)));
-    let mut n = Link::new(Box::new(card.transport()), profile(), Policy::Nothing, WriteGate::VerifiedOnly).unwrap();
+    let mut n = Link::new(Box::new(card.transport()), profile(), Policy::Nothing).unwrap();
     assert_eq!(n.send(&Request::get_mem(0x3c, 1, 12)), Err(LinkError::Refused(Refusal::NothingAllowed)));
     assert_eq!(card.received().len(), 1);
 }
 
 #[test]
-fn every_verified_register_is_a_write_target() {
+fn write_targets_cover_the_known_shapes() {
     let p = profile();
     let t = write_targets(&p);
     let find = |unit, cs| t.iter().find(|x| x.unit == unit && x.cs == cs).unwrap();

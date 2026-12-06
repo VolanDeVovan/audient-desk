@@ -57,7 +57,7 @@ fn value_bytes(s: &str) -> Result<Vec<u8>> {
         return Ok(db_bytes(db.parse()?));
     }
     let h = s.trim_start_matches("0x");
-    if !h.len().is_multiple_of(2) {
+    if !h.is_ascii() || !h.len().is_multiple_of(2) {
         bail!("hex value needs whole bytes");
     }
     (0..h.len()).step_by(2).map(|i| Ok(u8::from_str_radix(&h[i..i + 2], 16)?)).collect()
@@ -101,6 +101,13 @@ fn run_lab(cmd: LabCmd) -> Result<()> {
         }
         LabCmd::Loop { code, channel, level } => {
             let code = num(&code)?;
+            // Computer 5–6 only, and quiet: nobody may hear the tone.
+            if !(5..=6).contains(&channel) {
+                bail!("the tone goes to Computer 5 or 6 only");
+            }
+            if level > -30.0 {
+                bail!("the tone level is −30 dBFS or lower");
+            }
             let cfg = lab::LoopConfig { tone_channel: channel.saturating_sub(1), level_dbfs: level, ..Default::default() };
             let req = Request::set(0x34, 6, lab::PROBE_CN, vec![code]);
             let confirmed = matches!(link.check(&req), Err(audient_desk::profile::Refusal::NotVerified))
