@@ -1,0 +1,9 @@
+/target/
+/.direnv/
+result
+result-*
+
+# Local reference material, never published.
+/refs/
+
+__pycache__/
