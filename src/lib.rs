@@ -16,4 +16,5 @@ pub mod runtime;
 pub mod sim;
 pub mod store;
 pub mod transport;
+pub mod tray;
 pub mod ui;

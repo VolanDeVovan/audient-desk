@@ -16,6 +16,9 @@ use crate::device::Meters;
 
 /// Bumped on any change to the messages below.
 pub const PROTOCOL: u32 = 1;
+
+/// How long a request waits for its reply.
+pub const REPLY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 pub const MAX_FRAME: usize = 4 << 20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -355,6 +358,15 @@ impl Client {
         let id = self.next_id;
         self.next_id += 1;
         write_frame(&mut self.stream, &encode(self.enc, &ClientMsg { id, req })?)?;
+        // The daemon answers within a second; a dead one must not hang the
+        // window or a script.
+        self.stream.set_read_timeout(Some(REPLY_TIMEOUT))?;
+        let r = self.await_reply(id);
+        self.stream.set_read_timeout(None)?;
+        r
+    }
+
+    fn await_reply(&mut self, id: u64) -> Result<Reply, ClientError> {
         loop {
             match self.read()? {
                 ServerMsg::Reply { id: got, result } if got == id => return Ok(result?),

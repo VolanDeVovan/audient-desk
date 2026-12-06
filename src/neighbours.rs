@@ -12,6 +12,11 @@ use crate::transport::usb::CardInfo;
 /// Programs that write to the card themselves.
 const WRITERS: [&str; 2] = ["bid", "mixid"];
 
+/// A program that writes to Audient cards: seen once is enough.
+pub fn known_writer(name: &str) -> bool {
+    WRITERS.contains(&name.to_ascii_lowercase().as_str())
+}
+
 /// The first process that writes to Audient cards or holds this card's
 /// device node, by name and pid.
 pub fn other_writer(info: &CardInfo) -> Option<(String, u32)> {

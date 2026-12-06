@@ -1,0 +1,12 @@
+{
+  "id": "audientDesk",
+  "name": "audient-desk",
+  "description": "Speaker and headphone volume, Quieter, Mute speakers, what the headphones play and the preset of an Audient iD interface",
+  "version": "0.1.0",
+  "author": "audient-desk",
+  "type": "widget",
+  "capabilities": ["dankbar-widget"],
+  "component": "./AudientDeskWidget.qml",
+  "icon": "speaker",
+  "permissions": ["process"]
+}

@@ -19,6 +19,10 @@ pub enum Phase {
     /// output leaving a mix that bypasses the knob must not play it louder
     /// for the moment between the two writes.
     MastersUp,
+    /// Likewise a matrix cell that goes up: after the masters came down
+    /// and the outputs moved, so a preset that trades send level for
+    /// master level never plays both high for a moment.
+    MatrixUp,
     Record,
     Monitor,
     Inputs,
@@ -64,8 +68,13 @@ impl Image {
             .iter()
             .filter(|(k, (_, d))| old.regs.get(k).is_none_or(|(_, od)| od != d))
             .map(|(k, (ph, d))| {
-                let up = *ph == Phase::Masters && old.regs.get(k).is_some_and(|(_, od)| level(d) > level(od));
-                (if up { Phase::MastersUp } else { *ph }, Request::set(k.unit, k.cs, k.cn, d.clone()))
+                let up = old.regs.get(k).is_some_and(|(_, od)| level(d) > level(od));
+                let ph = match ph {
+                    Phase::Masters if up => Phase::MastersUp,
+                    Phase::Matrix if up => Phase::MatrixUp,
+                    other => *other,
+                };
+                (ph, Request::set(k.unit, k.cs, k.cn, d.clone()))
             })
             .collect();
         v.sort_by_key(|(ph, _)| *ph);

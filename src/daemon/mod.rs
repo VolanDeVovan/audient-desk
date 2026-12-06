@@ -144,6 +144,9 @@ fn serve(id: u64, mut stream: UnixStream, tx: Sender<Msg>) {
                 break;
             }
         }
+        // The hub dropped this client (or it went away): close both
+        // directions, so a client waiting for a reply gets an error.
+        let _ = out.shutdown(std::net::Shutdown::Both);
     });
     if tx.send(Msg::Joined(id, otx)).is_err() {
         return;
@@ -200,6 +203,11 @@ struct Session {
     broken_state: Option<String>,
     /// The PipeWire node config holds the model's names.
     names_written: bool,
+    /// Writes sent to the worker and not yet reported back. A reading that
+    /// arrives meanwhile was taken before them and may show old values.
+    writes_pending: u32,
+    /// The last power check found the power-on pattern and rewrote.
+    power_rewritten: bool,
     standing: crate::access::Standing,
 }
 
@@ -212,6 +220,9 @@ struct ClockSeen {
 }
 
 struct Hub {
+    /// Another process seen holding a card's node at the last check, by
+    /// instance: a second sighting lets go of the card.
+    holders: BTreeMap<String, u32>,
     cfg: Config,
     bus: Box<dyn Bus>,
     tx: Sender<Msg>,
@@ -243,6 +254,7 @@ impl Hub {
             watching: false,
             pipewire,
             graph: None,
+            holders: BTreeMap::new(),
         }
     }
 
@@ -303,8 +315,14 @@ impl Hub {
     }
 
     fn reply(&mut self, client: u64, id: u64, result: Result<Reply, DaemonError>) {
-        if let Some(c) = self.clients.get(&client) {
-            let _ = c.tx.try_send(ServerMsg::Reply { id, result });
+        // A client too slow to take its queue would lose this reply and
+        // wait for it forever: hang up on it instead.
+        if let Some(c) = self.clients.get(&client)
+            && c.tx.try_send(ServerMsg::Reply { id, result }).is_err()
+        {
+            tracing::warn!("client {client}: its queue is full; hanging up");
+            self.clients.remove(&client);
+            self.update_watch();
         }
     }
 
@@ -347,7 +365,19 @@ impl Hub {
                 } else {
                     neighbours::other_writer(info).map(|(process, pid)| Problem::UsedBy { device: inst.clone(), process, pid })
                 };
-                if let Some(problem) = problem {
+                // `lsusb -v` and the like open the node for a moment: an
+                // unknown holder counts when two checks in a row see it.
+                let flap = match &problem {
+                    Some(Problem::UsedBy { process, pid, .. }) if !neighbours::known_writer(process) => {
+                        let seen = self.holders.insert(inst.clone(), *pid) == Some(*pid);
+                        !seen && self.sessions.contains_key(&inst)
+                    }
+                    _ => {
+                        self.holders.remove(&inst);
+                        false
+                    }
+                };
+                if let Some(problem) = problem.filter(|_| !flap) {
                     if self.sessions.contains_key(&inst) {
                         tracing::warn!("{inst}: {problem:?}; letting go of the card");
                         self.close(&inst);
@@ -450,6 +480,8 @@ impl Hub {
             preset: None,
             broken_state,
             names_written: false,
+            writes_pending: 0,
+            power_rewritten: false,
             standing: standing.clone(),
         };
         s.preset = s.file.preset.as_ref().and_then(|n| find_preset(&self.cfg.store, &p, n));
@@ -524,10 +556,11 @@ impl Hub {
         }
         let Some(cmd) = &s.cmd else { return };
         let img = image::build(&s.profile, &s.file.desk);
-        let monitor = s.profile.unit("monitor").unwrap_or(0);
-        let reqs = img.full(Some((monitor, s.file.desk.monitor.cut)));
+        let reqs = img.full(s.profile.unit("monitor").map(|u| (u, s.file.desk.monitor.cut)));
         track_unapplied(&mut s.unapplied, &s.profile, &reqs, real);
-        let _ = cmd.send(Cmd::Write(reqs));
+        if cmd.send(Cmd::Write(reqs)).is_ok() {
+            s.writes_pending += 1;
+        }
         s.written = Some(img);
         if neighbours && let Some(pw) = &self.pipewire {
             pw.mute_mix_recording(s.file.desk.loopback.is_none());
@@ -542,25 +575,37 @@ impl Hub {
         let Some(s) = self.sessions.get_mut(inst) else { return };
         let p = s.profile.clone();
         let d = &s.file.desk;
+        self.dirty.insert(inst.to_string());
+        // Nothing reaches the card before the first run, nor before the
+        // deferred full write that waits for the kernel's controls (§6.4).
+        if s.write_when_ready || (s.written.is_none() && !s.file.first_run_done) {
+            return;
+        }
         let img = image::build(&p, d);
         let mut reqs = match &s.written {
             Some(old) => img.diff(old),
             None => img.full(p.unit("monitor").map(|u| (u, d.monitor.cut))),
         };
-        if d.monitor.level != before.monitor.level && d.monitor.level_origin == Origin::App {
+        // A level set by the app is sent even when it equals the model's
+        // value: after a knob turn the model's value is not the card's.
+        let (m, b) = (&d.monitor, &before.monitor);
+        if (m.level, m.level_origin) != (b.level, b.level_origin) && m.level_origin == Origin::App {
             reqs.extend(image::monitor_level(&p, d.monitor.level));
         }
-        if d.monitor.phones != before.monitor.phones && d.monitor.phones_origin == Origin::App {
+        if (m.phones, m.phones_origin) != (b.phones, b.phones_origin) && m.phones_origin == Origin::App {
             reqs.extend(image::phones_level(&p, d.monitor.phones));
         }
         track_unapplied(&mut s.unapplied, &p, &reqs, real);
-        if let Some(c) = &s.cmd
-            && !reqs.is_empty()
-            && c.send(Cmd::Write(reqs)).is_err()
+        if !reqs.is_empty()
+            && let Some(c) = &s.cmd
         {
-            tracing::error!("{inst}: the USB worker is gone");
-            s.cmd = None;
-            s.state = CardState::ReadOnly { reason: "the USB worker stopped; replug the interface".into() };
+            if c.send(Cmd::Write(reqs)).is_ok() {
+                s.writes_pending += 1;
+            } else {
+                tracing::error!("{inst}: the USB worker is gone");
+                s.cmd = None;
+                s.state = CardState::ReadOnly { reason: "the USB worker stopped; replug the interface".into() };
+            }
         }
         s.written = Some(img);
         if neighbours && let Some(pw) = &self.pipewire {
@@ -579,6 +624,7 @@ impl Hub {
         let Some(s) = self.sessions.get_mut(inst) else { return };
         match r {
             Report::Wrote { refused, .. } => {
+                s.writes_pending = s.writes_pending.saturating_sub(1);
                 for (r, why) in refused {
                     tracing::debug!("{inst}: not sent {r:?}: {why:?}");
                 }
@@ -606,7 +652,10 @@ impl Hub {
                 }
                 let clock_moved = clock_status(&s.profile, &s.clock) != clock_before;
                 let before = s.file.desk.clone();
-                adopt(&s.profile, &mut s.file.desk, &readings, false);
+                // Taken before a write still queued: the next read is current.
+                if s.writes_pending == 0 {
+                    adopt(&s.profile, &mut s.file.desk, &readings, false);
+                }
                 if s.file.desk == before {
                     if clock_moved {
                         self.broadcast();
@@ -642,14 +691,28 @@ impl Hub {
                     let _ = c.tx.try_send(ServerMsg::Event(Event::Meters { device: device.clone(), meters: m.clone() }));
                 }
             }
+            // The pattern again right after our rewrite: the rewrite could
+            // not clear it (registers it may not write), and writing again
+            // every check would toggle Mute speakers forever.
+            Report::PowerLoss(true) if s.power_rewritten => {}
+            // The kernel's mixer set the masters (all at minimum looks like
+            // a power-on): that is the Changed outside bar's business.
+            Report::PowerLoss(true) if s.changed_outside.is_some() => {}
             Report::PowerLoss(true) if s.written.is_some() => {
+                s.power_rewritten = true;
                 tracing::info!("{inst} lost power; writing the state again");
-                // A power-on leaves the headphones at −128 dB (protocol §12).
-                s.file.desk.monitor.phones = crate::desk::OFF_DB;
-                s.file.desk.monitor.phones_origin = Origin::Hardware;
+                // A power-on leaves the speakers and the headphones at
+                // −128 dB (protocol §12); the next read corrects the speakers
+                // if the knob has moved since.
+                let m = &mut s.file.desk.monitor;
+                m.phones = crate::desk::OFF_DB;
+                m.phones_origin = Origin::Hardware;
+                m.level = crate::desk::OFF_DB;
+                m.level_origin = Origin::Hardware;
                 self.write_full(inst);
             }
-            Report::PowerLoss(_) => {}
+            Report::PowerLoss(false) => s.power_rewritten = false,
+            Report::PowerLoss(true) => {}
             Report::Disconnected => {
                 // Until the scan drops it, nothing may pretend to reach it.
                 s.cmd = None;
@@ -735,7 +798,8 @@ impl Hub {
         let s = self.sessions.get_mut(&inst).unwrap();
         let before = s.file.desk.clone();
         let stepped = if undo { s.history.undo(&before) } else { s.history.redo(&before) };
-        let (_, desk) = stepped.ok_or_else(|| DaemonError::Nothing(if undo { "undo" } else { "redo" }.into()))?;
+        let (_, mut desk) = stepped.ok_or_else(|| DaemonError::Nothing(if undo { "undo" } else { "redo" }.into()))?;
+        desk.guard_bypass(&s.profile, &before);
         s.file.desk = desk;
         self.commit(&inst, &before);
         self.broadcast();
@@ -773,7 +837,7 @@ impl Hub {
                     }
                 }
                 if !op.is_volume() {
-                    s.history.record(op.describe(), before.clone(), s.file.desk.clone());
+                    s.history.record_gesture(op.describe(), op.gesture(), before.clone(), s.file.desk.clone());
                 }
                 self.commit(&inst, &before);
                 self.broadcast();
@@ -1122,7 +1186,11 @@ pub fn main() -> Result<()> {
             Box::new(bus::UsbBus),
         )
     };
+    let socket = cfg.socket.clone();
     let h = spawn(cfg, bus)?;
+    if std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some() {
+        std::thread::Builder::new().name("audient-tray".into()).spawn(move || crate::tray::run(socket))?;
+    }
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     for sig in [signal_hook::consts::SIGINT, signal_hook::consts::SIGTERM] {
         signal_hook::flag::register(sig, stop.clone())?;
@@ -1142,6 +1210,11 @@ pub fn connect(enc: Encoding) -> Result<ipc::Client, ipc::ClientError> {
     match ipc::Client::connect(&path, enc) {
         Err(ipc::ClientError::NotRunning) => {}
         other => return other,
+    }
+    // With the unit installed, systemd runs the driver: one stopped on
+    // purpose stays stopped (spec §5.1).
+    if !crate::runtime::simulated() && crate::ui::driver::unit().installed {
+        return Err(ipc::ClientError::NotRunning);
     }
     let exe = std::env::current_exe()?;
     // Its own process group, so Ctrl-C in `watch` does not take it down,

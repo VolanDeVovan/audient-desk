@@ -145,6 +145,19 @@ impl Op {
     }
 
     /// Text for the history list.
+    /// Ops a drag sends many of: the control they move. Consecutive ones on
+    /// the same control make one undo record (spec §5.5).
+    pub fn gesture(&self) -> Option<String> {
+        match self {
+            Op::SendLevel { input, mix, .. } => Some(format!("level {input} {mix}")),
+            Op::SendPan { input, mix, .. } => Some(format!("pan {input} {mix}")),
+            Op::Master { mix, .. } => Some(format!("master {mix}")),
+            Op::DimDepth { .. } => Some("dim depth".into()),
+            Op::AltTrim { .. } => Some("alt trim".into()),
+            _ => None,
+        }
+    }
+
     pub fn describe(&self) -> String {
         match self {
             Op::SendLevel { input, mix, db } => format!("{input} in {mix}: {}", fmt_db(*db)),
@@ -273,8 +286,11 @@ fn apply_inner(p: &Profile, d: &mut Desk, op: &Op) -> Result<(), OpError> {
             }
             let cur = d.output(output).unwrap().source.clone();
             if cur != *source && Desk::bypasses_knob(p, output, source) {
+                // Lowered to what the output plays now, which past the
+                // knob is the old mix's master, not the knob.
+                let heard = d.heard(p, output);
                 let lowered = match source {
-                    OutSource::Mix(m) => d.mix_idx(m).map(|i| d.mixes[i].master.min(d.monitor.level)),
+                    OutSource::Mix(m) => d.mix_idx(m).map(|i| d.mixes[i].master.min(heard)),
                     _ => None,
                 };
                 if !confirmed {

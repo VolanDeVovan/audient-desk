@@ -48,10 +48,9 @@ enum Cmd {
     },
     /// Speakers or headphones volume: `+1`, `-1` or a level such as `-30dB`.
     Volume {
-        #[arg(value_enum, default_value_t = Target::Speakers)]
-        target: Target,
-        #[arg(allow_hyphen_values = true)]
-        change: String,
+        /// `[speakers|phones] CHANGE`; speakers when only CHANGE is given.
+        #[arg(num_args = 1..=2, allow_hyphen_values = true, value_name = "[TARGET] CHANGE")]
+        args: Vec<String>,
         #[arg(long)]
         device: Option<String>,
     },
@@ -251,29 +250,47 @@ fn run_client(cmd: Cmd) -> Result<()> {
             }
         }
         Cmd::Watch { json } => {
+            use std::io::Write;
             let mut c = connect(json)?;
-            c.request(Req::Subscribe { meters: false })?;
-            loop {
-                match c.next_event()? {
-                    e if json => println!("{}", serde_json::to_string(&e)?),
-                    Event::Status(s) => println!("{}", cli::render_status(&s)),
-                    Event::Panel { device, what } => println!("{device}: {what} changed on the interface"),
-                    Event::Meters { .. } => {}
-                }
+            let mut out = std::io::stdout().lock();
+            // A closed pipe (`watch | head`, a widget that went away) ends
+            // the watch quietly.
+            let mut show = |e: &Event| -> Result<bool> {
+                let line = match e {
+                    _ if json => serde_json::to_string(e)?,
+                    Event::Status(s) => cli::render_status(s),
+                    Event::Panel { device, what } => format!("{device}: {what} changed on the interface"),
+                    Event::Meters { .. } => return Ok(true),
+                };
+                Ok(writeln!(out, "{line}").and_then(|_| out.flush()).is_ok())
+            };
+            // The state as it is now, then every change.
+            if let Reply::Status(s) = c.request(Req::Subscribe { meters: false })?
+                && !show(&Event::Status(s))?
+            {
+                return Ok(());
             }
+            while show(&c.next_event()?)? {}
         }
         Cmd::Set { path, value, yes, device } => {
             let mut c = connect(false)?;
             apply(&mut c, device, cli::parse_set(&path, &value, yes)?)?;
         }
-        Cmd::Volume { target, change, device } => {
+        Cmd::Volume { args, device } => {
+            let (t, change) = match &args[..] {
+                [change] => (VolumeTarget::Speakers, change),
+                [target, change] => (
+                    match Target::from_str(target, true).map_err(|_| anyhow!("{target}: say speakers or phones"))? {
+                        Target::Speakers => VolumeTarget::Speakers,
+                        Target::Phones => VolumeTarget::Phones,
+                    },
+                    change,
+                ),
+                _ => unreachable!("clap takes one or two"),
+            };
             let mut c = connect(false)?;
             let desk = desk_of(&mut c, &device)?;
-            let t = match target {
-                Target::Speakers => VolumeTarget::Speakers,
-                Target::Phones => VolumeTarget::Phones,
-            };
-            apply(&mut c, device, cli::volume(&desk, t, &change)?)?;
+            apply(&mut c, device, cli::volume(&desk, t, change)?)?;
         }
         Cmd::Cut { action } => switch(action, "cut")?,
         Cmd::Dim { action } => switch(action, "dim")?,
@@ -414,4 +431,21 @@ fn run_lab(cmd: LabCmd) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    /// clap checks a command's definition only when it is parsed; this
+    /// parses every one of them.
+    #[test]
+    fn the_command_line_is_well_formed() {
+        Cli::command().debug_assert();
+        for args in [&["volume", "-1"][..], &["volume", "phones", "-30dB"], &["volume", "speakers", "+2"]] {
+            let cli = Cli::try_parse_from(std::iter::once("audient-desk").chain(args.iter().copied())).unwrap();
+            assert!(matches!(cli.cmd, Cmd::Volume { .. }), "{args:?}");
+        }
+    }
 }

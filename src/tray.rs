@@ -1,0 +1,399 @@
+//! The tray icon (spec §8.7): a StatusNotifierItem in the daemon's
+//! process, talking to the daemon over its own socket like any client.
+
+use std::path::PathBuf;
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::Duration;
+
+use ksni::blocking::TrayMethods;
+use ksni::menu::{CheckmarkItem, RadioGroup, RadioItem, StandardItem, SubMenu};
+use ksni::{MenuItem, Orientation, ToolTip};
+
+use crate::cli::{self, VolumeTarget};
+use crate::desk::ops::Op;
+use crate::desk::{Desk, Listen, OutSource};
+use crate::ipc::{Client, DeviceStatus, Encoding, Event, PresetInfo, Reply, Req};
+use crate::profile::{self, OutKind};
+
+/// The four icons of spec §8.7.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Look {
+    Normal,
+    /// Quieter, or the speakers in mono / one side.
+    Quieter,
+    Muted,
+    Disconnected,
+}
+
+impl Look {
+    pub fn of(desk: Option<&Desk>) -> Look {
+        let Some(d) = desk else { return Look::Disconnected };
+        let m = &d.monitor;
+        if m.cut {
+            Look::Muted
+        } else if m.dim || m.listen != Listen::Stereo {
+            Look::Quieter
+        } else {
+            Look::Normal
+        }
+    }
+
+    fn icon(self) -> &'static str {
+        match self {
+            Look::Normal => "audient-desk-tray-normal",
+            Look::Quieter => "audient-desk-tray-dim",
+            Look::Muted => "audient-desk-tray-cut",
+            Look::Disconnected => "audient-desk-tray-disconnected",
+        }
+    }
+}
+
+enum Cmd {
+    Apply(Op),
+    /// Wheel steps on the volume the knob changed last.
+    Step(i32),
+    Preset(String),
+    OpenMixer,
+    Quit,
+    Refresh,
+}
+
+struct DeskTray {
+    device: Option<DeviceStatus>,
+    presets: Vec<PresetInfo>,
+    tx: Sender<Cmd>,
+}
+
+impl DeskTray {
+    fn send(&self, c: Cmd) {
+        let _ = self.tx.send(c);
+    }
+}
+
+/// The headphone output's key and the mix it plays.
+fn phones(d: &DeviceStatus) -> Option<(String, Option<String>)> {
+    let p = profile::by_model(&d.model)?;
+    let o = p.file.outputs.iter().find(|o| o.kind == OutKind::Phones)?;
+    let playing = d.desk.outputs.iter().find(|x| x.key == o.key).and_then(|x| match &x.source {
+        OutSource::Mix(m) => Some(m.clone()),
+        _ => None,
+    });
+    Some((o.key.clone(), playing))
+}
+
+impl ksni::Tray for DeskTray {
+    fn id(&self) -> String {
+        "audient-desk".into()
+    }
+
+    fn title(&self) -> String {
+        "audient-desk".into()
+    }
+
+    fn icon_name(&self) -> String {
+        Look::of(self.device.as_ref().map(|d| &d.desk)).icon().into()
+    }
+
+    fn icon_theme_path(&self) -> String {
+        icon_dir().map(|d| d.display().to_string()).unwrap_or_default()
+    }
+
+    fn tool_tip(&self) -> ToolTip {
+        let description = match &self.device {
+            None => "No interface".to_string(),
+            Some(d) => {
+                let m = &d.desk.monitor;
+                let mut s = format!("Speakers {}", crate::ui::model::fmt_level(m.level));
+                if m.cut {
+                    s += " · muted";
+                } else if m.dim {
+                    s += " · quieter";
+                }
+                if let Some(p) = &d.preset {
+                    s += &format!("\nPreset {p}{}", if d.preset_changed { " (changed)" } else { "" });
+                }
+                s
+            }
+        };
+        ToolTip {
+            title: self.device.as_ref().map(|d| d.name.clone()).unwrap_or_else(|| "audient-desk".into()),
+            description,
+            ..Default::default()
+        }
+    }
+
+    fn activate(&mut self, _x: i32, _y: i32) {
+        self.send(Cmd::OpenMixer);
+    }
+
+    fn secondary_activate(&mut self, _x: i32, _y: i32) {
+        if let Some(d) = &self.device {
+            self.send(Cmd::Apply(Op::Cut { on: !d.desk.monitor.cut }));
+        }
+    }
+
+    fn scroll(&mut self, delta: i32, orientation: Orientation) {
+        if orientation == Orientation::Vertical && delta != 0 {
+            // Most hosts send ±120 per notch, some ±1.
+            let steps = if delta.abs() >= 120 { delta / 120 } else { delta };
+            self.send(Cmd::Step(-steps));
+        }
+    }
+
+    fn menu_about_to_show(&mut self) {
+        self.send(Cmd::Refresh);
+    }
+
+    fn menu(&self) -> Vec<MenuItem<Self>> {
+        let mut items: Vec<MenuItem<Self>> = vec![
+            StandardItem { label: "Open mixer".into(), activate: Box::new(|t: &mut Self| t.send(Cmd::OpenMixer)), ..Default::default() }
+                .into(),
+            MenuItem::Separator,
+        ];
+        if let Some(d) = &self.device {
+            let m = &d.desk.monitor;
+            let (cut, dim) = (m.cut, m.dim);
+            items.push(
+                CheckmarkItem {
+                    label: "Mute speakers".into(),
+                    checked: cut,
+                    activate: Box::new(move |t: &mut Self| t.send(Cmd::Apply(Op::Cut { on: !cut }))),
+                    ..Default::default()
+                }
+                .into(),
+            );
+            items.push(
+                CheckmarkItem {
+                    label: "Quieter".into(),
+                    checked: dim,
+                    activate: Box::new(move |t: &mut Self| t.send(Cmd::Apply(Op::Dim { on: !dim }))),
+                    ..Default::default()
+                }
+                .into(),
+            );
+            if let (Some((out, playing)), Some(p)) = (phones(d), profile::by_model(&d.model)) {
+                let keys: Vec<String> = d.desk.mixes.iter().map(|m| m.key.clone()).collect();
+                let options = d
+                    .desk
+                    .mixes
+                    .iter()
+                    .enumerate()
+                    .map(|(k, m)| RadioItem {
+                        label: if d.desk.mix_empty(&p, k) { format!("{} (empty)", m.name) } else { m.name.clone() },
+                        ..Default::default()
+                    })
+                    .collect();
+                let selected = playing.and_then(|m| keys.iter().position(|k| *k == m)).unwrap_or(usize::MAX);
+                items.push(
+                    SubMenu {
+                        label: "Headphones play".into(),
+                        submenu: vec![
+                            RadioGroup {
+                                selected,
+                                select: Box::new(move |t: &mut Self, i| {
+                                    if let Some(k) = keys.get(i) {
+                                        t.send(Cmd::Apply(Op::OutputSource {
+                                            output: out.clone(),
+                                            source: OutSource::Mix(k.clone()),
+                                            confirmed: false,
+                                        }));
+                                    }
+                                }),
+                                options,
+                            }
+                            .into(),
+                        ],
+                        ..Default::default()
+                    }
+                    .into(),
+                );
+            }
+            let names: Vec<String> = self.presets.iter().map(|p| p.name.clone()).collect();
+            if !names.is_empty() {
+                let selected = d.preset.as_ref().and_then(|c| names.iter().position(|n| n == c)).unwrap_or(usize::MAX);
+                let options = self
+                    .presets
+                    .iter()
+                    .map(|p| RadioItem {
+                        label: if d.preset.as_ref() == Some(&p.name) && d.preset_changed {
+                            format!("{} (changed)", p.name)
+                        } else {
+                            p.name.clone()
+                        },
+                        ..Default::default()
+                    })
+                    .collect();
+                items.push(
+                    SubMenu {
+                        label: "Preset".into(),
+                        submenu: vec![
+                            RadioGroup {
+                                selected,
+                                select: Box::new(move |t: &mut Self, i| {
+                                    if let Some(n) = names.get(i) {
+                                        t.send(Cmd::Preset(n.clone()));
+                                    }
+                                }),
+                                options,
+                            }
+                            .into(),
+                        ],
+                        ..Default::default()
+                    }
+                    .into(),
+                );
+            }
+            items.push(MenuItem::Separator);
+        }
+        items.push(
+            StandardItem { label: "Quit driver".into(), activate: Box::new(|t: &mut Self| t.send(Cmd::Quit)), ..Default::default() }.into(),
+        );
+        items
+    }
+}
+
+/// Where the tray icons are installed next to the binary
+/// (`bin/../share/icons`), for hosts that do not search the theme.
+fn icon_dir() -> Option<PathBuf> {
+    let d = std::env::current_exe().ok()?.parent()?.parent()?.join("share/icons");
+    d.is_dir().then_some(d)
+}
+
+/// Run the tray until the daemon goes away. Returns at once if there is
+/// no session bus or no tray host.
+pub fn run(socket: PathBuf) {
+    let (tx, rx) = channel();
+    let tray = DeskTray { device: None, presets: Vec::new(), tx };
+    let handle = match tray.spawn() {
+        Ok(h) => h,
+        Err(e) => {
+            tracing::info!("no tray: {e}");
+            return;
+        }
+    };
+    let events = {
+        let handle = handle.clone();
+        let socket = socket.clone();
+        std::thread::Builder::new()
+            .name("audient-tray-events".into())
+            .spawn(move || {
+                let Ok(mut c) = Client::connect(&socket, Encoding::Binary) else { return };
+                let first = match c.request(Req::Subscribe { meters: false }) {
+                    Ok(Reply::Status(s)) => s,
+                    _ => return,
+                };
+                handle.update(|t| t.device = first.devices.into_iter().next());
+                while let Ok(e) = c.next_event() {
+                    if let Event::Status(s) = e {
+                        handle.update(|t| t.device = s.devices.into_iter().next());
+                    }
+                }
+            })
+            .ok()
+    };
+    commands(&socket, rx, &handle);
+    handle.shutdown().wait();
+    drop(events);
+}
+
+fn commands(socket: &std::path::Path, rx: Receiver<Cmd>, handle: &ksni::blocking::Handle<DeskTray>) {
+    let mut client: Option<Client> = None;
+    let mut refresh = true;
+    loop {
+        let cmd = match rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(c) => Some(c),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
+            Err(_) => return,
+        };
+        if handle.is_closed() {
+            return;
+        }
+        if client.is_none() {
+            client = Client::connect(socket, Encoding::Binary).ok();
+        }
+        let Some(c) = client.as_mut() else {
+            if !socket.exists() {
+                return;
+            }
+            continue;
+        };
+        let r = match cmd {
+            None => Ok(()),
+            Some(Cmd::Refresh) => {
+                refresh = true;
+                Ok(())
+            }
+            Some(Cmd::Apply(op)) => c.request(Req::Apply { device: None, op }).map(drop),
+            Some(Cmd::Step(n)) => {
+                let d = handle.update(|t| t.device.clone()).flatten();
+                match d {
+                    Some(d) => {
+                        let target = if d.desk.monitor.knob_last.as_deref() == Some("phones") {
+                            VolumeTarget::Phones
+                        } else {
+                            VolumeTarget::Speakers
+                        };
+                        match cli::volume(&d.desk, target, &format!("{n:+}")) {
+                            Ok(op) => c.request(Req::Apply { device: None, op }).map(drop),
+                            Err(_) => Ok(()),
+                        }
+                    }
+                    None => Ok(()),
+                }
+            }
+            Some(Cmd::Preset(name)) => {
+                // The tray has no room for the confirmation: a preset that
+                // needs one is left for the window.
+                let r = c.request(Req::PresetLoad { device: None, name, confirmed: false });
+                if r.is_err() {
+                    open_mixer();
+                }
+                Ok(())
+            }
+            Some(Cmd::OpenMixer) => {
+                open_mixer();
+                Ok(())
+            }
+            Some(Cmd::Quit) => {
+                let _ = c.request(Req::Quit);
+                return;
+            }
+        };
+        if r.is_err() {
+            client = None;
+            continue;
+        }
+        if refresh && let Ok(Reply::Presets(v)) = c.request(Req::Presets { device: None }) {
+            refresh = false;
+            handle.update(|t| t.presets = v);
+        }
+    }
+}
+
+fn open_mixer() {
+    if let Ok(exe) = std::env::current_exe() {
+        let _ = std::process::Command::new(exe)
+            .arg("mixer")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_icon_follows_mute_then_quieter_or_mono() {
+        let p = profile::by_model("id14mk2").unwrap();
+        let mut d = Desk::factory(&p);
+        assert_eq!(Look::of(None), Look::Disconnected);
+        assert_eq!(Look::of(Some(&d)), Look::Normal);
+        d.monitor.listen = Listen::Mono;
+        assert_eq!(Look::of(Some(&d)), Look::Quieter);
+        d.monitor.cut = true;
+        assert_eq!(Look::of(Some(&d)), Look::Muted);
+    }
+}

@@ -160,7 +160,9 @@ pub struct App {
     /// Clip lights stay on until clicked: the firmware clears its own flag.
     clip_in: Vec<bool>,
     clip_bus: Vec<bool>,
-    requests: Arc<Mutex<Option<Client>>>,
+    /// Requests go to one thread in the order they were made: a drag's
+    /// last value must be the last applied.
+    requests: std::sync::mpsc::Sender<Job>,
 }
 
 pub fn run() -> iced::Result {
@@ -168,6 +170,8 @@ pub fn run() -> iced::Result {
         .title("audient-desk")
         .theme(|_: &App| App::theme())
         .subscription(App::subscription)
+        // `window` replaces all window settings, so the size comes after.
+        .window(iced::window::Settings { min_size: Some(iced::Size::new(900.0, 560.0)), ..Default::default() })
         .window_size((1200.0, 760.0))
         .run()
 }
@@ -205,7 +209,7 @@ impl App {
             holds_bus: vec![],
             clip_in: vec![],
             clip_bus: vec![],
-            requests: Arc::new(Mutex::new(None)),
+            requests: request_thread(),
         };
         (app, Task::none())
     }
@@ -280,27 +284,15 @@ impl App {
     }
 
     fn send_then(&self, req: Req, ok: impl Fn(Reply) -> Message + Send + 'static) -> Task<Message> {
-        let requests = self.requests.clone();
+        let (back, answer) = iced::futures::channel::oneshot::channel();
+        let _ = self.requests.send((req.clone(), back));
         let op = match &req {
             Req::Apply { op, .. } => Some(op.clone()),
             _ => None,
         };
         Task::perform(
             async move {
-                tokio::task::spawn_blocking(move || {
-                    let mut guard = requests.lock().unwrap();
-                    if guard.is_none() {
-                        *guard = Some(crate::daemon::connect(Encoding::Binary)?);
-                    }
-                    let r = guard.as_mut().unwrap().request(req);
-                    if matches!(r, Err(crate::ipc::ClientError::Io(_) | crate::ipc::ClientError::NotRunning)) {
-                        *guard = None;
-                    }
-                    r
-                })
-                .await
-                .map_err(|e| crate::ipc::ClientError::Io(std::io::Error::other(e)))
-                .and_then(|r| r)
+                answer.await.unwrap_or_else(|_| Err(crate::ipc::ClientError::Io(std::io::Error::other("the request thread stopped"))))
             },
             move |r| match r {
                 Ok(reply) => ok(reply),
@@ -364,7 +356,13 @@ impl App {
                 self.older = Some(v);
                 self.status = None;
             }
-            Message::Apply(op) => return self.apply(op),
+            Message::Apply(op) => {
+                // A choice in an output's menu closes it.
+                if matches!(op, Op::OutputSource { .. } | Op::Loopback { .. }) {
+                    self.menu = None;
+                }
+                return self.apply(op);
+            }
             Message::Fader(input, mix, db) => return self.apply(Op::SendLevel { input, mix: self.mix_key(mix), db }),
             Message::Master(k, db) => return self.apply(Op::Master { mix: self.mix_key(k), db }),
             Message::Speakers(db) => return self.apply(Op::MonitorLevel { db }),
@@ -801,7 +799,7 @@ impl App {
             let out = p.output(output).map(|o| o.label.clone()).unwrap_or_else(|| output.clone());
             return Some(card(column![
                 text(format!("{name}: {out} will bypass the volume knob")).size(18),
-                text("The knob on the interface will no longer change what it plays.").color(DIM),
+                text("The knob, Mute speakers and Quieter will no longer change what it plays.").color(DIM),
                 row![
                     button(text("Cancel")).on_press(Message::CancelSheet),
                     button(text("Load")).on_press(Message::PresetLoad(name.clone(), true))
@@ -820,7 +818,7 @@ impl App {
             };
             return Some(card(column![
                 text(format!("{name} will bypass the volume knob")).size(18),
-                text("The knob on the interface will no longer change what it plays.").color(DIM),
+                text("The knob, Mute speakers and Quieter will no longer change what it plays.").color(DIM),
                 text(what).color(DIM),
                 row![button(text("Cancel")).on_press(Message::Confirm(false)), button(text("Switch")).on_press(Message::Confirm(true))]
                     .spacing(8),
@@ -853,6 +851,34 @@ fn hotkey(e: iced::Event, status: iced::event::Status, _: iced::window::Id) -> O
         (false, false, false, "3") => Some(Hotkey::EditMix(2)),
         _ => None,
     }
+}
+
+type Job = (Req, iced::futures::channel::oneshot::Sender<Result<Reply, crate::ipc::ClientError>>);
+
+fn request_thread() -> std::sync::mpsc::Sender<Job> {
+    let (tx, rx) = std::sync::mpsc::channel::<Job>();
+    std::thread::Builder::new()
+        .name("audient-requests".into())
+        .spawn(move || {
+            let mut client: Option<Client> = None;
+            for (req, back) in rx {
+                let r = match &mut client {
+                    Some(c) => c.request(req),
+                    None => crate::daemon::connect(Encoding::Binary).and_then(|mut c| {
+                        let r = c.request(req);
+                        client = Some(c);
+                        r
+                    }),
+                };
+                // A broken connection is made again for the next request.
+                if matches!(r, Err(crate::ipc::ClientError::Io(_) | crate::ipc::ClientError::NotRunning)) {
+                    client = None;
+                }
+                let _ = back.send(r);
+            }
+        })
+        .expect("spawn the request thread");
+    tx
 }
 
 fn fetch_unit() -> Task<Message> {

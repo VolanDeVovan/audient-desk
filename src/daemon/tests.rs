@@ -143,10 +143,21 @@ fn power_loss_is_noticed_and_the_state_written_again() {
     wait(|| status(&mut c).devices.len() == 1);
     first_run(&mut c);
     wait(|| phones_on_a(&rig.card));
+    c.request(Req::Apply { device: None, op: Op::PhonesLevel { db: -20.0 } }).unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    let sent_before = rig.card.received().len();
     // Losing power without a new USB address: only the pattern tells.
     rig.card.lose_power_keep_address();
     assert!(!phones_on_a(&rig.card));
     wait(|| phones_on_a(&rig.card) && mic1_in_a(&rig.card));
+    // The rewrite leaves both volumes where the power-on put them.
+    let volume = |r: &crate::protocol::Setup| {
+        let (unit, cs) = ((r.index >> 8) as u8, (r.value >> 8) as u8);
+        r.request_type == 0x21 && ((unit == 0x36 && cs == 0x12) || (unit == 0x0a && cs == 2))
+    };
+    assert!(!rig.card.received()[sent_before..].iter().any(volume), "a volume was written after the power loss");
+    let m = status(&mut c).devices.remove(0).desk.monitor;
+    assert_eq!(m.phones, crate::desk::OFF_DB);
 }
 
 #[test]
@@ -292,4 +303,39 @@ fn reset_returns_to_the_first_run_and_presets_travel_as_toml() {
     assert!(list.iter().any(|p| p.name == "Mine" && !p.builtin));
     let bad = toml.replace("id14mk2", "id44mk2");
     assert!(c.request(Req::PresetImport { device: None, toml: bad }).is_err());
+}
+
+#[test]
+fn undo_into_a_bypass_plays_no_louder_than_the_knob() {
+    let rig = Rig::new("undo-bypass", SimCard::new());
+    let mut c = rig.client(Encoding::Binary);
+    wait(|| status(&mut c).devices.len() == 1);
+    first_run(&mut c);
+    let apply = |c: &mut Client, op| c.request(Req::Apply { device: None, op }).unwrap();
+    apply(&mut c, Op::MonitorLevel { db: -10.0 });
+    apply(&mut c, Op::OutputSource { output: "speakers".into(), source: OutSource::Mix("a".into()), confirmed: true });
+    apply(&mut c, Op::OutputSource { output: "speakers".into(), source: OutSource::Mix("main".into()), confirmed: false });
+    apply(&mut c, Op::MonitorLevel { db: -50.0 });
+    c.request(Req::Undo { device: None }).unwrap();
+    let d = status(&mut c).devices.remove(0).desk;
+    assert_eq!(d.output("speakers").unwrap().source, OutSource::Mix("a".into()));
+    assert!(d.mixes[1].master <= -50.0, "master A {}", d.mixes[1].master);
+}
+
+#[test]
+fn a_headphone_level_after_a_knob_turn_is_sent_even_if_the_model_had_it() {
+    let rig = Rig::new("phones-again", SimCard::new());
+    let mut c = rig.client(Encoding::Binary);
+    wait(|| status(&mut c).devices.len() == 1);
+    first_run(&mut c);
+    let raw = |card: &SimCard| f32::from(card.state().out_vol[4]) / 256.0;
+    c.request(Req::Apply { device: None, op: Op::PhonesLevel { db: -20.0 } }).unwrap();
+    wait(|| (raw(&rig.card) + 20.0).abs() < 0.1);
+    // A turn right after our own write folds into its flag (protocol §11).
+    std::thread::sleep(crate::device::OWN_WINDOW);
+    rig.card.select_knob(crate::sim::KnobRole::Phones);
+    rig.card.turn_knob(-30.0);
+    wait(|| status(&mut c).devices[0].desk.monitor.phones_origin != crate::desk::Origin::App);
+    c.request(Req::Apply { device: None, op: Op::PhonesLevel { db: -20.0 } }).unwrap();
+    wait(|| (raw(&rig.card) + 20.0).abs() < 0.1);
 }

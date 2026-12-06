@@ -2,11 +2,17 @@
 //! One gesture is one record. Volume belongs to the knob and is never
 //! taken back by an undo.
 
+use std::time::{Duration, Instant};
+
 use serde_json::Value;
 
 use super::Desk;
 
 const LIMIT: usize = 200;
+
+/// A pause longer than this between two moves of one control starts a new
+/// record.
+const GESTURE_GAP: Duration = Duration::from_millis(1500);
 
 /// One gesture: the desk before and right after it.
 #[derive(Debug, Clone)]
@@ -14,6 +20,8 @@ struct Step {
     what: String,
     before: Desk,
     after: Desk,
+    /// The control a drag moves, and when it last moved.
+    gesture: Option<(String, Instant)>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -25,10 +33,26 @@ pub struct History {
 impl History {
     /// Remember the change named `what`, from `before` to `after`.
     pub fn record(&mut self, what: String, before: Desk, after: Desk) {
+        self.record_gesture(what, None, before, after);
+    }
+
+    /// Like `record`, but a move of the same control soon after the last
+    /// one extends that record instead of adding one.
+    pub fn record_gesture(&mut self, what: String, gesture: Option<String>, before: Desk, after: Desk) {
+        let now = Instant::now();
+        if let (Some(g), Some(last)) = (&gesture, self.undo.last_mut())
+            && self.redo.is_empty()
+            && last.gesture.as_ref().is_some_and(|(k, t)| k == g && now.duration_since(*t) < GESTURE_GAP)
+        {
+            last.after = after;
+            last.what = what;
+            last.gesture = Some((g.clone(), now));
+            return;
+        }
         if self.undo.len() == LIMIT {
             self.undo.remove(0);
         }
-        self.undo.push(Step { what, before, after });
+        self.undo.push(Step { what, before, after, gesture: gesture.map(|g| (g, now)) });
         self.redo.clear();
     }
 
@@ -43,14 +67,14 @@ impl History {
     pub fn undo(&mut self, current: &Desk) -> Option<(String, Desk)> {
         let step = self.undo.pop()?;
         let d = step_back(current, &step.after, &step.before);
-        self.redo.push(step.clone());
+        self.redo.push(Step { gesture: None, ..step.clone() });
         Some((step.what, d))
     }
 
     pub fn redo(&mut self, current: &Desk) -> Option<(String, Desk)> {
         let step = self.redo.pop()?;
         let d = step_back(current, &step.before, &step.after);
-        self.undo.push(step.clone());
+        self.undo.push(Step { gesture: None, ..step.clone() });
         Some((step.what, d))
     }
 }
@@ -127,6 +151,23 @@ mod tests {
         h.undo(&redone).unwrap();
         h.record("x".into(), redone.clone(), redone.clone());
         assert!(h.can_redo().is_none());
+    }
+
+    #[test]
+    fn a_drag_is_one_record() {
+        let p = by_model("id14mk2").unwrap();
+        let mut h = History::default();
+        let mut d = Desk::factory(&p);
+        let start = d.inputs[0].sends[1].level;
+        for db in [-3.0, -6.0, -9.0] {
+            let op = Op::SendLevel { input: "mic1".into(), mix: "a".into(), db };
+            let before = d.clone();
+            apply(&p, &mut d, &op).unwrap();
+            h.record_gesture(op.describe(), op.gesture(), before, d.clone());
+        }
+        let (_, undone) = h.undo(&d).unwrap();
+        assert_eq!(undone.inputs[0].sends[1].level, start);
+        assert!(h.can_undo().is_none());
     }
 
     #[test]

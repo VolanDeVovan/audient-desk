@@ -376,6 +376,51 @@ impl Desk {
     }
 
     /// Line outputs on anything but Main bypass the monitor knob (spec §6.2).
+    /// The level an output plays at now, as far as the host can tell: the
+    /// knob for a mix through the knob, the mix's master past it, full
+    /// scale for a computer pair past it.
+    pub fn heard(&self, p: &Profile, output: &str) -> f32 {
+        let Some(o) = self.output(output) else { return self.monitor.level };
+        if !Desk::bypasses_knob(p, output, &o.source) {
+            return self.monitor.level;
+        }
+        let master = |m: &str| self.mix_idx(m).map_or(0.0, |i| self.mixes[i].master);
+        match &o.source {
+            OutSource::Mix(m) => master(m),
+            OutSource::Split(a, b) => master(a).max(master(b)),
+            OutSource::Direct(_) => 0.0,
+        }
+    }
+
+    /// After a change that did not ask (undo, redo): an output that now
+    /// goes past the knob plays no louder than it did before (spec §6.2).
+    /// A computer pair has no master to lower, so such an output keeps its
+    /// source.
+    pub fn guard_bypass(&mut self, p: &Profile, before: &Desk) {
+        for k in 0..self.outputs.len() {
+            let key = self.outputs[k].key.clone();
+            let new = self.outputs[k].source.clone();
+            let Some(old) = before.output(&key).map(|o| o.source.clone()) else { continue };
+            if new == old || !Desk::bypasses_knob(p, &key, &new) {
+                continue;
+            }
+            let reference = before.heard(p, &key);
+            let mixes: Vec<&String> = match &new {
+                OutSource::Mix(m) => vec![m],
+                OutSource::Split(a, b) => vec![a, b],
+                OutSource::Direct(_) => {
+                    self.outputs[k].source = old;
+                    continue;
+                }
+            };
+            for m in mixes {
+                if let Some(i) = self.mix_idx(m) {
+                    self.mixes[i].master = self.mixes[i].master.min(reference);
+                }
+            }
+        }
+    }
+
     pub fn bypasses_knob(p: &Profile, output: &str, source: &OutSource) -> bool {
         let Some(o) = p.output(output) else { return false };
         if o.kind != OutKind::Line {

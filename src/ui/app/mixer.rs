@@ -278,6 +278,19 @@ impl App {
         } else {
             "dB"
         };
+        // The card does not report the headphone knob (spec §6.3): after a
+        // turn or a restart the model's value is not the card's, so the
+        // knob shows no value and a drag or wheel starts from −∞, as the
+        // CLI does.
+        let phones_known = matches!(m.phones_origin, crate::desk::Origin::App | crate::desk::Origin::Hardware);
+        let phones_knob = if phones_known {
+            // Set here and never read back (spec §8.3): marked.
+            let unit = if m.phones_origin == crate::desk::Origin::App { "dB · set here" } else { "dB" };
+            Knob { db: m.phones, label: fmt_level(m.phones), unit: unit.into(), big: false, on_change: Message::Phones }
+        } else {
+            let why = if m.phones_origin == crate::desk::Origin::Knob { "set on the interface" } else { "not known" };
+            Knob { db: OFF_DB, label: "?".into(), unit: why.into(), big: false, on_change: Message::Phones }
+        };
         let knobs = row![
             column![
                 canvas(Knob { db: m.level, label: spk_label, unit: spk_unit.into(), big: true, on_change: Message::Speakers })
@@ -289,9 +302,7 @@ impl App {
             .align_x(Alignment::Center)
             .spacing(2),
             column![
-                canvas(Knob { db: m.phones, label: fmt_level(m.phones), unit: "dB".into(), big: false, on_change: Message::Phones })
-                    .width(100)
-                    .height(100),
+                canvas(phones_knob).width(100).height(100),
                 text("Headphones").size(13),
                 knob_badge(m.knob_last.as_deref() == Some("phones")),
                 toggle_btn("Mute", m.phones_mute, widgets::RED, Message::Apply(Op::PhonesMute { on: !m.phones_mute })),
@@ -307,15 +318,58 @@ impl App {
                 .style(move |_, _| pill(on, widgets::AMBER, false))
                 .on_press(msg)
         };
+        // The value beside Quieter and Second speakers: drag or wheel.
+        let amount = |v: f32, max: f32, make: fn(f32) -> Op| -> Element<'a, Message> {
+            canvas(widgets::DragValue {
+                value: v,
+                kind: widgets::Value::Level { max },
+                color: TEXT,
+                faint: false,
+                on_change: Box::new(move |db| Message::Apply(make(db))),
+                on_edit: Message::Done(Ok(())),
+            })
+            .width(64)
+            .height(30)
+            .into()
+        };
+        // Talkback while held; the source is any visible mic.
+        let mics: Vec<TalkSource> = std::iter::once(TalkSource(None, "No source".into()))
+            .chain(
+                p.file
+                    .inputs
+                    .iter()
+                    .filter(|i| i.kind == crate::profile::InputKind::Analogue)
+                    .filter_map(|i| desk.input_idx(&i.key).map(|k| TalkSource(Some(i.key.clone()), desk.inputs[k].name.clone()))),
+            )
+            .collect();
+        let current = mics.iter().find(|s| s.0 == m.talkback_source).cloned();
+        let talk = mouse_area(
+            container(text(if m.talkback { "Talking" } else { "Hold to talk" }).size(13).align_x(Alignment::Center).width(Length::Fill))
+                .padding([6, 4])
+                .width(Length::Fill)
+                .style(move |_| panel_style(if m.talkback { widgets::GREEN } else { Color::from_rgb(0.16, 0.165, 0.18) })),
+        )
+        .on_press(Message::Apply(Op::Talkback { on: true }))
+        .on_release(Message::Apply(Op::Talkback { on: false }));
         let listen = |l: Listen, label: &'static str| {
             toggle_btn(label, m.listen == l, TEXT, Message::Apply(Op::Listen { mode: l })).width(Length::Fill)
         };
         let volume = column![
             text("Volume").color(DIM).size(13),
             knobs,
-            wide(format!("Quieter  {}", fmt_level(m.dim_depth)), "DIM", m.dim, Message::Apply(Op::Dim { on: !m.dim })),
+            row![
+                wide("Quieter".into(), "DIM", m.dim, Message::Apply(Op::Dim { on: !m.dim })),
+                amount(m.dim_depth, 0.0, |db| Op::DimDepth { db })
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
             wide("Mute speakers".into(), "CUT", m.cut, Message::Apply(Op::Cut { on: !m.cut })),
-            wide(format!("Second speakers  trim {}", fmt_level(m.alt_trim)), "ALT", m.alt, Message::Apply(Op::Alt { on: !m.alt })),
+            row![
+                wide("Second speakers".into(), "ALT", m.alt, Message::Apply(Op::Alt { on: !m.alt })),
+                amount(m.alt_trim, 12.0, |db| Op::AltTrim { db })
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
             text("Speakers play").color(DIM).size(13),
             row![
                 listen(Listen::Stereo, "Stereo"),
@@ -325,7 +379,14 @@ impl App {
             ]
             .spacing(2),
             text("Talkback").color(DIM).size(13),
-            toggle_btn("Talk", m.talkback, widgets::GREEN, Message::Apply(Op::Talkback { on: !m.talkback })).width(Length::Fill),
+            row![
+                talk,
+                iced::widget::pick_list(mics, current, |s: TalkSource| Message::Apply(Op::TalkbackSource { input: s.0 }))
+                    .text_size(12)
+                    .width(120)
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
         ]
         .spacing(8);
         container(scrollable(column![outs, volume].spacing(18).padding(12)))
@@ -412,5 +473,15 @@ impl App {
             }
         }
         container(items).padding(6).style(|_| panel_style(Color::from_rgb(0.15, 0.155, 0.17))).into()
+    }
+}
+
+/// A talkback source in the pick list: an input key, or none.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct TalkSource(Option<String>, String);
+
+impl std::fmt::Display for TalkSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.1)
     }
 }

@@ -95,11 +95,13 @@ pub fn output_rows(p: &Profile, d: &Desk, editing: usize) -> Vec<OutputRow> {
             _ => None,
         };
         let bypass = Desk::bypasses_knob(p, &o.key, &o.source);
-        let is_off = (o.key == "alt" && !d.monitor.alt) || (o.key == "speakers" && d.monitor.alt);
+        // Mute speakers, Quieter and Second speakers act on the monitor
+        // feed only (protocol §8): an output past the knob ignores them.
+        let is_off = !bypass && ((o.key == "alt" && !d.monitor.alt) || (o.key == "speakers" && d.monitor.alt));
         let vol = if phones { d.monitor.phones } else { d.monitor.level };
         let why = if is_off {
             None
-        } else if (!phones && d.monitor.cut) || (phones && d.monitor.phones_mute) {
+        } else if (!phones && !bypass && d.monitor.cut) || (phones && d.monitor.phones_mute) {
             Some("muted".to_string())
         } else if !bypass && vol <= -59.5 {
             Some("volume −∞".to_string())
@@ -117,8 +119,21 @@ pub fn output_rows(p: &Profile, d: &Desk, editing: usize) -> Vec<OutputRow> {
             let sub = match &o.source {
                 OutSource::Direct(pk) => d.pair(pk).map(|x| x.name.clone()).unwrap_or_else(|| pk.clone()),
                 OutSource::Split(a, b) => format!("{} left · {} right", d.mix_name(a), d.mix_name(b)),
+                OutSource::Mix(_) if bypass && d.monitor.cut => format!("{} · knob bypassed, Mute speakers has no effect", def.hw_name),
                 OutSource::Mix(_) if bypass => format!("{} · knob bypassed", def.hw_name),
                 OutSource::Mix(_) if !phones && d.monitor.dim => format!("{} · quieter", def.hw_name),
+                // Speakers play acts on the headphones too while they play
+                // Main mix (spec §8.3).
+                OutSource::Mix(m)
+                    if phones && p.bus(m).is_some_and(|b| b.kind == BusKind::Main) && d.monitor.listen != crate::desk::Listen::Stereo =>
+                {
+                    let mode = match d.monitor.listen {
+                        crate::desk::Listen::Mono => "mono",
+                        crate::desk::Listen::Left => "left only",
+                        _ => "right only",
+                    };
+                    format!("{} · {mode}", def.hw_name)
+                }
                 OutSource::Mix(_) => def.hw_name.clone(),
             };
             (sub, Led::On)

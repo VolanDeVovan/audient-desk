@@ -311,3 +311,32 @@ fn leaving_a_knob_bypassing_mix_moves_the_routing_before_raising_the_master() {
     let back = image::build(&p, &before).diff(&on_a);
     assert!(back.iter().position(route).unwrap() < back.iter().position(master).unwrap());
 }
+
+#[test]
+fn moving_a_bypassed_output_to_another_mix_starts_from_what_it_plays() {
+    let p = p();
+    let mut d = Desk::factory(&p);
+    d.monitor.level = -40.0;
+    op(&p, &mut d, Op::OutputSource { output: "speakers".into(), source: OutSource::Mix("a".into()), confirmed: true });
+    assert_eq!(d.mixes[1].master, -40.0);
+    // The knob does nothing to the speakers now.
+    d.monitor.level = 0.0;
+    let to_b = |confirmed| Op::OutputSource { output: "speakers".into(), source: OutSource::Mix("b".into()), confirmed };
+    assert_eq!(apply(&p, &mut d, &to_b(false)), Err(OpError::NeedsConfirm { output: "speakers".into(), lowers_master_to: Some(-40.0) }));
+    op(&p, &mut d, to_b(true));
+    assert_eq!(d.mixes[2].master, -40.0);
+}
+
+#[test]
+fn a_send_raised_with_its_master_lowered_goes_up_last() {
+    let p = p();
+    let mut d = Desk::factory(&p);
+    op(&p, &mut d, Op::SendLevel { input: "mic1".into(), mix: "a".into(), db: -20.0 });
+    let before = d.clone();
+    op(&p, &mut d, Op::SendLevel { input: "mic1".into(), mix: "a".into(), db: 0.0 });
+    op(&p, &mut d, Op::Master { mix: "a".into(), db: -20.0 });
+    let w = image::build(&p, &d).diff(&image::build(&p, &before));
+    let master = w.iter().position(|r| r.unit == 0x0c).unwrap();
+    let cell = w.iter().position(|r| r.unit != 0x0c).unwrap();
+    assert!(master < cell, "{w:?}");
+}

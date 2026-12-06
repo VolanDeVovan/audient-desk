@@ -90,14 +90,26 @@ impl Preset {
             if let Some(src) = self.outputs.get(&o.key)
                 && super::image::out_codes(p, &o.key, src).is_some()
             {
-                if *src != o.source
-                    && Desk::bypasses_knob(p, &o.key, src)
-                    && let OutSource::Mix(m) = src
-                    && let Some(mi) = d.mixes.iter().position(|x| &x.key == m)
-                {
-                    d.mixes[mi].master = d.mixes[mi].master.min(desk.monitor.level);
-                }
                 o.source = src.clone();
+            }
+        }
+        // An output past the knob plays no louder after a preset than it
+        // does now, whether it changes mix or keeps one whose master the
+        // preset raises (spec §6.2).
+        for o in &d.outputs {
+            if !Desk::bypasses_knob(p, &o.key, &o.source) {
+                continue;
+            }
+            let heard = desk.heard(p, &o.key);
+            let mixes: Vec<&String> = match &o.source {
+                OutSource::Mix(m) => vec![m],
+                OutSource::Split(a, b) => vec![a, b],
+                OutSource::Direct(_) => vec![],
+            };
+            for m in mixes {
+                if let Some(mi) = d.mixes.iter().position(|x| &x.key == m) {
+                    d.mixes[mi].master = d.mixes[mi].master.min(heard);
+                }
             }
         }
         if self.loopback.as_ref().is_none_or(|m| d.mix_idx(m).is_some()) {

@@ -134,12 +134,10 @@ impl<Message: Clone> canvas::Program<Message> for Fader<Message> {
                     state.dragging = None;
                     return set(0.0);
                 }
-                let cap = y_of(fader_pos(self.db), bounds.height);
-                // Grabbing the cap keeps the value; a click on the track jumps.
-                let grab = (p.y - cap).abs() < 10.0;
-                let start = if grab { fader_pos(self.db) } else { (1.0 - (p.y - TOP) / travel).clamp(0.0, 1.0) };
-                state.dragging = Some((p.y, start));
-                if grab { Some(Action::request_redraw().and_capture()) } else { set(fader_db(start)) }
+                // A press anywhere starts a drag from the current value: a
+                // stray click near the top must not jump to +6 dB.
+                state.dragging = Some((p.y, fader_pos(self.db)));
+                Some(Action::request_redraw().and_capture())
             }
             Event::Mouse(mouse::Event::CursorMoved { position }) => {
                 let (y0, p0) = state.dragging?;

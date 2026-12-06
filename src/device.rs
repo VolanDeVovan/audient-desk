@@ -17,7 +17,7 @@ pub const EVENTS_IDLE: Duration = Duration::from_millis(100);
 pub const METERS: Duration = Duration::from_millis(50);
 pub const MONITOR_REREAD: Duration = Duration::from_secs(5);
 /// An event this soon after our own write of the same parameter is ours.
-const OWN_WINDOW: Duration = Duration::from_millis(500);
+pub const OWN_WINDOW: Duration = Duration::from_millis(500);
 /// Most flags read in one tick; repeats collapse, so a burst is short.
 const EVENTS_PER_TICK: usize = 16;
 
@@ -404,7 +404,11 @@ impl Worker {
     fn is_own(&mut self, f: Flag) -> bool {
         let now = Instant::now();
         self.own.retain(|(_, _, t)| now.duration_since(*t) < OWN_WINDOW);
-        self.own.iter().any(|(u, c, _)| *u == f.unit && *c == f.cs)
+        // The card folds repeated changes of a register into one flag, so
+        // one flag answers all our writes to it; a later flag is the panel.
+        let n = self.own.len();
+        self.own.retain(|(u, c, _)| !(*u == f.unit && *c == f.cs));
+        self.own.len() != n
     }
 
     fn poll_events(&mut self) -> bool {
