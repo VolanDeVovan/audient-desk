@@ -244,6 +244,78 @@ impl ksni::Tray for DeskTray {
                     .into(),
                 );
             }
+            if let Some(p) = profile::by_model(&d.model) {
+                // Apps record: the mixes, the Computer pairs, Mics only.
+                let mut keys: Vec<Option<String>> = Vec::new();
+                let mut options = Vec::new();
+                for (k, m) in d.desk.mixes.iter().enumerate() {
+                    keys.push(Some(m.key.clone()));
+                    let label = if d.desk.mix_empty(&p, k) { format!("{} (empty)", m.name) } else { m.name.clone() };
+                    options.push(RadioItem { label, ..Default::default() });
+                }
+                for x in d.desk.pairs.iter().filter(|x| crate::desk::image::computer_pair_codes(&p, &x.key).is_some()) {
+                    keys.push(Some(x.key.clone()));
+                    options.push(RadioItem { label: x.name.clone(), ..Default::default() });
+                }
+                keys.push(None);
+                options.push(RadioItem { label: "Mics only".into(), ..Default::default() });
+                let selected = keys.iter().position(|k| *k == d.desk.loopback).unwrap_or(usize::MAX);
+                items.push(
+                    SubMenu {
+                        label: "Apps record".into(),
+                        submenu: vec![
+                            RadioGroup {
+                                selected,
+                                select: Box::new(move |t: &mut Self, i| {
+                                    if let Some(k) = keys.get(i) {
+                                        t.send(Cmd::Apply(Op::Loopback { mix: k.clone() }));
+                                    }
+                                }),
+                                options,
+                            }
+                            .into(),
+                        ],
+                        ..Default::default()
+                    }
+                    .into(),
+                );
+                if p.file.clock.is_some() {
+                    use crate::desk::Clock;
+                    let clocks = [Clock::Internal, Clock::Optical];
+                    let options = clocks
+                        .iter()
+                        .map(|c| {
+                            // The preference; what runs and why, when they differ.
+                            let note = d
+                                .clock
+                                .as_ref()
+                                .filter(|s| *c == d.desk.clock && s.in_use != *c)
+                                .and_then(|s| s.message.as_ref().map(|m| format!(" — {}", m.text(true))))
+                                .unwrap_or_default();
+                            RadioItem { label: format!("{}{note}", c.label()), ..Default::default() }
+                        })
+                        .collect();
+                    items.push(
+                        SubMenu {
+                            label: "Clock".into(),
+                            submenu: vec![
+                                RadioGroup {
+                                    selected: clocks.iter().position(|c| *c == d.desk.clock).unwrap_or(0),
+                                    select: Box::new(move |t: &mut Self, i| {
+                                        if let Some(c) = clocks.get(i) {
+                                            t.send(Cmd::Apply(Op::PreferredClock { clock: *c }));
+                                        }
+                                    }),
+                                    options,
+                                }
+                                .into(),
+                            ],
+                            ..Default::default()
+                        }
+                        .into(),
+                    );
+                }
+            }
             let names: Vec<String> = self.presets.iter().map(|p| p.name.clone()).collect();
             if !names.is_empty() {
                 let selected = d.preset.as_ref().and_then(|c| names.iter().position(|n| n == c)).unwrap_or(usize::MAX);
@@ -401,11 +473,20 @@ fn commands(socket: &std::path::Path, rx: Receiver<Cmd>, handle: &ksni::blocking
             Some(Cmd::Preset(name)) => {
                 // The tray has no room for the confirmation: a preset that
                 // needs one is left for the window.
-                let r = c.request(Req::PresetLoad { device: device.clone(), name, confirmed: false });
-                if r.is_err() {
-                    open_mixer();
+                use crate::ipc::{ClientError, DaemonError};
+                match c.request(Req::PresetLoad { device: device.clone(), name, confirmed: false, unmute: None }) {
+                    Err(ClientError::Daemon(
+                        DaemonError::Op(crate::desk::ops::OpError::NeedsConfirm { .. }) | DaemonError::PresetUnmutes(_),
+                    )) => {
+                        open_mixer();
+                        Ok(())
+                    }
+                    Err(e @ ClientError::Daemon(_)) => {
+                        tracing::info!("tray: preset not loaded: {e}");
+                        Ok(())
+                    }
+                    r => r.map(|_| ()),
                 }
-                Ok(())
             }
             Some(Cmd::OpenMixer) => {
                 open_mixer();

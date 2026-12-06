@@ -14,6 +14,8 @@ use crate::profile::{BusKind, InputKind, OutKind, Profile};
 /// −∞ on a fader and in the registers.
 pub const OFF_DB: f32 = -128.0;
 pub const SEND_MAX_DB: f32 = 6.0;
+/// The second speakers' trim: the card applies up to +6 dB (protocol §9).
+pub const ALT_TRIM: (f32, f32) = (-12.0, 6.0);
 
 pub fn is_off(db: f32) -> bool {
     db <= OFF_DB + 0.01
@@ -81,13 +83,73 @@ pub struct MixState {
 
 /// What a physical output plays.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case", from = "OutSourceFile")]
 pub enum OutSource {
     Mix(String),
     /// A computer pair straight to the output, without a mix.
     Direct(String),
-    /// Headphones only: Mix A summed to mono in the left ear, Mix B in the right.
+    /// Each side its own source, left then right (spec §8.2).
+    Sides(Side, Side),
+}
+
+/// What state files and presets hold, including `split`, the one form of
+/// two sides the earlier builds wrote: a cue mix summed to mono on each.
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum OutSourceFile {
+    Mix(String),
+    Direct(String),
+    Sides(Side, Side),
     Split(String, String),
+}
+
+impl From<OutSourceFile> for OutSource {
+    fn from(f: OutSourceFile) -> Self {
+        match f {
+            OutSourceFile::Mix(m) => OutSource::Mix(m),
+            OutSourceFile::Direct(p) => OutSource::Direct(p),
+            OutSourceFile::Sides(l, r) => OutSource::Sides(l, r),
+            OutSourceFile::Split(l, r) => OutSource::Sides(Side::Mono(l), Side::Mono(r)),
+        }
+    }
+}
+
+/// The source of one side of an output.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Side {
+    /// That side of the output's own Main mix feed, through the knob.
+    Main,
+    /// A cue mix summed to mono.
+    Mono(String),
+    /// One computer channel, by input key.
+    Channel(String),
+}
+
+impl OutSource {
+    /// The mixes it plays, for the bypass guard and the "heard in" lines.
+    pub fn mixes(&self) -> Vec<&str> {
+        match self {
+            OutSource::Mix(m) => vec![m.as_str()],
+            OutSource::Direct(_) => vec![],
+            OutSource::Sides(l, r) => [l, r]
+                .into_iter()
+                .filter_map(|s| match s {
+                    Side::Mono(m) => Some(m.as_str()),
+                    _ => None,
+                })
+                .collect(),
+        }
+    }
+
+    /// Plays a computer channel straight, with nothing to lower it by.
+    pub fn has_direct(&self) -> bool {
+        match self {
+            OutSource::Direct(_) => true,
+            OutSource::Sides(l, r) => matches!(l, Side::Channel(_)) || matches!(r, Side::Channel(_)),
+            OutSource::Mix(_) => false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -98,15 +160,77 @@ pub struct OutputState {
     pub visible: bool,
 }
 
-/// Speakers play: Stereo / Mono / Left / Right.
+/// Speakers play (spec §8.3): what the monitor section does to Main mix,
+/// or to the soloed cue, on the speakers and the headphone feed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum Listen {
     #[default]
     Stereo,
+    /// The mono sum on both sides.
     Mono,
+    /// The mono sum on the left side only, the right silent.
     Left,
+    /// The mono sum on the right side only, the left silent.
     Right,
+    /// Left minus right on both sides: the official app's Mono + Polarity.
+    Difference,
+}
+
+impl Listen {
+    pub const ALL: [Listen; 5] = [Listen::Stereo, Listen::Mono, Listen::Left, Listen::Right, Listen::Difference];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Listen::Stereo => "stereo",
+            Listen::Mono => "mono",
+            Listen::Left => "left",
+            Listen::Right => "right",
+            Listen::Difference => "difference",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Listen::Stereo => "Stereo",
+            Listen::Mono => "Mono",
+            Listen::Left => "Mono left",
+            Listen::Right => "Mono right",
+            Listen::Difference => "Difference",
+        }
+    }
+
+    /// The mark on an Outputs row that plays Main mix (spec §8.3).
+    pub fn mark(self) -> Option<&'static str> {
+        match self {
+            Listen::Stereo => None,
+            Listen::Mono => Some("mono"),
+            Listen::Left => Some("mono, left ear"),
+            Listen::Right => Some("mono, right ear"),
+            Listen::Difference => Some("difference"),
+        }
+    }
+
+    /// Polarity, mono and the mono mode that make it (protocol §9).
+    pub fn registers(self) -> (bool, bool, u8) {
+        match self {
+            Listen::Stereo => (false, false, 0),
+            Listen::Mono => (false, true, 0),
+            Listen::Left => (false, true, 1),
+            Listen::Right => (false, true, 2),
+            Listen::Difference => (true, true, 0),
+        }
+    }
+
+    pub fn from_registers(polarity: bool, mono: bool, mode: u8) -> Listen {
+        match (polarity, mono, mode) {
+            (true, _, _) => Listen::Difference,
+            (false, false, _) => Listen::Stereo,
+            (false, true, 1) => Listen::Left,
+            (false, true, 2) => Listen::Right,
+            (false, true, _) => Listen::Mono,
+        }
+    }
 }
 
 /// Where a value comes from (spec §2, principle 3).
@@ -136,47 +260,78 @@ pub struct MonitorState {
     pub alt: bool,
     pub alt_trim: f32,
     pub listen: Listen,
+    /// Talk is on: the source's gate is open (spec §8.3).
     pub talkback: bool,
     /// Input key, or none.
     pub talkback_source: Option<String>,
-    pub polarity: bool,
+    /// The cue mix the speakers and the headphones play in place of Main
+    /// mix (spec §8.2).
+    #[serde(default)]
+    pub solo: Option<String>,
     /// Which volume the panel knob changed last: "speakers" or "phones".
     pub knob_last: Option<String>,
 }
 
+impl MonitorState {
+    /// Quieter as the card applies it: talkback turns it on (protocol §9).
+    pub fn dim_applied(&self) -> bool {
+        self.dim || self.talkback
+    }
+
+    /// Talk, a mix solo and Difference last until switched off, and a
+    /// power loss switches them off (spec §6.2).
+    pub fn forget_momentary(&mut self) {
+        self.talkback = false;
+        self.solo = None;
+        if self.listen == Listen::Difference {
+            self.listen = Listen::Stereo;
+        }
+    }
+}
+
+/// What the unit's function key does (spec §8.5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum FKey {
+    /// The knob becomes a scroll wheel.
     #[default]
     Scroll,
     Mono,
-    MonoPolarity,
-    Dim,
+    // The aliases are the names earlier builds saved.
+    #[serde(alias = "mono_polarity")]
+    Difference,
+    #[serde(alias = "dim")]
+    Quieter,
     Talkback,
-    Alt,
+    #[serde(alias = "alt")]
+    SecondSpeakers,
 }
 
 impl FKey {
-    pub const ALL: [FKey; 6] = [FKey::Scroll, FKey::Mono, FKey::MonoPolarity, FKey::Dim, FKey::Talkback, FKey::Alt];
+    pub const ALL: [FKey; 6] = [FKey::Scroll, FKey::Mono, FKey::Difference, FKey::Quieter, FKey::Talkback, FKey::SecondSpeakers];
+    /// The name in the CLI and in the profile's code table.
     pub fn key(self) -> &'static str {
         match self {
             FKey::Scroll => "scroll",
             FKey::Mono => "mono",
-            FKey::MonoPolarity => "mono_polarity",
-            FKey::Dim => "dim",
+            FKey::Difference => "difference",
+            FKey::Quieter => "quieter",
             FKey::Talkback => "talkback",
-            FKey::Alt => "alt",
+            FKey::SecondSpeakers => "second_speakers",
         }
     }
     pub fn label(self) -> &'static str {
         match self {
-            FKey::Scroll => "Scroll control",
+            FKey::Scroll => "Scroll",
             FKey::Mono => "Mono",
-            FKey::MonoPolarity => "Mono + polarity",
-            FKey::Dim => "Quieter",
+            FKey::Difference => "Difference",
+            FKey::Quieter => "Quieter",
             FKey::Talkback => "Talkback",
-            FKey::Alt => "Second speakers",
+            FKey::SecondSpeakers => "Second speakers",
         }
+    }
+    pub fn parse(s: &str) -> Option<FKey> {
+        FKey::ALL.into_iter().find(|k| k.key() == s)
     }
 }
 
@@ -186,6 +341,39 @@ pub enum Optical {
     #[default]
     Adat,
     Spdif,
+}
+
+impl Optical {
+    pub fn label(self) -> &'static str {
+        match self {
+            Optical::Adat => "ADAT",
+            Optical::Spdif => "S/PDIF",
+        }
+    }
+}
+
+/// The preferred clock (spec §6.6). The daemon selects it while it can.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Clock {
+    #[default]
+    Internal,
+    Optical,
+}
+
+impl Clock {
+    pub fn key(self) -> &'static str {
+        match self {
+            Clock::Internal => "internal",
+            Clock::Optical => "optical1",
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            Clock::Internal => "Internal",
+            Clock::Optical => "Optical 1",
+        }
+    }
 }
 
 /// The whole desk of one card.
@@ -200,6 +388,8 @@ pub struct Desk {
     pub monitor: MonitorState,
     pub fkeys: Vec<FKey>,
     pub optical: Optical,
+    #[serde(default)]
+    pub clock: Clock,
 }
 
 impl Desk {
@@ -258,11 +448,12 @@ impl Desk {
                 listen: Listen::Stereo,
                 talkback: false,
                 talkback_source: None,
-                polarity: false,
+                solo: None,
                 knob_last: None,
             },
             fkeys: vec![FKey::Scroll; usize::from(f.function_keys.count)],
             optical: Optical::Adat,
+            clock: Clock::Internal,
         }
     }
 
@@ -284,7 +475,7 @@ impl Desk {
         self.mixes = fresh.mixes.iter().map(|f| self.mixes.iter().find(|x| x.key == f.key).cloned().unwrap_or_else(|| f.clone())).collect();
         self.outputs =
             fresh.outputs.iter().map(|f| self.outputs.iter().find(|x| x.key == f.key).cloned().unwrap_or_else(|| f.clone())).collect();
-        if self.loopback.as_ref().is_some_and(|m| self.mix_idx(m).is_none()) {
+        if self.loopback.as_ref().is_some_and(|m| self.mix_idx(m).is_none() && image::computer_pair_codes(p, m).is_none()) {
             self.loopback = fresh.loopback.clone();
         }
         self.fkeys.resize(fresh.fkeys.len(), FKey::Scroll);
@@ -366,6 +557,14 @@ impl Desk {
         !self.inputs.iter().any(|i| self.audible(p, &i.key, mix))
     }
 
+    /// A mix's or a pair's name, for what apps record.
+    pub fn source_name(&self, key: &str) -> String {
+        match self.pair(key) {
+            Some(x) => x.name.clone(),
+            None => self.mix_name(key),
+        }
+    }
+
     pub fn mix_name(&self, key: &str) -> String {
         self.mixes.iter().find(|m| m.key == key).map(|m| m.name.clone()).unwrap_or_else(|| key.to_string())
     }
@@ -399,10 +598,25 @@ impl Desk {
             return if m.level <= OFF_DB { OFF_DB } else { level.max(OFF_DB) };
         }
         let master = |m: &str| self.mix_idx(m).map_or(0.0, |i| self.mixes[i].master);
+        let through = |o: &Desk| {
+            let mut d = o.clone();
+            if let Some(x) = d.outputs.iter_mut().find(|x| x.key == output) {
+                x.source = OutSource::Mix(String::new());
+            }
+            d
+        };
         match &o.source {
             OutSource::Mix(m) => master(m),
-            OutSource::Split(a, b) => master(a).max(master(b)),
             OutSource::Direct(_) => 0.0,
+            OutSource::Sides(l, r) => [l, r]
+                .into_iter()
+                .map(|s| match s {
+                    // That side still plays through the knob.
+                    Side::Main => through(self).heard(p, output),
+                    Side::Mono(m) => master(m),
+                    Side::Channel(_) => 0.0,
+                })
+                .fold(OFF_DB, f32::max),
         }
     }
 
@@ -433,15 +647,15 @@ impl Desk {
                 continue;
             }
             let reference = before.heard(p, &key);
-            let mixes: Vec<&String> = match &new {
-                OutSource::Mix(m) => vec![m],
-                OutSource::Split(a, b) => vec![a, b],
-                OutSource::Direct(_) => {
+            // A computer channel has no master to lower: the output keeps
+            // what it played.
+            if new.has_direct() {
+                if new != old {
                     self.outputs[k].source = old;
-                    continue;
                 }
-            };
-            for m in mixes {
+                continue;
+            }
+            for m in new.mixes() {
                 if let Some(i) = self.mix_idx(m) {
                     self.mixes[i].master = self.mixes[i].master.min(reference);
                 }
@@ -456,7 +670,8 @@ impl Desk {
         }
         match source {
             OutSource::Mix(m) => p.bus(m).is_some_and(|b| b.kind != BusKind::Main),
-            OutSource::Direct(_) | OutSource::Split(..) => true,
+            OutSource::Direct(_) => true,
+            OutSource::Sides(l, r) => *l != Side::Main || *r != Side::Main,
         }
     }
 }

@@ -1,11 +1,14 @@
-//! Firmware in the window (spec §6.5, §8.5): the offer on the Device page,
+//! Firmware in the window (spec §6.5, §8.5): the lines on the Device page,
 //! the confirmation, and the sheet while an update runs.
 
-use super::*;
-use iced::widget::{column, progress_bar, row};
+use iced::widget::{Space, button, column, container, progress_bar, row};
+use iced::{Alignment, Element, Length};
 
+use super::device::action;
+use super::*;
 use crate::firmware::dfu::Stage;
 use crate::ipc::{FirmwareJob, FirmwareTask};
+use crate::ui::theme::{MONO, OK, RAISED};
 
 /// What the user asked for, before they confirm it.
 #[derive(Debug, Clone, PartialEq)]
@@ -26,10 +29,37 @@ pub enum FwMsg {
     Dismiss,
 }
 
-use super::device::action as small;
-
 fn fw(m: FwMsg) -> Message {
     Message::Firmware(m)
+}
+
+fn sheet<'a>(title: String, lines: Vec<Element<'a, Message>>, actions: Vec<Element<'a, Message>>) -> Element<'a, Message> {
+    let mut c = column![
+        container(theme::icon(Icon::Usb, WARN, 20.0)).center(40).style(|_| theme::fill(RAISED, 8.0)),
+        Space::new().height(6),
+        iced::widget::text(title).size(17).font(UI6).color(TX),
+    ]
+    .spacing(8);
+    for l in lines {
+        c = c.push(l);
+    }
+    let mut r = row![Space::new().width(Length::Fill)].spacing(8);
+    for a in actions {
+        r = r.push(a);
+    }
+    container(c.push(Space::new().height(6)).push(r))
+        .width(440)
+        .padding(iced::Padding { top: 22.0, right: 24.0, bottom: 20.0, left: 24.0 })
+        .style(|_| theme::floating(PANEL, 10.0))
+        .into()
+}
+
+fn btn<'a>(label: &'a str, msg: Message, primary: bool) -> Element<'a, Message> {
+    button(theme::t(label).font(UI6)).padding([7, 14]).style(if primary { theme::btn_primary } else { theme::btn }).on_press(msg).into()
+}
+
+fn line<'a>(s: impl iced::widget::text::IntoFragment<'a>) -> Element<'a, Message> {
+    theme::t(s).color(TX2).into()
 }
 
 impl App {
@@ -80,45 +110,59 @@ impl App {
         Task::none()
     }
 
-    /// The firmware lines of the Interface section.
-    pub(super) fn firmware_lines<'a>(&'a self, p: &'a Profile, d: &'a DeviceStatus) -> iced::widget::Column<'a, Message> {
+    /// The firmware lines of the Interface group.
+    pub(super) fn firmware_lines<'a>(&'a self, p: &'a Profile, d: &'a DeviceStatus) -> Element<'a, Message> {
         let f = &d.firmware_update;
         let tested = p.file.device.tested_firmware.contains(&d.firmware);
-        let mut c = column![
-            row![
-                text(d.firmware.clone()).size(13),
-                text(if tested { "tested" } else { "not tested with audient-desk" }).size(12).color(DIM)
-            ]
-            .spacing(8)
+        let mut head = row![
+            theme::mono(d.firmware.clone()),
+            theme::t(if tested { "tested" } else { "not tested" }).color(if tested { OK } else { WARN }),
         ]
-        .spacing(6);
+        .spacing(8)
+        .align_y(Alignment::Center);
+        if f.checked && f.update.is_none() {
+            head = head.push(theme::t("· up to date").color(TX2));
+        }
+        head = head.push(Space::new().width(Length::Fill)).push(action("Factory…", Some(fw(FwMsg::Ask(FwAction::Revert)))));
+        let mut c = column![head].spacing(6);
         if let Some(u) = &f.update {
-            c = c.push(text(format!("Firmware {} is available (you have {})", u.version, d.firmware)).size(13).color(widgets::AMBER));
+            c = c.push(
+                row![
+                    theme::t(format!("{} is available", u.version)).color(WARN),
+                    Space::new().width(Length::Fill),
+                    action("Update", Some(fw(FwMsg::Ask(FwAction::Update { version: Some(u.version.clone()), untested: false })))),
+                ]
+                .align_y(Alignment::Center),
+            );
             if !u.changelog.is_empty() {
-                c = c.push(text(u.changelog.clone()).size(11).color(DIM));
+                c = c.push(theme::t(u.changelog.clone()).color(TX2));
             }
-            c = c.push(small("Update", Some(fw(FwMsg::Ask(FwAction::Update { version: Some(u.version.clone()), untested: false })))));
-        } else if f.checked {
-            c = c.push(text("Up to date").size(12).color(DIM));
         }
         if let Some(u) = &f.untested {
-            c = c.push(text(format!("{} is available, not yet tested with audient-desk", u.version)).size(12).color(DIM));
-            c = c.push(small(
-                "Install untested…",
-                Some(fw(FwMsg::Ask(FwAction::Update { version: Some(u.version.clone()), untested: true }))),
-            ));
+            c = c.push(
+                row![
+                    theme::t(format!("{} is not yet tested", u.version)).color(TX2),
+                    Space::new().width(Length::Fill),
+                    action(
+                        "Install untested…",
+                        Some(fw(FwMsg::Ask(FwAction::Update { version: Some(u.version.clone()), untested: true })))
+                    ),
+                ]
+                .align_y(Alignment::Center),
+            );
         }
         if let Some(e) = &f.error {
-            c = c.push(text(e.clone()).size(11).color(widgets::AMBER));
+            c = c.push(theme::t(e.clone()).color(WARN));
         }
         c.push(
             row![
-                small(if self.fw_checking { "Checking…" } else { "Check for updates" }, (!self.fw_checking).then(|| fw(FwMsg::Check))),
-                small("From file…", Some(fw(FwMsg::PickFile))),
+                action(if self.fw_checking { "Checking…" } else { "Check for updates" }, (!self.fw_checking).then(|| fw(FwMsg::Check))),
+                action("From file…", Some(fw(FwMsg::PickFile))),
             ]
             .spacing(6),
         )
-        .push(small("Revert to factory firmware…", Some(fw(FwMsg::Ask(FwAction::Revert)))))
+        .padding([6, 0])
+        .into()
     }
 
     /// The running or finished update, or the question before one.
@@ -157,12 +201,11 @@ impl App {
                 ("Restart the interface?".to_string(), "It leaves firmware update mode and runs the firmware it has.", "Restart")
             }
         };
-        Some(card(column![
-            text(title).size(18),
-            text(what).color(DIM),
-            text("The interface plays no sound for about a minute while it restarts. Do not unplug it.").color(DIM),
-            row![button(text("Cancel")).on_press(fw(FwMsg::Dismiss)), button(text(go)).on_press(fw(FwMsg::Go))].spacing(8),
-        ]))
+        Some(sheet(
+            title,
+            vec![line(what), line("The interface plays no sound for about a minute while it restarts. Do not unplug it.")],
+            vec![btn("Cancel", fw(FwMsg::Dismiss), false), btn(go, fw(FwMsg::Go), true)],
+        ))
     }
 }
 
@@ -175,7 +218,7 @@ fn job_sheet<'a>(job: &'a FirmwareJob, profile: Option<&Profile>) -> Element<'a,
     };
     match &job.outcome {
         None => {
-            let (line, frac) = match &job.stage {
+            let (what, frac) = match &job.stage {
                 Some(Stage::Writing { done, total }) => ("Writing", *done as f32 / (*total).max(1) as f32),
                 Some(Stage::Checking { done, total }) => ("Checking what was written", *done as f32 / (*total).max(1) as f32),
                 Some(Stage::Downloading) => ("Downloading", 0.0),
@@ -184,30 +227,35 @@ fn job_sheet<'a>(job: &'a FirmwareJob, profile: Option<&Profile>) -> Element<'a,
                 Some(Stage::Restarting) => ("Restarting", 1.0),
                 None => ("Starting", 0.0),
             };
-            card(column![
-                text(doing).size(18),
-                text(line).color(DIM),
-                progress_bar(0.0..=1.0, frac).girth(6),
-                text(format!("Do not unplug the {}.", job.name)).color(widgets::AMBER),
-            ])
+            sheet(
+                doing,
+                vec![
+                    line(what),
+                    progress_bar(0.0..=1.0, frac).girth(6).into(),
+                    theme::t(format!("Do not unplug the {}.", job.name)).color(WARN).into(),
+                ],
+                vec![],
+            )
         }
-        Some(Ok(v)) => card(column![
-            text("Done").size(18),
-            text(format!("The {} runs firmware {v}.", job.name)).color(DIM),
-            button(text("Close")).on_press(fw(FwMsg::Dismiss)),
-        ]),
+        Some(Ok(v)) => {
+            sheet("Done".into(), vec![line(format!("The {} runs firmware {v}.", job.name))], vec![btn("Close", fw(FwMsg::Dismiss), true)])
+        }
         Some(Err(e)) => {
             // An interrupted write leaves the factory image running
             // (spec §6.5): installing again or keeping it are both safe.
             // A card that stopped answering takes nothing more until it
             // is replugged: no second try from here.
             if job.hung {
-                return card(column![
-                    text(format!("{doing} failed")).size(18),
-                    text(e.clone()).color(DIM),
-                    text(format!("The {} stopped responding. Unplug its USB cable and plug it in again.", job.name)).color(widgets::AMBER),
-                    button(text("Close")).on_press(fw(FwMsg::Dismiss)),
-                ]);
+                return sheet(
+                    format!("{doing} failed"),
+                    vec![
+                        theme::t(e.clone()).font(MONO).color(TX2).into(),
+                        theme::t(format!("The {} stopped responding. Unplug its USB cable and plug it in again.", job.name))
+                            .color(WARN)
+                            .into(),
+                    ],
+                    vec![btn("Close", fw(FwMsg::Dismiss), true)],
+                );
             }
             // The same source again: the file, or the index version.
             let retry = match (&job.task, &job.file) {
@@ -218,16 +266,12 @@ fn job_sheet<'a>(job: &'a FirmwareJob, profile: Option<&Profile>) -> Element<'a,
                 }
                 _ => None,
             };
-            card(column![
-                text(format!("{doing} failed")).size(18),
-                text(e.clone()).color(DIM),
-                row![
-                    button(text("Close")).on_press(fw(FwMsg::Dismiss)),
-                    button(text("Try again")).on_press_maybe(retry),
-                    button(text("Revert to factory firmware")).on_press(fw(FwMsg::Ask(FwAction::Revert))),
-                ]
-                .spacing(8),
-            ])
+            let mut actions =
+                vec![btn("Close", fw(FwMsg::Dismiss), false), btn("Revert to factory", fw(FwMsg::Ask(FwAction::Revert)), false)];
+            if let Some(r) = retry {
+                actions.push(btn("Try again", r, true));
+            }
+            sheet(format!("{doing} failed"), vec![theme::t(e.clone()).color(TX2).into()], actions)
         }
     }
 }

@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::{Desk, FKey, Listen, OFF_DB, Optical, Origin, OutSource, SEND_MAX_DB, Send};
+use super::{ALT_TRIM, Clock, Desk, FKey, Listen, OFF_DB, Optical, Origin, OutSource, SEND_MAX_DB, Send, Side};
 use crate::profile::{BusKind, InputKind, OutKind, Profile};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -30,6 +30,14 @@ pub enum Op {
     Solo {
         input: String,
         on: bool,
+    },
+    /// Solo this input alone: every other input solo goes off (Ctrl+click).
+    SoloOnly {
+        input: String,
+    },
+    /// Solo a cue mix on the speakers and the headphones, or none.
+    MixSolo {
+        mix: Option<String>,
     },
     Stereo {
         pair: String,
@@ -100,6 +108,9 @@ pub enum Op {
     OpticalMode {
         mode: Optical,
     },
+    PreferredClock {
+        clock: Clock,
+    },
     RenameInput {
         input: String,
         name: String,
@@ -121,7 +132,6 @@ pub enum Op {
         output: String,
         on: bool,
     },
-    // New variants go last: the binary encoding numbers them in order.
     /// A step of the speaker level from what the daemon knows when it
     /// applies it, not from a client's copy, which may be behind the knob.
     MonitorStep {
@@ -153,6 +163,12 @@ impl Op {
         matches!(self, Op::MonitorLevel { .. } | Op::PhonesLevel { .. } | Op::MonitorStep { .. } | Op::PhonesStep { .. })
     }
 
+    /// Not an undo record either: Talk and a mix solo last until switched
+    /// off, like a button held (spec §5.5).
+    pub fn is_momentary(&self) -> bool {
+        self.is_volume() || matches!(self, Op::Talkback { .. } | Op::MixSolo { .. })
+    }
+
     /// Text for the history list.
     /// Ops a drag sends many of: the control they move. Consecutive ones on
     /// the same control make one undo record (spec §5.5).
@@ -176,9 +192,12 @@ impl Op {
             Op::SendOn { input, mix, on } => format!("{input} in {mix}: {}", on_off(*on)),
             Op::Mute { input, on } => format!("{input} mute: {}", on_off(*on)),
             Op::Solo { input, on } => format!("{input} solo: {}", on_off(*on)),
+            Op::SoloOnly { input } => format!("Solo {input} alone"),
+            Op::MixSolo { mix } => format!("Mix solo: {}", mix.as_deref().unwrap_or("off")),
+            Op::PreferredClock { clock } => format!("Preferred clock: {}", clock.label()),
             Op::Stereo { pair, on } => format!("{pair}: {}", if *on { "stereo pair" } else { "1 channel" }),
             Op::SumToMono { pair, on } => format!("{pair} sum to mono: {}", on_off(*on)),
-            Op::Loopback { mix } => format!("To the computer: {}", mix.as_deref().map_or("mics only".into(), |m| format!("mics + {m}"))),
+            Op::Loopback { mix } => format!("Apps record: {}", mix.as_deref().map_or("mics only".into(), |m| format!("mics + {m}"))),
             Op::MonitorLevel { db } => format!("Speakers: {}", fmt_db(*db)),
             Op::PhonesLevel { db } => format!("Headphones: {}", fmt_db(*db)),
             Op::MonitorStep { .. } => "Speakers volume".into(),
@@ -189,13 +208,13 @@ impl Op {
             Op::Cut { on } => format!("Mute speakers: {}", on_off(*on)),
             Op::Alt { on } => format!("Second speakers: {}", on_off(*on)),
             Op::AltTrim { db } => format!("Second speakers trim: {}", fmt_db(*db)),
-            Op::Listen { mode } => format!("Speakers play {}", format!("{mode:?}").to_lowercase()),
+            Op::Listen { mode } => format!("Speakers play {}", mode.label()),
             Op::Talkback { on } => format!("Talkback: {}", on_off(*on)),
             Op::TalkbackSource { input } => format!("Talkback source: {}", input.as_deref().unwrap_or("none")),
             Op::Polarity { input, on } => format!("{input} polarity: {}", on_off(*on)),
             Op::Boost { input, on } => format!("{input} +10 dB: {}", on_off(*on)),
             Op::FunctionKey { mode, .. } => format!("Function key: {}", mode.label()),
-            Op::OpticalMode { mode } => format!("Optical input: {}", if *mode == Optical::Adat { "ADAT" } else { "S/PDIF" }),
+            Op::OpticalMode { mode } => format!("Optical input: {}", mode.label()),
             Op::RenameInput { name, .. } | Op::RenamePair { name, .. } | Op::RenameMix { name, .. } => format!("Rename to {name}"),
             Op::CopyMix { from, to } => format!("Copy {from} into {to}"),
             Op::Visible { output, on } => format!("{output}: {}", if *on { "shown" } else { "hidden" }),
@@ -286,6 +305,27 @@ fn apply_inner(p: &Profile, d: &mut Desk, op: &Op) -> Result<(), OpError> {
         Op::SendOn { input, mix, on } => send_mut(p, d, input, mix)?.on = *on,
         Op::Mute { input, on } => input_mut(p, d, input)?.mute = *on,
         Op::Solo { input, on } => input_mut(p, d, input)?.solo = *on,
+        Op::SoloOnly { input } => {
+            let lead = d.leader(p, input).to_string();
+            d.input_idx(&lead).ok_or_else(|| unknown("input", input))?;
+            for i in &mut d.inputs {
+                i.solo = i.key == lead;
+            }
+            d.link_pairs(p);
+        }
+        Op::MixSolo { mix } => {
+            if let Some(m) = mix {
+                let b = p.bus(m).ok_or_else(|| unknown("mix", m))?;
+                if b.kind != BusKind::Cue || super::image::solo_code(p, m).is_none() {
+                    return Err(OpError::Invalid(format!("{} cannot be soloed", d.mix_name(m))));
+                }
+                // One thing soloed at a time: the input solos go (spec §8.2).
+                for i in &mut d.inputs {
+                    i.solo = false;
+                }
+            }
+            d.monitor.solo = mix.clone();
+        }
         Op::Stereo { pair, on } => {
             let pdef = p.file.pairs.iter().find(|x| &x.key == pair).ok_or_else(|| unknown("pair", pair))?;
             let [l, r] = &pdef.inputs;
@@ -357,25 +397,27 @@ fn apply_inner(p: &Profile, d: &mut Desk, op: &Op) -> Result<(), OpError> {
                 // Lowered to what the output plays now, which past the
                 // knob is the old mix's master, not the knob.
                 let heard = d.heard(p, output);
-                let lowered = match source {
-                    OutSource::Mix(m) => d.mix_idx(m).map(|i| d.mixes[i].master.min(heard)),
-                    _ => None,
-                };
+                let lowered = source.mixes().iter().filter_map(|m| d.mix_idx(m)).map(|i| d.mixes[i].master.min(heard)).reduce(f32::min);
                 if !confirmed {
                     return Err(OpError::NeedsConfirm { output: output.clone(), lowers_master_to: lowered });
                 }
                 // The mix now goes past the knob: start no louder than the
                 // speakers were (spec §6.2).
-                if let (OutSource::Mix(m), Some(to)) = (source, lowered) {
-                    let i = d.mix_idx(m).unwrap();
-                    d.mixes[i].master = to;
+                for m in source.mixes() {
+                    if let Some(i) = d.mix_idx(m) {
+                        d.mixes[i].master = d.mixes[i].master.min(heard);
+                    }
                 }
             }
             d.outputs.iter_mut().find(|o| &o.key == output).unwrap().source = source.clone();
         }
         Op::Loopback { mix } => {
-            if let Some(m) = mix {
-                d.mix_idx(m).ok_or_else(|| unknown("mix", m))?;
+            // A mix or a Computer pair (spec §8.2).
+            if let Some(m) = mix
+                && d.mix_idx(m).is_none()
+                && super::image::computer_pair_codes(p, m).is_none()
+            {
+                return Err(unknown("mix or computer pair", m));
             }
             d.loopback = mix.clone();
         }
@@ -416,13 +458,21 @@ fn apply_inner(p: &Profile, d: &mut Desk, op: &Op) -> Result<(), OpError> {
             if !db.is_finite() {
                 return Err(OpError::Invalid("trim".into()));
             }
-            d.monitor.alt_trim = db.clamp(-12.0, 12.0);
+            d.monitor.alt_trim = db.clamp(ALT_TRIM.0, ALT_TRIM.1);
         }
-        Op::Listen { mode } => d.monitor.listen = *mode,
+        Op::Listen { mode } => {
+            if p.reg_opt(&p.file.monitor.mono).is_none() || (*mode == Listen::Difference && p.reg_opt(&p.file.monitor.polarity).is_none()) {
+                return Err(OpError::Invalid(format!("{} is not on this model", mode.label())));
+            }
+            d.monitor.listen = *mode;
+        }
         Op::Talkback { on } => d.monitor.talkback = *on,
         Op::TalkbackSource { input } => {
             if let Some(k) = input {
-                p.input(k).ok_or_else(|| unknown("input", k))?;
+                let i = p.input(k).ok_or_else(|| unknown("input", k))?;
+                if i.source_code.get().is_none_or(|c| !p.code_known(c)) {
+                    return Err(OpError::Invalid(format!("{k} cannot be the talkback source")));
+                }
             }
             d.monitor.talkback_source = input.clone();
         }
@@ -439,8 +489,18 @@ fn apply_inner(p: &Profile, d: &mut Desk, op: &Op) -> Result<(), OpError> {
             if !def.caps.boost {
                 return Err(OpError::Invalid(format!("{input} has no boost")));
             }
-            let i = d.input_idx(input).unwrap();
-            d.inputs[i].boost = *on;
+            // A linked pair is one source: both sides take the boost.
+            let linked = def
+                .pair
+                .as_ref()
+                .and_then(|k| p.file.pairs.iter().find(|x| &x.key == k))
+                .filter(|x| d.pair(&x.key).is_some_and(|s| s.stereo));
+            let keys: Vec<String> = linked.map_or_else(|| vec![input.clone()], |x| x.inputs.to_vec());
+            for k in keys {
+                if let Some(i) = d.input_idx(&k) {
+                    d.inputs[i].boost = *on;
+                }
+            }
         }
         Op::FunctionKey { key, mode } => {
             let code = p.file.function_keys.codes.get(mode.key()).copied().unwrap_or(-1);
@@ -454,6 +514,12 @@ fn apply_inner(p: &Profile, d: &mut Desk, op: &Op) -> Result<(), OpError> {
                 return Err(OpError::Invalid("no optical input".into()));
             }
             d.optical = *mode;
+        }
+        Op::PreferredClock { clock } => {
+            if *clock == Clock::Optical && p.file.clock.is_none() {
+                return Err(OpError::Invalid("no optical clock".into()));
+            }
+            d.clock = *clock;
         }
         Op::RenameInput { input, name } => {
             let i = d.input_idx(input).ok_or_else(|| unknown("input", input))?;
@@ -530,26 +596,39 @@ fn clean_name(name: &str) -> Result<String, OpError> {
     Ok(n.to_string())
 }
 
-fn validate_source(p: &Profile, kind: OutKind, source: &OutSource) -> Result<(), OpError> {
-    match source {
-        OutSource::Mix(m) => {
-            let b = p.bus(m).ok_or_else(|| unknown("mix", m))?;
-            if b.kind == BusKind::Loopback {
-                return Err(OpError::Invalid("the loop-back mix goes to the computer only".into()));
-            }
+fn validate_source(p: &Profile, _kind: OutKind, source: &OutSource) -> Result<(), OpError> {
+    let cue = |m: &str| -> Result<(), OpError> {
+        let b = p.bus(m).ok_or_else(|| unknown("mix", m))?;
+        if b.kind == BusKind::Loopback {
+            return Err(OpError::Invalid("the loop-back mix goes to the computer only".into()));
         }
+        Ok(())
+    };
+    match source {
+        OutSource::Mix(m) => cue(m)?,
         OutSource::Direct(pk) => {
             let pdef = p.file.pairs.iter().find(|x| &x.key == pk).ok_or_else(|| unknown("pair", pk))?;
             if p.input(&pdef.inputs[0]).is_none_or(|i| i.kind != InputKind::Daw) {
                 return Err(OpError::Invalid("only computer pairs play directly".into()));
             }
         }
-        OutSource::Split(a, b) => {
-            if kind != OutKind::Phones {
-                return Err(OpError::Invalid("only headphones split two mixes".into()));
+        OutSource::Sides(l, r) => {
+            for side in [l, r] {
+                match side {
+                    Side::Main => {}
+                    Side::Mono(m) => {
+                        cue(m)?;
+                        if p.bus(m).is_some_and(|b| b.kind == BusKind::Main) {
+                            return Err(OpError::Invalid("a side plays Main mix as Main, not as a mono sum".into()));
+                        }
+                    }
+                    Side::Channel(k) => {
+                        if p.input(k).is_none_or(|i| i.kind != InputKind::Daw) {
+                            return Err(OpError::Invalid("a side plays one computer channel".into()));
+                        }
+                    }
+                }
             }
-            p.bus(a).ok_or_else(|| unknown("mix", a))?;
-            p.bus(b).ok_or_else(|| unknown("mix", b))?;
         }
     }
     Ok(())

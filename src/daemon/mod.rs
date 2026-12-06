@@ -30,6 +30,7 @@ use crate::ipc::{
 };
 use crate::neighbours;
 use crate::profile::{self, Profile};
+use crate::protocol::Request;
 use crate::store::{DeviceFile, SCHEMA, Store};
 use crate::transport::Policy;
 use crate::transport::usb::{CardInfo, OpenError};
@@ -224,6 +225,11 @@ struct Session {
     preset: Option<Preset>,
     /// Where an unreadable state file was moved (spec §5.5).
     broken_state: Option<String>,
+    /// The talkback source a mode or rate change took away (spec §6.6).
+    talkback_dropped: Option<String>,
+    /// Clip LEDs lit since the last clear, per input row and bus column.
+    in_clip: Vec<bool>,
+    bus_clip: Vec<bool>,
     /// The PipeWire node config holds the model's names.
     names_written: bool,
     /// The recording node is unmuted once the routing written with it has
@@ -259,6 +265,8 @@ struct Session {
 #[derive(Default)]
 struct ClockSeen {
     pin: Option<u8>,
+    /// The optical mode the card holds, as last read or written.
+    optical_mode: Option<u8>,
     rate: BTreeMap<u8, u32>,
     valid: BTreeMap<u8, bool>,
 }
@@ -615,6 +623,9 @@ impl Hub {
             clock: ClockSeen::default(),
             preset: None,
             broken_state,
+            talkback_dropped: None,
+            in_clip: Vec::new(),
+            bus_clip: Vec::new(),
             names_written: false,
             unmute_when_written: false,
             held: None,
@@ -735,8 +746,13 @@ impl Hub {
         if s.cmd.is_none() {
             return;
         }
+        if let Some(k) = talkback_lost(&s.profile, &s.file.desk, interface_rate(&s.profile, &s.clock)) {
+            s.file.desk.monitor.talkback_source = None;
+            s.talkback_dropped = Some(k);
+        }
         let img = image::build_over(&s.profile, &s.file.desk, s.written.as_ref());
-        let reqs = img.full(s.profile.unit("monitor").map(|u| (u, s.file.desk.monitor.cut)));
+        let mut reqs = img.full(s.profile.unit("monitor").map(|u| (u, s.file.desk.monitor.cut)));
+        guard_optical(&s.profile, &mut s.clock, &mut reqs);
         track_unapplied(&mut s.unapplied, &s.profile, &reqs, real);
         dispatch(s, inst, reqs);
         s.written = Some(img);
@@ -748,6 +764,38 @@ impl Hub {
             }
             s.names_written = write_names(&s.profile, &s.file.desk);
         }
+        self.clock_rule(inst);
+    }
+
+    /// The clock rule (spec §6.6): Optical is selected only while the
+    /// optical input is valid at the interface's rate, otherwise Internal.
+    /// A write to Internal goes ahead of what is held back.
+    fn clock_rule(&mut self, inst: &str) {
+        let Some(s) = self.sessions.get_mut(inst) else { return };
+        if s.written.is_none() || s.write_when_ready {
+            return;
+        }
+        let p = s.profile.clone();
+        let Some((sel, internal, optical)) = selector(&p) else { return };
+        let Some(rate) = interface_rate(&p, &s.clock) else { return };
+        let Some(pin) = s.clock.pin else { return };
+        let (valid, orate) = optical_seen(&p, &s.clock);
+        let want = if s.file.desk.clock == crate::desk::Clock::Optical && valid && orate.abs_diff(rate) < 100 { optical } else { internal };
+        if pin == want {
+            return;
+        }
+        tracing::info!("{inst}: clock selector to {}", if want == optical { "Optical" } else { "Internal" });
+        s.clock.pin = Some(want);
+        let req = Request::set(sel.0, sel.1, sel.2, vec![want]);
+        match (&s.cmd, want == internal) {
+            (Some(c), true) => {
+                if c.send(Cmd::Write(vec![req.clone()])).is_ok() {
+                    s.writes_pending += 1;
+                    s.inflight.push_back(registers(&[req]));
+                }
+            }
+            _ => dispatch(s, inst, vec![req]),
+        }
     }
 
     /// Write what changed between `before` and the desk now.
@@ -756,7 +804,6 @@ impl Hub {
         let neighbours = self.cfg.neighbours && real;
         let Some(s) = self.sessions.get_mut(inst) else { return };
         let p = s.profile.clone();
-        let d = &s.file.desk;
         self.dirty.insert(inst.to_string());
         // Nothing reaches the card before the first run, nor before the
         // deferred full write that waits for the connect read and the
@@ -764,11 +811,19 @@ impl Hub {
         if s.write_when_ready || (s.written.is_none() && !s.file.first_run_done) {
             return;
         }
+        // A digital input the optical mode or the rate takes away cannot
+        // stay the talkback source (spec §6.6).
+        if let Some(k) = talkback_lost(&p, &s.file.desk, interface_rate(&p, &s.clock)) {
+            s.file.desk.monitor.talkback_source = None;
+            s.talkback_dropped = Some(k);
+        }
+        let d = &s.file.desk;
         let img = image::build_over(&p, d, s.written.as_ref());
         let mut reqs = match &s.written {
             Some(old) => img.diff(old),
             None => img.full(p.unit("monitor").map(|u| (u, d.monitor.cut))),
         };
+        guard_optical(&p, &mut s.clock, &mut reqs);
         // A level set by the app is sent even when it equals the model's
         // value: after a knob turn the model's value is not the card's.
         let (m, b) = (&d.monitor, &before.monitor);
@@ -817,6 +872,7 @@ impl Hub {
             }
         }
         self.dirty.insert(inst.to_string());
+        self.clock_rule(inst);
     }
 
     fn report(&mut self, inst: &str, r: Report) {
@@ -893,20 +949,9 @@ impl Hub {
                 if readings.iter().any(|r| matches!(r, Reading::Cut(_))) {
                     s.panel_read_pending = false;
                 }
-                let clock_before = clock_status(&s.profile, &s.clock);
-                for r in &readings {
-                    match *r {
-                        Reading::ClockSource(pin) => s.clock.pin = Some(pin),
-                        Reading::SourceRate { unit, hz } => {
-                            s.clock.rate.insert(unit, hz);
-                        }
-                        Reading::SourceValid { unit, ok } => {
-                            s.clock.valid.insert(unit, ok);
-                        }
-                        _ => {}
-                    }
-                }
-                let clock_moved = clock_status(&s.profile, &s.clock) != clock_before;
+                let clock_before = clock_status(&s.profile, &s.clock, s.file.desk.clock);
+                take_clock(&mut s.clock, &readings);
+                let clock_moved = clock_status(&s.profile, &s.clock, s.file.desk.clock) != clock_before;
                 let before = s.file.desk.clone();
                 // Taken before a write still queued: read again once the
                 // writes are out, or a knob turn meanwhile would be lost.
@@ -957,6 +1002,14 @@ impl Hub {
                         return;
                     }
                 }
+                if clock_moved {
+                    // A rate change can take the talkback source away too.
+                    if talkback_lost(&s.profile, &s.file.desk, interface_rate(&s.profile, &s.clock)).is_some() {
+                        self.commit(inst, &before);
+                    }
+                    self.clock_rule(inst);
+                }
+                let Some(s) = self.sessions.get_mut(inst) else { return };
                 if s.file.desk == before {
                     if clock_moved {
                         self.broadcast();
@@ -974,6 +1027,7 @@ impl Hub {
             }
             Report::Handover { readings, power_on } => {
                 s.handover_read = false;
+                take_clock(&mut s.clock, &readings);
                 let before = s.file.desk.clone();
                 // What plays: a step must start from it (see Read).
                 let level = s.profile.reg_opt(&s.profile.file.monitor.level).map(|r| (r.unit, r.cs));
@@ -981,9 +1035,35 @@ impl Hub {
                     let lv: Vec<Reading> = readings.iter().filter(|r| matches!(r, Reading::MonitorLevel(_))).cloned().collect();
                     adopt(&s.profile, &mut s.file.desk, &lv, false);
                 }
-                // Only what reads on is taken: these registers are not
-                // known to read truthfully. The headphone mute counts too,
-                // as a read its flag would ask for.
+                // The buttons read what the card applies (protocol §4): what
+                // was switched while the daemon was away is taken, on and
+                // off alike. After a power loss they read the firmware's
+                // defaults, and what lasts only until switched off is off.
+                if power_on {
+                    s.file.desk.monitor.forget_momentary();
+                } else {
+                    let buttons: Vec<Reading> = readings
+                        .iter()
+                        .filter(|r| {
+                            matches!(
+                                r,
+                                Reading::Cut(_)
+                                    | Reading::Dim(_)
+                                    | Reading::Alt(_)
+                                    | Reading::Mono(_)
+                                    | Reading::MonoMode(_)
+                                    | Reading::Polarity(_)
+                                    | Reading::Talkback(_)
+                                    | Reading::CueSolo(_)
+                                    | Reading::PhonesMute(_)
+                            )
+                        })
+                        .cloned()
+                        .collect();
+                    adopt(&s.profile, &mut s.file.desk, &buttons, false);
+                }
+                // Quieter wins: what reads on is kept on, the headphone
+                // mute too, as a read its flag would ask for.
                 let all = [Flag { unit: 0x0a, cs: 1, index: 4 }];
                 let mut changed = take_presses(&mut s.file.desk.monitor, &readings, &all);
                 // A deeper Quieter or a lower trim of the second speakers
@@ -1031,7 +1111,11 @@ impl Hub {
                 self.commit(inst, &before);
                 self.broadcast();
             }
-            Report::Meters(m) => {
+            Report::Meters(mut m) => {
+                // A meter read clears the card's clip bits (protocol §10): the
+                // daemon keeps them lit until the user clears them.
+                latch(&mut s.in_clip, &mut m.in_clip);
+                latch(&mut s.bus_clip, &mut m.bus_clip);
                 let device = s.id.clone();
                 for c in self.clients.values().filter(|c| c.meters) {
                     let _ = c.tx.try_send(ServerMsg::Event(Event::Meters { device: device.clone(), meters: m.clone() }));
@@ -1055,6 +1139,7 @@ impl Hub {
                 m.phones_origin = Origin::Hardware;
                 m.level = crate::desk::OFF_DB;
                 m.level_origin = Origin::Hardware;
+                m.forget_momentary();
                 self.write_full(inst);
             }
             Report::PowerLoss(false) => s.power_rewritten = false,
@@ -1192,6 +1277,13 @@ impl Hub {
     fn handle(&mut self, client: u64, req: Req) -> Result<Reply, DaemonError> {
         match req {
             Req::Status | Req::Rescan => Ok(Reply::Status(self.status())),
+            Req::ClearClips { device } => {
+                let inst = self.pick(&device)?;
+                let s = self.sessions.get_mut(&inst).unwrap();
+                s.in_clip.clear();
+                s.bus_clip.clear();
+                Ok(Reply::Done)
+            }
             Req::Subscribe { meters } => {
                 if let Some(c) = self.clients.get_mut(&client) {
                     c.subscribed = true;
@@ -1233,7 +1325,11 @@ impl Hub {
                         return Err(DaemonError::Unverified(op.describe()));
                     }
                 }
-                if !op.is_volume() {
+                // A source chosen again answers the note that one was dropped.
+                if matches!(op, ops::Op::TalkbackSource { .. }) {
+                    s.talkback_dropped = None;
+                }
+                if !op.is_momentary() {
                     s.history.record_gesture(op.describe(), op.gesture(), before.clone(), s.file.desk.clone());
                 }
                 self.commit(&inst, &before);
@@ -1248,21 +1344,28 @@ impl Hub {
                 let mut v: Vec<PresetInfo> = preset::BUILTIN
                     .iter()
                     .filter(|n| preset::builtin(p, n).is_some())
-                    .map(|n| PresetInfo { name: n.to_string(), builtin: true })
+                    .map(|n| PresetInfo { name: n.to_string(), builtin: true, holds: vec![] })
                     .collect();
-                v.extend(self.cfg.store.presets(p.model()).into_iter().map(|x| PresetInfo { name: x.name, builtin: false }));
+                v.extend(self.cfg.store.presets(p.model()).into_iter().map(|x| PresetInfo {
+                    holds: x.holds().into_iter().map(str::to_string).collect(),
+                    name: x.name,
+                    builtin: false,
+                }));
                 Ok(Reply::Presets(v))
             }
-            Req::PresetLoad { device, name, confirmed } => {
+            Req::PresetLoad { device, name, confirmed, unmute } => {
                 let inst = self.writable(&device)?;
                 let s = self.sessions.get_mut(&inst).unwrap();
                 let preset =
                     find_preset(&self.cfg.store, &s.profile, &name).ok_or_else(|| DaemonError::Other(format!("no preset {name}")))?;
-                if !confirmed && let Some(output) = preset.needs_confirm(&s.profile, &s.file.desk) {
+                if !confirmed && let Some(preset::Confirm::Bypass(output)) = preset.needs_confirm(&s.profile, &s.file.desk) {
                     return Err(DaemonError::Op(ops::OpError::NeedsConfirm { output, lowers_master_to: None }));
                 }
+                if unmute.is_none() && preset.unmutes(&s.file.desk) {
+                    return Err(DaemonError::PresetUnmutes(name));
+                }
                 let before = s.file.desk.clone();
-                s.file.desk = preset.apply_to(&s.profile, &before);
+                s.file.desk = preset.apply_to(&s.profile, &before, unmute.unwrap_or(false));
                 s.file.preset = Some(name.clone());
                 s.preset = Some(preset);
                 // A load that changes nothing (Revert with no changes) must
@@ -1463,7 +1566,8 @@ fn device_status(s: &Session, graph: Option<&crate::pwnodes::Graph>, pipewire: b
         redo: s.history.can_redo().map(str::to_string),
         changed_outside: s.changed_outside.clone(),
         unverified_skipped: s.unapplied.len(),
-        clock: clock_status(&s.profile, &s.clock),
+        clock: clock_status(&s.profile, &s.clock, s.file.desk.clock),
+        talkback_dropped: s.talkback_dropped.clone(),
         broken_state: s.broken_state.clone(),
         pipewire: pipewire.then(|| pipewire_status(s, graph)),
         serial: s.info.serial.clone().filter(|x| !x.is_empty()),
@@ -1525,10 +1629,109 @@ fn write_names(p: &Profile, d: &Desk) -> bool {
     }
 }
 
-fn clock_status(p: &Profile, c: &ClockSeen) -> Option<ClockStatus> {
-    let src = p.file.clock_sources.get(usize::from(c.pin?).checked_sub(1)?)?;
-    let unit = src.id.get()?;
-    Some(ClockStatus { source: src.name.clone(), rate: *c.rate.get(&unit)?, locked: c.valid.get(&unit).copied().unwrap_or(false) })
+/// The clock selector register and its two values.
+fn selector(p: &Profile) -> Option<((u8, u8, u8), u8, u8)> {
+    let c = p.file.clock.as_ref()?;
+    let r = p.reg(&c.selector)?;
+    Some(((r.unit, r.cs, r.cn), c.internal, c.optical))
+}
+
+/// The optical mode resets the receiver: it is written only with the
+/// selector on Internal (protocol §6), so Internal goes just ahead of it.
+/// The clock rule selects Optical again once the input is valid.
+fn guard_optical(p: &Profile, clock: &mut ClockSeen, reqs: &mut Vec<Request>) {
+    let Some((sel, internal, _)) = selector(p) else { return };
+    let Some(o) = p.file.optical.as_ref().and_then(|o| p.reg(&o.reg)) else { return };
+    let Some(at) = reqs.iter().position(|r| (r.unit, r.cs, r.cn) == (o.unit, o.cs, o.cn)) else { return };
+    // The same mode written again changes nothing on the card.
+    let mode = reqs[at].data.first().copied();
+    if mode.is_some() && mode == clock.optical_mode {
+        return;
+    }
+    clock.optical_mode = mode;
+    // The receiver resets: what was read of the input is stale. The rule
+    // selects Optical again only on a fresh read of a valid input.
+    if let Some(id) = p.file.clock_sources.get(1).and_then(|s| s.id.get()) {
+        clock.valid.insert(id, false);
+    }
+    if clock.pin != Some(internal) {
+        reqs.insert(at, Request::set(sel.0, sel.1, sel.2, vec![internal]));
+        clock.pin = Some(internal);
+    }
+}
+
+/// The interface's rate, as the internal clock source reads it.
+fn interface_rate(p: &Profile, c: &ClockSeen) -> Option<u32> {
+    c.rate.get(&p.file.clock_sources.first()?.id.get()?).copied()
+}
+
+/// The optical clock source: valid, and its rate.
+fn optical_seen(p: &Profile, c: &ClockSeen) -> (bool, u32) {
+    let Some(id) = p.file.clock_sources.get(1).and_then(|s| s.id.get()) else { return (false, 0) };
+    (c.valid.get(&id).copied().unwrap_or(false), c.rate.get(&id).copied().unwrap_or(0))
+}
+
+/// The digital inputs the optical mode and the rate leave (protocol §6):
+/// two in S/PDIF, eight in ADAT, four in ADAT above 48 kHz.
+pub fn digital_inputs(optical: crate::desk::Optical, rate: Option<u32>) -> usize {
+    match (optical, rate) {
+        (crate::desk::Optical::Spdif, _) => 2,
+        (_, Some(r)) if r > 48000 => 4,
+        _ => 8,
+    }
+}
+
+/// The talkback source, if it is a digital input that is gone.
+fn talkback_lost(p: &Profile, d: &Desk, rate: Option<u32>) -> Option<String> {
+    let k = d.monitor.talkback_source.as_ref()?;
+    let slot = p.file.inputs.iter().filter(|i| i.kind == profile::InputKind::Digital).position(|i| &i.key == k)?;
+    (slot >= digital_inputs(d.optical, rate)).then(|| k.clone())
+}
+
+/// The clock as shown (spec §6.6): the selector names what may drive the
+/// clock; Optical drives it only while its input is valid.
+fn clock_status(p: &Profile, c: &ClockSeen, preferred: crate::desk::Clock) -> Option<ClockStatus> {
+    use crate::desk::Clock;
+    use crate::ipc::ClockMessage;
+    let def = p.file.clock.as_ref()?;
+    let id = |k: usize| p.file.clock_sources.get(k).and_then(|s| s.id.get());
+    let (internal, optical) = (id(0)?, id(1)?);
+    let rate = *c.rate.get(&internal)?;
+    let optical_valid = c.valid.get(&optical).copied().unwrap_or(false);
+    let optical_rate = c.rate.get(&optical).copied().unwrap_or(0);
+    let in_use = if c.pin == Some(def.optical) && optical_valid { Clock::Optical } else { Clock::Internal };
+    let message = match preferred {
+        Clock::Internal => None,
+        Clock::Optical if !optical_valid => Some(ClockMessage::Invalid),
+        Clock::Optical if optical_rate.abs_diff(rate) >= 100 => Some(ClockMessage::Mismatch { optical: optical_rate, interface: rate }),
+        Clock::Optical => None,
+    };
+    Some(ClockStatus { in_use, rate, optical_valid, optical_rate, message })
+}
+
+fn take_clock(c: &mut ClockSeen, readings: &[Reading]) {
+    for r in readings {
+        match *r {
+            Reading::ClockSource(pin) => c.pin = Some(pin),
+            Reading::OpticalMode(m) => c.optical_mode = Some(m),
+            Reading::SourceRate { unit, hz } => {
+                c.rate.insert(unit, hz);
+            }
+            Reading::SourceValid { unit, ok } => {
+                c.valid.insert(unit, ok);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Keep every clip seen lit: `seen` grows to the frame's length.
+fn latch(seen: &mut Vec<bool>, frame: &mut [bool]) {
+    seen.resize(seen.len().max(frame.len()), false);
+    for (s, f) in seen.iter_mut().zip(frame.iter_mut()) {
+        *s |= *f;
+        *f = *s;
+    }
 }
 
 /// What a panel flag means for the model, as text for the window.
@@ -1557,6 +1760,7 @@ fn panel_change(d: &mut Desk, f: Flag) -> String {
 
 /// Take values read from the card into the model.
 fn adopt(p: &Profile, d: &mut Desk, readings: &[Reading], outside: bool) {
+    let mut polarity = None;
     let mut mono = None;
     let mut mode = None;
     // A mix's master is one value for both channels: the quieter one wins.
@@ -1571,12 +1775,22 @@ fn adopt(p: &Profile, d: &mut Desk, readings: &[Reading], outside: bool) {
             Reading::DimDepth(db) => d.monitor.dim_depth = db,
             Reading::AltTrim(db) => d.monitor.alt_trim = db,
             Reading::Cut(b) => d.monitor.cut = b,
-            Reading::Dim(b) => d.monitor.dim = b,
+            // While Talk is on, Quieter reads on whatever the user set.
+            Reading::Dim(b) if !talk_on(&d.monitor, readings) => d.monitor.dim = b,
             Reading::Alt(b) => d.monitor.alt = b,
             Reading::Mono(b) => mono = Some(b),
             Reading::MonoMode(m) => mode = Some(m),
             Reading::Talkback(b) => d.monitor.talkback = b,
-            Reading::Polarity(b) => d.monitor.polarity = b,
+            Reading::CueSolo(v) => {
+                d.monitor.solo = p
+                    .file
+                    .buses
+                    .iter()
+                    .filter(|b| b.kind == profile::BusKind::Cue)
+                    .nth(usize::from(v).wrapping_sub(1))
+                    .map(|b| b.key.clone())
+            }
+            Reading::Polarity(b) => polarity = Some(b),
             Reading::PhonesMute(b) => d.monitor.phones_mute = b,
             Reading::BusMaster { cn, db } if outside => {
                 if let Some(k) = p.file.buses.iter().position(|b| b.master.as_ref().is_some_and(|m| m.audible && m.cn.contains(&cn))) {
@@ -1599,18 +1813,10 @@ fn adopt(p: &Profile, d: &mut Desk, readings: &[Reading], outside: bool) {
             _ => {}
         }
     }
-    let mono = mono.unwrap_or(d.monitor.listen != Listen::Stereo);
-    let mode = mode.unwrap_or(match d.monitor.listen {
-        Listen::Left => 1,
-        Listen::Right => 2,
-        _ => 0,
-    });
-    d.monitor.listen = match (mono, mode) {
-        (false, _) => Listen::Stereo,
-        (true, 1) => Listen::Left,
-        (true, 2) => Listen::Right,
-        (true, _) => Listen::Mono,
-    };
+    if polarity.is_some() || mono.is_some() || mode.is_some() {
+        let (p0, m0, mode0) = d.monitor.listen.registers();
+        d.monitor.listen = Listen::from_registers(polarity.unwrap_or(p0), mono.unwrap_or(m0), mode.unwrap_or(mode0));
+    }
 }
 
 /// Run the daemon in this process until it is told to quit.
@@ -1708,7 +1914,8 @@ fn take_presses(m: &mut crate::desk::MonitorState, readings: &[Reading], flags: 
                 m.cut = true;
                 changed = true;
             }
-            Reading::Dim(true) if !m.dim => {
+            // Talk turns Quieter on by itself (protocol §9).
+            Reading::Dim(true) if !m.dim && !talk_on(m, readings) => {
                 m.dim = true;
                 changed = true;
             }
@@ -1716,6 +1923,11 @@ fn take_presses(m: &mut crate::desk::MonitorState, readings: &[Reading], flags: 
         }
     }
     changed
+}
+
+/// Talk is on, by these readings or else by the model.
+fn talk_on(m: &crate::desk::MonitorState, readings: &[Reading]) -> bool {
+    readings.iter().rev().find_map(|r| if let Reading::Talkback(b) = r { Some(*b) } else { None }).unwrap_or(m.talkback)
 }
 
 /// The registers a batch of writes sets.

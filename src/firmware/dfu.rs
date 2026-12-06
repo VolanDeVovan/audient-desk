@@ -415,6 +415,15 @@ mod tests {
     }
 
     #[test]
+    fn the_first_block_waits_for_the_erase() {
+        let card = SimCard::with_firmware(0x0110);
+        card.state().dfu.erase = Duration::from_millis(300);
+        let image = sample_payload((1, 1, 2), 300);
+        let (r, _) = run(&card, |u| u.install(&image));
+        assert_eq!(r, Ok(0x0112));
+    }
+
+    #[test]
     fn a_whole_number_of_blocks_reads_back_without_a_hang() {
         let card = SimCard::with_firmware(0x0110);
         let image = sample_payload((1, 1, 2), 64 * 20);

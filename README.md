@@ -56,4 +56,5 @@ The flake is one more way to build and deploy:
 - [`docs/protocol-id14mk2.md`](docs/protocol-id14mk2.md) — the iD14 MKII
   control protocol
 - [`docs/profiles.md`](docs/profiles.md) — device profiles
-- [Window mockup](https://claude.ai/artifact/NFJXfmSyy2eZpbk8rTrUjs#page-dcb81aee8d83)
+- [Window mockup](https://claude.ai/artifact/NFJXfmSyy2eZpbk8rTrUjs) — a
+  claude.ai artifact; the reasons behind it are in `docs/spec.md` §8.11

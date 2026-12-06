@@ -1,6 +1,6 @@
 //! Undo and redo (spec §5.5): per daemon session, shared by every client.
-//! One gesture is one record. Volume belongs to the knob and is never
-//! taken back by an undo.
+//! One gesture is one record. Volume belongs to the knob, and Talk and a
+//! mix solo last until switched off: an undo never takes them back.
 
 use std::time::{Duration, Instant};
 
@@ -91,22 +91,26 @@ fn step_back(current: &Desk, from: &Desk, to: &Desk) -> Desk {
     let (c, f, t) = (json(current), json(from), json(to));
     let merged = merge(&c, &f, &t);
     let mut d: Desk = serde_json::from_value(merged).unwrap_or_else(|_| current.clone());
-    d.monitor.level = current.monitor.level;
-    d.monitor.level_origin = current.monitor.level_origin;
-    d.monitor.phones = current.monitor.phones;
-    d.monitor.phones_origin = current.monitor.phones_origin;
-    d.monitor.knob_last = current.monitor.knob_last.clone();
+    keep_momentary(&mut d, current);
     d
 }
 
-/// Equal apart from the volumes, which belong to the knob.
+/// Take the volumes, Talk and the mix solo from `from`.
+fn keep_momentary(d: &mut Desk, from: &Desk) {
+    let (m, f) = (&mut d.monitor, &from.monitor);
+    m.level = f.level;
+    m.level_origin = f.level_origin;
+    m.phones = f.phones;
+    m.phones_origin = f.phones_origin;
+    m.knob_last = f.knob_last.clone();
+    m.talkback = f.talkback;
+    m.solo = f.solo.clone();
+}
+
+/// Equal apart from what an undo never takes back.
 fn same_but_volume(a: &Desk, b: &Desk) -> bool {
     let mut a = a.clone();
-    a.monitor.level = b.monitor.level;
-    a.monitor.level_origin = b.monitor.level_origin;
-    a.monitor.phones = b.monitor.phones;
-    a.monitor.phones_origin = b.monitor.phones_origin;
-    a.monitor.knob_last = b.monitor.knob_last.clone();
+    keep_momentary(&mut a, b);
     a == *b
 }
 
@@ -153,7 +157,7 @@ mod tests {
         let p = by_model("id14mk2").unwrap();
         for (output, source) in [
             ("speakers", OutSource::Direct("computer12".into())),
-            ("phones", OutSource::Split("a".into(), "b".into())),
+            ("phones", OutSource::Sides(crate::desk::Side::Mono("a".into()), crate::desk::Side::Mono("b".into()))),
             ("phones", OutSource::Mix("a".into())),
         ] {
             let mut h = History::default();

@@ -65,6 +65,9 @@ pub struct Dfu {
     pub blocks: u32,
     /// The image being read back, the read position and its size.
     upload: (Vec<u8>, usize, usize),
+    /// How long the first DNLOAD holds its status stage: the erase of the
+    /// whole update area runs inside it (protocol §16).
+    pub erase: std::time::Duration,
 }
 
 pub use crate::firmware::container::image_tag_ok;
@@ -90,6 +93,7 @@ impl Dfu {
             boot_flag: false,
             blocks: 0,
             upload: (Vec::new(), 0, 0),
+            erase: std::time::Duration::ZERO,
         }
     }
 
@@ -156,9 +160,11 @@ impl Dfu {
                     self.state = ERROR;
                     return Ok(Vec::new());
                 }
+                // wLength is not read: a block longer than asked overflows
+                // the host's buffer and is lost (protocol §16).
                 let (image, pos, size) = &mut self.upload;
                 let n = (*size - *pos).min(64);
-                let out = image[*pos..*pos + n.min(usize::from(setup.length))].to_vec();
+                let out = image[*pos..*pos + n].to_vec();
                 *pos += n;
                 self.state = UPLOAD_IDLE;
                 Ok(out)
@@ -178,6 +184,7 @@ impl Dfu {
             DNLOAD => {
                 match self.state {
                     IDLE if !data.is_empty() => {
+                        std::thread::sleep(self.erase);
                         self.writing = Some(data.to_vec());
                         self.blocks = 1;
                         self.state = DNLOAD_SYNC;

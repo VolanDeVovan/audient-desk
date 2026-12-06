@@ -4,7 +4,7 @@
 use anyhow::{Result, anyhow, bail};
 
 use crate::desk::ops::{Op, fmt_db, fmt_pan, parse_pan};
-use crate::desk::{Desk, Listen, OFF_DB, OutSource};
+use crate::desk::{Desk, Listen, OFF_DB, OutSource, Side};
 use crate::ipc::{CardState, DeviceStatus, Problem, Status};
 
 fn on_off(v: &str) -> Result<bool> {
@@ -27,11 +27,17 @@ pub fn parse_db(v: &str) -> Result<f32> {
     Ok(x)
 }
 
-/// `output.phones.source` values: a mix, a computer pair, `a+b` for the
-/// headphone split.
+/// `output.phones.source` values: a mix, a computer pair, or `L+R` with a
+/// side each: `main`, a mix summed to mono, or one computer channel
+/// (`computer1` … `computer6`), as spec §8.10 writes `a+b`.
 pub fn parse_source(v: &str) -> OutSource {
     if let Some((a, b)) = v.split_once('+') {
-        return OutSource::Split(a.into(), b.into());
+        let side = |x: &str| match x {
+            "main" => Side::Main,
+            _ if x.starts_with("computer") => Side::Channel(x.into()),
+            _ => Side::Mono(x.into()),
+        };
+        return OutSource::Sides(side(a), side(b));
     }
     if v.starts_with("computer") {
         return OutSource::Direct(v.into());
@@ -53,6 +59,8 @@ pub fn parse_set(path: &str, value: &str, yes: bool) -> Result<Op> {
         }
         ["mix", mix, input, "on"] => Op::SendOn { input: s(input), mix: s(mix), on: on_off(value)? },
         ["input", input, "mute"] => Op::Mute { input: s(input), on: on_off(value)? },
+        // `only` solos it alone, as Ctrl+click does.
+        ["input", input, "solo"] if value == "only" => Op::SoloOnly { input: s(input) },
         ["input", input, "solo"] => Op::Solo { input: s(input), on: on_off(value)? },
         ["input", input, "polarity"] => Op::Polarity { input: s(input), on: on_off(value)? },
         ["input", input, "boost"] => Op::Boost { input: s(input), on: on_off(value)? },
@@ -71,12 +79,30 @@ pub fn parse_set(path: &str, value: &str, yes: bool) -> Result<Op> {
         ["monitor", "phones_mute"] => Op::PhonesMute { on: on_off(value)? },
         ["monitor", "talkback"] => Op::Talkback { on: on_off(value)? },
         ["monitor", "listen"] => Op::Listen {
+            mode: Listen::ALL
+                .into_iter()
+                .find(|l| l.key() == value)
+                .ok_or_else(|| anyhow!("listen is stereo, mono, left, right or difference"))?,
+        },
+        ["monitor", "talkback_source"] => Op::TalkbackSource { input: (value != "none").then(|| s(value)) },
+        ["mix", mix, "solo"] => Op::MixSolo { mix: on_off(value)?.then(|| s(mix)) },
+        ["device", "function_key"] => Op::FunctionKey {
+            key: 0,
+            mode: crate::desk::FKey::parse(value)
+                .ok_or_else(|| anyhow!("the function key is {}", crate::desk::FKey::ALL.map(|k| k.key()).join(", ")))?,
+        },
+        ["device", "optical"] => Op::OpticalMode {
             mode: match value {
-                "stereo" => Listen::Stereo,
-                "mono" => Listen::Mono,
-                "left" => Listen::Left,
-                "right" => Listen::Right,
-                _ => bail!("listen is stereo, mono, left or right"),
+                "adat" => crate::desk::Optical::Adat,
+                "spdif" => crate::desk::Optical::Spdif,
+                _ => bail!("the optical mode is adat or spdif"),
+            },
+        },
+        ["clock", "preferred"] => Op::PreferredClock {
+            clock: match value {
+                "internal" => crate::desk::Clock::Internal,
+                "optical" | "optical1" => crate::desk::Clock::Optical,
+                _ => bail!("the clock is internal or optical"),
             },
         },
         _ => bail!("unknown path {path}; see `audient-desk set --help`"),
@@ -124,8 +150,10 @@ pub fn toggle(desk: &Desk, what: &str) -> Result<Op> {
         "dim" => Op::Dim { on: !m.dim },
         "alt" => Op::Alt { on: !m.alt },
         "phones-mute" => Op::PhonesMute { on: !m.phones_mute },
-        "mono" => Op::Listen { mode: if m.listen == Listen::Stereo { Listen::Mono } else { Listen::Stereo } },
-        _ => bail!("toggle cut, dim, alt, mono or phones-mute"),
+        "mono" => Op::Listen { mode: if m.listen == Listen::Mono { Listen::Stereo } else { Listen::Mono } },
+        "difference" => Op::Listen { mode: if m.listen == Listen::Difference { Listen::Stereo } else { Listen::Difference } },
+        "talkback" => Op::Talkback { on: !m.talkback },
+        _ => bail!("toggle cut, dim, alt, mono, difference, talkback or phones-mute"),
     })
 }
 
@@ -196,25 +224,51 @@ fn render_device(d: &DeviceStatus) -> String {
     }
     let m = &d.desk.monitor;
     o += &format!(
-        "  speakers {}{}{}{}   headphones {}{}\n",
+        "  speakers {}{}{}{}{}   headphones {}{}\n",
         fmt_db(m.level),
-        if m.dim { ", quieter" } else { "" },
+        if m.dim {
+            ", quieter"
+        } else if m.talkback {
+            ", quieter by talkback"
+        } else {
+            ""
+        },
         if m.cut { ", muted" } else { "" },
         if m.alt { ", second speakers" } else { "" },
+        m.listen.mark().map(|x| format!(", {x}")).unwrap_or_default(),
         fmt_db(m.phones),
         if m.phones_mute { ", muted" } else { "" },
     );
+    if let Some(k) = &m.solo {
+        o += &format!("  solo             {} on the speakers and headphones\n", d.desk.mix_name(k));
+    }
+    let source = m.talkback_source.as_ref().and_then(|k| d.desk.input_idx(k)).map(|i| d.desk.inputs[i].name.clone());
+    if m.talkback || source.is_some() {
+        o += &format!("  talkback         {}{}\n", source.as_deref().unwrap_or("no source"), if m.talkback { ", talking" } else { "" });
+    }
+    if let Some(k) = &d.talkback_dropped {
+        o += &format!("  talkback source {k} is gone with the optical mode or the rate: set to none\n");
+    }
+    if let Some(c) = &d.clock {
+        o += &format!(
+            "  clock            {} at {}{}{}\n",
+            c.in_use.label(),
+            crate::ipc::khz(c.rate),
+            if d.desk.clock != c.in_use { format!(", {} preferred", d.desk.clock.label()) } else { String::new() },
+            c.message.as_ref().map(|x| format!("\n  {}", x.text(false))).unwrap_or_default(),
+        );
+    }
     for out in d.desk.outputs.iter().filter(|x| x.visible) {
         let src = match &out.source {
             OutSource::Mix(k) => d.desk.mix_name(k),
             OutSource::Direct(p) => d.desk.pair(p).map(|x| x.name.clone()).unwrap_or_else(|| p.clone()),
-            OutSource::Split(a, b) => format!("{} left, {} right", d.desk.mix_name(a), d.desk.mix_name(b)),
+            OutSource::Sides(l, r) => format!("{} left, {} right", side_name(&d.desk, l), side_name(&d.desk, r)),
         };
         o += &format!("  {:<16} {src}\n", out.key);
     }
     o += &format!(
         "  record           {}\n",
-        d.desk.loopback.as_ref().map(|k| format!("mics + {}", d.desk.mix_name(k))).unwrap_or_else(|| "mics only".into())
+        d.desk.loopback.as_ref().map(|k| format!("mics + {}", d.desk.source_name(k))).unwrap_or_else(|| "mics only".into())
     );
     for (k, mix) in d.desk.mixes.iter().enumerate() {
         let open: Vec<String> = d
@@ -245,6 +299,15 @@ fn render_device(d: &DeviceStatus) -> String {
     o
 }
 
+/// One side of an output, as the status shows it.
+pub fn side_name(d: &crate::desk::Desk, s: &Side) -> String {
+    match s {
+        Side::Main => "Main".into(),
+        Side::Mono(m) => format!("{} mono", d.mix_name(m)),
+        Side::Channel(k) => d.input_idx(k).map(|i| d.inputs[i].name.clone()).unwrap_or_else(|| k.clone()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -266,9 +329,15 @@ mod tests {
             Op::OutputSource { output: "phones".into(), source: OutSource::Mix("a".into()), confirmed: false }
         );
         assert_eq!(
-            parse_set("output.phones.source", "a+b", true).unwrap(),
-            Op::OutputSource { output: "phones".into(), source: OutSource::Split("a".into(), "b".into()), confirmed: true }
+            parse_set("output.phones.source", "a+computer3", true).unwrap(),
+            Op::OutputSource {
+                output: "phones".into(),
+                source: OutSource::Sides(Side::Mono("a".into()), Side::Channel("computer3".into())),
+                confirmed: true
+            }
         );
+        assert_eq!(parse_source("a+b"), OutSource::Sides(Side::Mono("a".into()), Side::Mono("b".into())));
+        assert_eq!(parse_source("main+computer1"), OutSource::Sides(Side::Main, Side::Channel("computer1".into())));
         assert_eq!(parse_set("record.source", "mics", false).unwrap(), Op::Loopback { mix: None });
         assert!(parse_set("mix.a.mic1.level", "loud", false).is_err());
         assert!(parse_set("nothing", "1", false).is_err());

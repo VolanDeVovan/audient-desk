@@ -120,8 +120,13 @@ pub fn drain_events(link: &mut Link, max: usize) -> Result<Vec<[u8; 4]>> {
     Ok(out)
 }
 
-/// Write one request; an unverified code needs `confirmed`.
+/// Write one request; an unverified code needs `confirmed`. The clock, the
+/// rate and the optical mode are never written from the lab, verified or
+/// not (AGENTS.md rule 3).
 pub fn write(link: &mut Link, req: Request, confirmed: bool) -> Result<()> {
+    if crate::transport::never_on_real_card(&req) {
+        bail!("{req}: the lab never writes the clock, the rate or the optical mode");
+    }
     if let Err(crate::profile::Refusal::NotVerified) = link.check(&req) {
         if !confirmed {
             bail!("{req}: the profile does not mark this code as verified; confirm to send it");

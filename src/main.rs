@@ -64,13 +64,25 @@ enum Cmd {
     Alt {
         action: Switch,
     },
+    /// Talk to the talkback source's mixes; it stays on until switched off.
+    Talkback {
+        action: Switch,
+    },
+    /// Clip indicators: `clips clear` puts every one out.
+    Clips {
+        action: ClipsAction,
+    },
     /// Presets: list, load NAME, save NAME, delete NAME.
     Preset {
         action: PresetAction,
         name: Option<String>,
-        /// Load even if an output then bypasses the volume knob.
+        /// Load even if an output then bypasses the volume knob or Mute
+        /// speakers goes off.
         #[arg(long)]
         yes: bool,
+        /// Load a preset that turns Mute speakers off, and keep them muted.
+        #[arg(long)]
+        keep_muted: bool,
     },
     Undo,
     Redo,
@@ -134,6 +146,11 @@ enum Switch {
     Toggle,
     On,
     Off,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum ClipsAction {
+    Clear,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -378,18 +395,26 @@ fn run_client(cmd: Cmd, device: Option<String>) -> Result<()> {
         Cmd::Cut { action } => switch(action, "cut", device)?,
         Cmd::Dim { action } => switch(action, "dim", device)?,
         Cmd::Alt { action } => switch(action, "alt", device)?,
-        Cmd::Preset { action, name, yes } => {
+        Cmd::Talkback { action } => switch(action, "talkback", device)?,
+        Cmd::Clips { action: ClipsAction::Clear } => drop(connect(false)?.request(Req::ClearClips { device })?),
+        Cmd::Preset { action, name, yes, keep_muted } => {
             let mut c = connect(false)?;
             let need = || name.clone().ok_or_else(|| anyhow!("name the preset"));
             match action {
                 PresetAction::List => {
                     if let Reply::Presets(list) = c.request(Req::Presets { device })? {
                         for p in list {
-                            println!("{}{}", p.name, if p.builtin { " (built in)" } else { "" });
+                            let holds = if p.holds.is_empty() { String::new() } else { format!(" — also {}", p.holds.join(", ")) };
+                            println!("{}{}{holds}", p.name, if p.builtin { " (built in)" } else { "" });
                         }
                     }
                 }
-                PresetAction::Load => drop(c.request(Req::PresetLoad { device, name: need()?, confirmed: yes })?),
+                PresetAction::Load => drop(c.request(Req::PresetLoad {
+                    device,
+                    name: need()?,
+                    confirmed: yes,
+                    unmute: if keep_muted { Some(false) } else { yes.then_some(true) },
+                })?),
                 PresetAction::Save => drop(c.request(Req::PresetSave { device, name: need()? })?),
                 PresetAction::Delete => drop(c.request(Req::PresetDelete { device, name: need()? })?),
                 PresetAction::Export => {
@@ -453,6 +478,7 @@ fn switch(action: Switch, what: &str, device: Option<String>) -> Result<()> {
         (Switch::Toggle, _) => cli::toggle(&desk_of(&mut c, &device)?, what)?,
         (a, "cut") => Op::Cut { on: matches!(a, Switch::On) },
         (a, "dim") => Op::Dim { on: matches!(a, Switch::On) },
+        (a, "talkback") => Op::Talkback { on: matches!(a, Switch::On) },
         (a, _) => Op::Alt { on: matches!(a, Switch::On) },
     };
     apply(&mut c, device, op)
@@ -493,7 +519,7 @@ fn run_lab(cmd: LabCmd) -> Result<()> {
         LabCmd::Write { unit, cs, cn, value } => {
             let req = Request::set(num(&unit)?, num(&cs)?, num(&cn)?, value_bytes(&value)?);
             let confirmed = matches!(link.check(&req), Err(audient_desk::profile::Refusal::NotVerified))
-                && lab::confirm(&format!("{req} is not verified on hardware."));
+                && lab::confirm(&format!("{req} is not verified."));
             lab::write(link, req, confirmed)?;
         }
         LabCmd::Events => {
@@ -513,7 +539,7 @@ fn run_lab(cmd: LabCmd) -> Result<()> {
             let cfg = lab::LoopConfig { tone_channel: channel.saturating_sub(1), level_dbfs: level, ..Default::default() };
             let req = Request::set(0x34, 6, lab::PROBE_CN, vec![code]);
             let confirmed = matches!(link.check(&req), Err(audient_desk::profile::Refusal::NotVerified))
-                && lab::confirm(&format!("Code 0x{code:02x} is not verified on hardware."));
+                && lab::confirm(&format!("Code 0x{code:02x} is not verified."));
             let m = lab::measure_code(link, code, &cfg, confirmed)?;
             println!("code 0x{code:02x}: tone {:.1} dBFS, rms {:.1} dBFS, peak {:.4}", m.tone_db, m.rms_db, m.peak);
         }

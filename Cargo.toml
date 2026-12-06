@@ -11,6 +11,7 @@ alsa = "0.12"
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 iced = { version = "0.14", features = ["canvas", "tokio", "advanced", "svg"] }
+iced_aw = { version = "0.14.1", default-features = false, features = ["drop_down"] }
 ksni = { version = "0.3", features = ["blocking"] }
 md-5 = "0.10"
 nusb = "0.2"

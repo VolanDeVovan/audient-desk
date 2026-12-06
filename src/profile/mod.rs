@@ -1,8 +1,8 @@
 //! Device profiles: a model of the card as data (spec §5.3, docs/profiles.md).
 //!
 //! The profile is the only place that knows entity numbers, codes and which
-//! of them were verified on real hardware. Everything that reaches the card
-//! is checked against it.
+//! of them are verified, by a test on the card or by proof from the firmware
+//! code. Everything that reaches the card is checked against it.
 
 mod safe;
 
@@ -52,7 +52,7 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for Known<T> {
     }
 }
 
-/// How a code was verified on real hardware (protocol §13).
+/// How a code was verified (protocol §13, docs/profiles.md §2.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Method {
@@ -65,6 +65,11 @@ pub enum Method {
     /// Another writer (BiD) wrote it on the owner's card and the owner heard
     /// the result.
     Listening,
+    /// Proof from the code, no card test: the request's path read in the
+    /// firmware listing from the USB handler to the sample, with every range
+    /// check on the way, and the app code that sends it. Holds for the
+    /// values the proof covers and the firmware in `tested_firmware`.
+    Firmware,
     /// Only read back. Proves the GET, not the effect of a SET.
     Read,
 }
@@ -320,7 +325,8 @@ pub enum BusKind {
 #[serde(deny_unknown_fields)]
 pub struct Master {
     pub cn: [u8; 2],
-    /// Main's master only scales its meter (protocol §9).
+    /// False for Main: FU 0x0c CN 2 scales Main R only and CN 1 nothing
+    /// (protocol §9), so both are held at 0 dB.
     pub audible: bool,
 }
 
@@ -511,6 +517,15 @@ pub struct Optical {
     pub spdif: u8,
 }
 
+/// The clock selector and the values that name its sources (protocol §6).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClockDef {
+    pub selector: RegDef,
+    pub internal: u8,
+    pub optical: u8,
+}
+
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct FunctionKeys {
@@ -578,6 +593,8 @@ pub struct ProfileFile {
     pub input_controls: InputControls,
     #[serde(default)]
     pub optical: Option<Optical>,
+    #[serde(default)]
+    pub clock: Option<ClockDef>,
     #[serde(default)]
     pub function_keys: FunctionKeys,
     #[serde(default)]
@@ -797,6 +814,9 @@ impl Profile {
         if let Some(o) = &f.optical {
             v.push(&o.reg);
         }
+        if let Some(c) = &f.clock {
+            v.push(&c.selector);
+        }
         v
     }
 }
@@ -838,25 +858,33 @@ mod tests {
     fn id14_verification_matches_protocol() {
         let p = by_model("id14mk2").unwrap();
         let m = &p.file.monitor;
-        // Step 1 and 2 codes (spec §11) are writable...
-        for def in [&m.level, &m.cut, &m.dim, &m.dim_depth, &m.alt, &m.alt_trim, &m.mono, &m.mono_mode, &m.phones_level, &m.phones_mute] {
-            assert!(writable(&def.as_ref().unwrap().verified), "{:?}", def.as_ref().unwrap().cs);
+        let f = &p.file;
+        // Verified on the card (protocol §13).
+        for def in [&m.level, &m.cut, &m.dim, &m.dim_depth, &m.alt, &m.alt_trim, &m.mono, &m.mono_mode, &m.polarity, &m.cue_solo] {
+            let v = def.as_ref().unwrap().verified.as_ref().unwrap();
+            assert_ne!(v.method, Method::Firmware, "CS 0x{:02x}", def.as_ref().unwrap().cs);
         }
-        assert!(writable(&p.file.matrix.as_ref().unwrap().verified));
-        // ...and of step 3 those the loop could measure (protocol §13).
-        for def in [&m.polarity, &m.cue_solo, &p.file.input_controls.gain] {
-            assert!(writable(&def.as_ref().unwrap().verified));
+        assert!(writable(&f.matrix.as_ref().unwrap().verified));
+        assert!(writable(&f.input_controls.gain.as_ref().unwrap().verified));
+        // Proven from the firmware and app code (protocol §5, §6, §9).
+        for def in [&m.talkback, &m.talkback_src, &f.input_controls.polarity, &f.function_keys.reg] {
+            assert_eq!(def.as_ref().unwrap().verified.as_ref().unwrap().method, Method::Firmware);
         }
-        for def in [&m.talkback, &m.talkback_src, &p.file.input_controls.polarity, &p.file.function_keys.reg] {
-            assert!(!writable(&def.as_ref().unwrap().verified));
-        }
-        assert!(!writable(&p.file.optical.as_ref().unwrap().reg.verified));
-        for code in [0x00, 0x03, 0x04, 0x07, 0x1b] {
+        assert_eq!(f.optical.as_ref().unwrap().reg.verified.as_ref().unwrap().method, Method::Firmware);
+        assert_eq!(f.clock.as_ref().unwrap().selector.verified.as_ref().unwrap().method, Method::Firmware);
+        for code in [0x00, 0x03, 0x04, 0x07, 0x08, 0x0f, 0x1b, 0x20] {
             assert!(p.code_writable(code), "0x{code:02x}");
         }
-        for code in [0x08, 0x11, 0xff] {
+        // Not inputs, and "no source" plays a DC offset (protocol §8).
+        for code in [0x10, 0x11, 0xff] {
             assert!(!p.code_writable(code), "0x{code:02x}");
         }
+        // What reads the truth (protocol §4), and the two never read.
+        for def in [&m.level, &m.cut, &m.dim, &m.alt, &m.mono, &m.polarity, &m.talkback, &m.mono_mode, &m.cue_solo] {
+            assert_eq!(def.as_ref().unwrap().read, Readable::Truth);
+        }
+        assert_eq!(m.talkback_src.as_ref().unwrap().read, Readable::Forbidden);
+        assert_eq!(f.function_keys.reg.as_ref().unwrap().read, Readable::Forbidden);
     }
 
     #[test]

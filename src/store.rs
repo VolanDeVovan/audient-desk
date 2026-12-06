@@ -137,7 +137,7 @@ impl Store {
         let mut out: Vec<Preset> = dir
             .filter_map(|e| e.ok())
             .filter(|e| e.path().extension().is_some_and(|x| x == "toml"))
-            .filter_map(|e| load(&e.path(), |p: &Preset| p.schema == crate::desk::preset::SCHEMA && p.model == model).value)
+            .filter_map(|e| load_preset(&e.path(), model))
             .collect();
         out.sort_by_key(|a| a.name.to_lowercase());
         out
@@ -182,6 +182,20 @@ pub fn load<T: DeserializeOwned>(path: &Path, ok: impl Fn(&T) -> bool) -> Loaded
         Ok(_) | Err(_) => {
             tracing::warn!("{} could not be read; starting with defaults", path.display());
             Loaded { value: None, broken: quarantine(path) }
+        }
+    }
+}
+
+/// A preset file of this schema or an older one; one that does not parse is
+/// renamed to `.broken`, one of another model is left alone.
+fn load_preset(path: &Path, model: &str) -> Option<Preset> {
+    let text = std::fs::read_to_string(path).ok()?;
+    match Preset::parse(&text) {
+        Ok(x) => (x.model == model).then_some(x),
+        Err(e) => {
+            tracing::warn!("{}: {e}", path.display());
+            quarantine(path);
+            None
         }
     }
 }
@@ -237,7 +251,11 @@ mod tests {
         apply(
             &p,
             &mut desk,
-            &Op::OutputSource { output: "phones".into(), source: crate::desk::OutSource::Split("a".into(), "b".into()), confirmed: true },
+            &Op::OutputSource {
+                output: "phones".into(),
+                source: crate::desk::OutSource::Sides(crate::desk::Side::Mono("a".into()), crate::desk::Side::Mono("b".into())),
+                confirmed: true,
+            },
         )
         .unwrap();
         let f = DeviceFile {

@@ -1,6 +1,6 @@
 use super::image::{self, Phase, pan_law, send_cells};
 use super::ops::{Op, OpError, apply, fmt_pan, parse_pan};
-use super::preset::{Preset, builtin};
+use super::preset::{self, Preset, builtin};
 use super::*;
 use crate::profile::by_model;
 use crate::protocol::{bytes_i16, db_bytes, i16_to_db};
@@ -150,17 +150,18 @@ fn output_codes_follow_the_profile() {
     assert_eq!([r(0), r(1), r(2), r(3), r(4), r(5)], [0x1b, 0x1c, 0x1d, 0x1e, 0x1f, 0x20]);
     let rec = |cn| img.get(0x34, 6, cn).unwrap()[0];
     assert_eq!((0..12).map(rec).collect::<Vec<_>>(), [6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 0x12, 0x13]);
-    assert_eq!(image::out_codes(&p, "phones", &OutSource::Split("a".into(), "b".into())), Some(vec![0x19, 0x1a]));
+    assert_eq!(image::out_codes(&p, "phones", &OutSource::Sides(Side::Mono("a".into()), Side::Mono("b".into()))), Some(vec![0x19, 0x1a]));
     assert_eq!(image::out_codes(&p, "speakers", &OutSource::Direct("computer56".into())), Some(vec![4, 5]));
     assert_eq!(image::out_codes(&p, "speakers", &OutSource::Mix("a".into())), Some(vec![0x14, 0x15]));
-    assert!(
-        apply(
-            &p,
-            &mut Desk::factory(&p),
-            &Op::OutputSource { output: "speakers".into(), source: OutSource::Split("a".into(), "b".into()), confirmed: true }
-        )
-        .is_err()
-    );
+    // Each side its own source, on any output: Main keeps its own feed.
+    let sides = OutSource::Sides(Side::Main, Side::Channel("computer1".into()));
+    assert_eq!(image::out_codes(&p, "speakers", &sides), Some(vec![0x1b, 0x00]));
+    assert_eq!(image::out_codes(&p, "phones", &sides), Some(vec![0x1f, 0x00]));
+    // A side of Main mix is Main, not its mono sum; a mic is not a side.
+    for bad in [Side::Mono("main".into()), Side::Channel("mic1".into())] {
+        let src = OutSource::Sides(Side::Main, bad);
+        assert!(apply(&p, &mut Desk::factory(&p), &Op::OutputSource { output: "speakers".into(), source: src, confirmed: true }).is_err());
+    }
 }
 
 #[test]
@@ -207,7 +208,7 @@ fn full_write_follows_spec_order() {
         (0x36, 0x04) => 0,
         (0x0c, _) if r.data == db_bytes(OFF_DB) => 1,
         (0x3c, _) if faded.contains(&r.cn) && i < routed => 1,
-        (0x3c, _) if i < routed => 2,
+        (0x3c, _) | (0x0c, _) if i < routed => 2,
         (0x33, _) => 3,
         (0x34, _) => 4,
         (0x0c, _) | (0x3c, _) => 6,
@@ -227,8 +228,8 @@ fn full_write_follows_spec_order() {
     assert!(mid.windows(2).all(|w| w[0] <= w[1]), "{mid:?}");
     assert_eq!(reqs.iter().filter(|r| r.unit == 0x36 && r.cs == 4).count(), 2);
     let masters: Vec<&crate::protocol::Request> = reqs.iter().filter(|r| r.unit == 0x0c).collect();
-    assert_eq!(masters.len(), 12, "six masters, off and back");
-    assert!(masters[..6].iter().all(|r| r.data == db_bytes(OFF_DB)));
+    assert_eq!(masters.len(), 10, "Main's two once at 0 dB, the cue masters off and back");
+    assert_eq!(masters.iter().filter(|r| r.data == db_bytes(OFF_DB)).count(), 4);
     // Polarity off puts back the mono it found: the desk's mono comes after.
     let at = |cs: u8| reqs.iter().position(|r| r.unit == 0x36 && r.cs == cs).unwrap();
     assert!(at(0x03) < at(0x00), "polarity before mono");
@@ -248,6 +249,7 @@ fn the_image_is_what_the_simulated_card_plays() {
     }
     link.send(&image::phones_level(&p, -6.0)[0]).unwrap();
     link.send(&image::monitor_level(&p, -20.0).unwrap()).unwrap();
+    card.tick();
     // Phones: Mix A carries mic1 (centre −6) at −6 phones volume.
     let g = card.gain(4, 0);
     assert!((20.0 * g.log10() + 12.0).abs() < 0.2, "{}", 20.0 * g.log10());
@@ -277,7 +279,7 @@ fn preset_scope() {
     let own = builtin(&p, "Own headphone mix").unwrap();
     op(&p, &mut d, Op::RenameInput { input: "mic1".into(), name: "MV7".into() });
     op(&p, &mut d, Op::Dim { on: true });
-    let loaded = own.apply_to(&p, &d);
+    let loaded = own.apply_to(&p, &d, true);
     assert_eq!(loaded.output("phones").unwrap().source, OutSource::Mix("a".into()));
     // Outside the preset: names, Quieter, volume.
     assert_eq!(loaded.inputs[0].name, "MV7");
@@ -302,7 +304,7 @@ fn loading_a_preset_that_bypasses_the_knob_lowers_the_master() {
     let mut wild = d.clone();
     wild.outputs[0].source = OutSource::Mix("b".into());
     let preset = Preset::capture(&p, &wild, "wild");
-    let loaded = preset.apply_to(&p, &d);
+    let loaded = preset.apply_to(&p, &d, true);
     assert_eq!(loaded.mixes[2].master, -40.0);
 }
 
@@ -484,18 +486,181 @@ fn minus_infinity_on_a_closed_send_keeps_it_closed_and_its_level() {
 fn the_window_offers_only_verified_writes() {
     let p = p();
     let d = Desk::factory(&p);
-    let ok = |o: Op| image::op_verified(&p, &d, &o);
-    assert!(ok(Op::SendLevel { input: "mic1".into(), mix: "main".into(), db: -6.0 }));
-    assert!(ok(Op::Boost { input: "mic1".into(), on: true }));
-    assert!(ok(Op::Dim { on: true }));
-    assert!(!ok(Op::Talkback { on: true }));
-    assert!(!ok(Op::Polarity { input: "mic1".into(), on: true }));
-    assert!(!ok(Op::OpticalMode { mode: Optical::Spdif }));
-    // No change, nothing to write.
-    assert!(ok(Op::OpticalMode { mode: d.optical }));
-    let t = std::time::Instant::now();
-    for _ in 0..100 {
-        ok(Op::Polarity { input: "mic1".into(), on: true });
+    let ok = |p: &Profile, o: Op| image::op_verified(p, &d, &o);
+    for o in [
+        Op::SendLevel { input: "mic1".into(), mix: "main".into(), db: -6.0 },
+        Op::Boost { input: "mic1".into(), on: true },
+        Op::Dim { on: true },
+        Op::Talkback { on: true },
+        Op::Polarity { input: "mic1".into(), on: true },
+        Op::OpticalMode { mode: Optical::Spdif },
+    ] {
+        assert!(ok(&p, o.clone()), "{o:?}");
     }
-    println!("op_verified: {:?} each", t.elapsed() / 100);
+    // A profile where talkback is not verified offers no Talk button.
+    let text = include_str!("../profile/id14mk2.toml")
+        .replace("talkback = { unit = \"monitor\", cs = 0x07, cn = 0, enc = \"bool8\", read = \"truth\", source = \"protocol §9; app code; firmware code\", verified = { date = \"2026-12-06\", method = \"firmware\" } }", "talkback = { unit = \"monitor\", cs = 0x07, cn = 0, enc = \"bool8\", read = \"truth\", source = \"protocol §9; app code; firmware code\" }");
+    let unverified = Profile::parse("t", &text).unwrap();
+    assert!(!ok(&unverified, Op::Talkback { on: true }));
+    // No change, nothing to write.
+    assert!(ok(&unverified, Op::OpticalMode { mode: d.optical }));
+}
+
+#[test]
+fn every_listen_mode_maps_to_registers_and_back() {
+    for l in Listen::ALL {
+        let (pol, mono, mode) = l.registers();
+        assert_eq!(Listen::from_registers(pol, mono, mode), l);
+    }
+}
+
+#[test]
+fn a_polarity_change_writes_mono_and_its_mode_again() {
+    // Polarity off puts back the mono it saved (protocol §9): leaving
+    // Difference for Mono must still write mono on after polarity off.
+    let p = p();
+    let mut d = Desk::factory(&p);
+    d.monitor.listen = Listen::Difference;
+    let old = image::build(&p, &d);
+    d.monitor.listen = Listen::Mono;
+    let reqs = image::build(&p, &d).diff(&old);
+    let at = |cs: u8| reqs.iter().position(|r| r.unit == 0x36 && r.cs == cs);
+    let (pol, mono, mode) = (at(3).unwrap(), at(0).unwrap(), at(1).unwrap());
+    assert!(pol < mono && pol < mode, "{reqs:?}");
+    // No polarity change: nothing about mono is sent.
+    let same = image::build(&p, &d).diff(&image::build(&p, &d));
+    assert!(same.is_empty());
+}
+
+#[test]
+fn talk_turns_quieter_on_in_the_image() {
+    let p = p();
+    let mut d = Desk::factory(&p);
+    apply(&p, &mut d, &Op::Talkback { on: true }).unwrap();
+    let img = image::build(&p, &d);
+    assert_eq!(img.get(0x36, 5, 0).unwrap(), &vec![1]);
+    assert!(!d.monitor.dim, "the model keeps the user's Quieter");
+    // The talkback source goes out before Talk.
+    let reqs = img.full(None);
+    let at = |cs: u8| reqs.iter().position(|r| r.unit == 0x36 && r.cs == cs).unwrap();
+    assert!(at(8) < at(7));
+}
+
+#[test]
+fn a_mix_solo_is_exclusive_and_not_an_undo_record() {
+    let p = p();
+    let mut d = Desk::factory(&p);
+    apply(&p, &mut d, &Op::Solo { input: "mic1".into(), on: true }).unwrap();
+    apply(&p, &mut d, &Op::MixSolo { mix: Some("b".into()) }).unwrap();
+    assert!(d.inputs.iter().all(|i| !i.solo));
+    assert_eq!(image::build(&p, &d).get(0x36, 0x15, 0).unwrap(), &vec![2]);
+    assert!(apply(&p, &mut d, &Op::MixSolo { mix: Some("main".into()) }).is_err());
+    assert!(Op::MixSolo { mix: None }.is_momentary());
+    assert!(Op::Talkback { on: true }.is_momentary());
+}
+
+#[test]
+fn solo_only_leaves_one_input_soloed() {
+    let p = p();
+    let mut d = Desk::factory(&p);
+    apply(&p, &mut d, &Op::Solo { input: "mic1".into(), on: true }).unwrap();
+    apply(&p, &mut d, &Op::SoloOnly { input: "mic2".into() }).unwrap();
+    let soloed: Vec<_> = d.inputs.iter().filter(|i| i.solo).map(|i| i.key.as_str()).collect();
+    assert!(soloed.contains(&"mic2") && !soloed.contains(&"mic1"), "{soloed:?}");
+}
+
+#[test]
+fn presets_of_schema_one_load_as_the_mixer_part() {
+    let p = p();
+    let d = Desk::factory(&p);
+    let mut text = toml::to_string(&Preset::capture(&p, &d, "old")).unwrap();
+    text = text.replace("schema = 2", "schema = 1");
+    let x = Preset::parse(&text).unwrap();
+    assert_eq!(x.schema, preset::SCHEMA);
+    assert!(x.monitor.is_none() && x.device.is_none() && x.holds().is_empty());
+    assert!(Preset::parse(&text.replace("schema = 1", "schema = 9")).is_err());
+}
+
+#[test]
+fn a_preset_that_unmutes_the_speakers_asks_first() {
+    let p = p();
+    let mut d = Desk::factory(&p);
+    let x = Preset::capture(&p, &d, "open");
+    d.monitor.cut = true;
+    assert_eq!(x.needs_confirm(&p, &d), Some(preset::Confirm::Unmute));
+    assert!(x.apply_to(&p, &d, false).monitor.cut);
+    assert!(!x.apply_to(&p, &d, true).monitor.cut);
+    // Quieter or Mute speakers do not light the "changed" mark.
+    assert!(!x.differs(&p, &d));
+}
+
+#[test]
+fn a_side_on_a_computer_channel_past_the_knob_keeps_the_old_source() {
+    let p = p();
+    let before = Desk::factory(&p);
+    let mut d = before.clone();
+    d.outputs.iter_mut().find(|o| o.key == "speakers").unwrap().source = OutSource::Sides(Side::Main, Side::Channel("computer1".into()));
+    d.guard_bypass(&p, &before);
+    assert_eq!(d.output("speakers").unwrap().source, before.output("speakers").unwrap().source);
+}
+
+#[test]
+fn apps_record_a_mix_or_a_computer_pair() {
+    let p = p();
+    let mut d = Desk::factory(&p);
+    op(&p, &mut d, Op::Loopback { mix: Some("b".into()) });
+    let codes = image::rec_codes(&p, &d);
+    assert_eq!((codes[10], codes[11]), (Some(0x16), Some(0x17)));
+    op(&p, &mut d, Op::Loopback { mix: Some("computer34".into()) });
+    let want = image::computer_pair_codes(&p, "computer34").unwrap();
+    let codes = image::rec_codes(&p, &d);
+    assert_eq!((codes[10], codes[11]), (Some(want[0]), Some(want[1])));
+    assert_eq!(d.source_name("computer34"), "Computer 3–4");
+    // A hardware pair is no source of the recording.
+    assert!(apply(&p, &mut d, &Op::Loopback { mix: Some("mics".into()) }).is_err());
+}
+
+#[test]
+fn state_of_earlier_builds_still_reads() {
+    let o: OutputState = toml::from_str("key = \"phones\"\nvisible = true\nsource = { split = [\"a\", \"b\"] }").unwrap();
+    assert_eq!(o.source, OutSource::Sides(Side::Mono("a".into()), Side::Mono("b".into())));
+    #[derive(serde::Deserialize)]
+    struct K {
+        k: Vec<FKey>,
+    }
+    let k: K = toml::from_str("k = [\"mono_polarity\", \"dim\", \"alt\"]").unwrap();
+    assert_eq!(k.k, [FKey::Difference, FKey::Quieter, FKey::SecondSpeakers]);
+}
+
+#[test]
+fn a_preset_keeps_apps_recording_a_computer_pair() {
+    let p = p();
+    let mut d = Desk::factory(&p);
+    op(&p, &mut d, Op::Loopback { mix: Some("computer12".into()) });
+    let saved = Preset::capture(&p, &d, "rec");
+    op(&p, &mut d, Op::Loopback { mix: Some("a".into()) });
+    let d = saved.apply_to(&p, &d, false);
+    assert_eq!(d.loopback.as_deref(), Some("computer12"));
+    assert!(!saved.differs(&p, &d));
+}
+
+#[test]
+fn boost_on_a_linked_pair_takes_both_sides() {
+    let p = p();
+    let mut d = Desk::factory(&p);
+    op(&p, &mut d, Op::Stereo { pair: "mics".into(), on: true });
+    op(&p, &mut d, Op::Boost { input: "mic1".into(), on: true });
+    assert!(d.inputs[d.input_idx("mic1").unwrap()].boost && d.inputs[d.input_idx("mic2").unwrap()].boost);
+}
+
+#[test]
+fn main_master_is_only_ever_written_at_zero() {
+    let p = p();
+    let img = image::build(&p, &Desk::factory(&p));
+    let reg = p.reg_opt(&p.file.bus_master).unwrap();
+    for r in img.full(None) {
+        if (r.unit, r.cs) == (reg.unit, reg.cs) && (r.cn == 1 || r.cn == 2) {
+            assert_eq!(r.data, db_bytes(0.0));
+        }
+    }
 }

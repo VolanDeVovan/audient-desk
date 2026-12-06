@@ -164,12 +164,12 @@ impl Link {
             return Err(Refusal::NothingAllowed);
         }
         self.profile.safe.check(req)?;
-        if req.dir == Dir::Set && self.gate == WriteGate::VerifiedOnly {
-            if never_on_real_card(req) {
-                return Err(Refusal::NotVerified);
-            }
-            let confirmed = self.allow_once.as_ref() == Some(req) && is_write_target(&self.profile, req);
-            if !confirmed && !write_verified(&self.profile, req) {
+        if req.dir == Dir::Set && self.gate == WriteGate::VerifiedOnly && !write_verified(&self.profile, req) {
+            // A `lab` confirmation lets one unverified write through, but
+            // never one that changes the clock, the rate or the optical mode
+            // (AGENTS.md rule 3).
+            let confirmed = self.allow_once.as_ref() == Some(req) && is_write_target(&self.profile, req) && !never_on_real_card(req);
+            if !confirmed {
                 return Err(Refusal::NotVerified);
             }
         }
@@ -227,8 +227,9 @@ impl Link {
 }
 
 /// Clock source, sample rate, optical mode, the mixer input selector and
-/// the line-output and input volume shadows: the kernel and the panel own
-/// these, and the owner's rules forbid changing them on the real card.
+/// the line-output and input volume shadows: a `lab` confirmation never
+/// reaches them (AGENTS.md rule 3). The daemon writes the clock selector and
+/// the optical mode as verified codes, under the rules of spec §6.6.
 pub fn never_on_real_card(req: &Request) -> bool {
     matches!(req.unit, 0x01 | 0x28 | 0x29 | 0x2c | 0x32)
         || (req.unit == 0x3e && req.cs != 6)
@@ -312,6 +313,9 @@ pub fn write_targets(profile: &Profile) -> Vec<WriteTarget> {
     push(&f.function_keys.reg, (0..f.function_keys.count).collect(), false);
     if let Some(o) = &f.optical {
         push(&Some(o.reg.clone()), vec![o.reg.cn.unwrap_or(0)], false);
+    }
+    if let Some(c) = &f.clock {
+        push(&Some(c.selector.clone()), vec![c.selector.cn.unwrap_or(0)], false);
     }
     out
 }

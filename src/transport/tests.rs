@@ -74,27 +74,30 @@ fn no_out_of_range_level_reaches_the_transport() {
 fn unverified_codes_are_not_written_to_a_real_card() {
     let card = SimCard::new();
     let mut l = link(&card, WriteGate::VerifiedOnly);
-    // Verified: monitor level, matrix, a verified routing code.
-    assert!(l.send(&Request::set(0x36, 0x12, 0, db_bytes(-40.0))).is_ok());
-    assert!(l.send(&Request::set(0x3c, 1, 60, db_bytes(0.0))).is_ok());
-    assert!(l.send(&Request::set(0x34, 6, 10, vec![0x12])).is_ok());
-    // Not verified: talkback, input polarity, an unverified routing code,
-    // line output volume on FU 10.
-    for r in [
+    // Verified on the card or by the firmware code: monitor level, matrix,
+    // a routing code, talkback, input polarity, a digital input code, the
+    // function key, the clock selector and the optical mode.
+    let ok = [
+        Request::set(0x36, 0x12, 0, db_bytes(-40.0)),
+        Request::set(0x3c, 1, 60, db_bytes(0.0)),
+        Request::set(0x34, 6, 10, vec![0x12]),
         Request::set(0x36, 7, 0, vec![1]),
-        Request::set(0x0b, 0x0d, 1, vec![1]),
-        // Boost is verified on the mics only (CN 1, 2), not on Digital 1.
-        Request::set(0x0b, 0x0b, 3, db_bytes(10.0)),
+        Request::set(0x0b, 0x0d, 3, vec![1]),
         Request::set(0x34, 6, 10, vec![0x08]),
-        Request::set(0x0a, 2, 1, db_bytes(-20.0)),
         Request::set(0x36, 0x10, 0, (-1i16).to_le_bytes().to_vec()),
+        Request::set(0x28, 1, 0, vec![1]),
         Request::set(0x01, 0, 0, vec![1, 0, 0, 0]),
-    ] {
+    ];
+    for r in &ok {
+        assert!(l.send(r).is_ok(), "{r}");
+    }
+    // Not verified: the codes that are not inputs and "no source".
+    for r in [Request::set(0x34, 6, 10, vec![0x10]), Request::set(0x33, 6, 0, vec![0x11]), Request::set(0x34, 6, 10, vec![0xff])] {
         assert_eq!(l.send(&r), Err(LinkError::Refused(Refusal::NotVerified)), "{r}");
     }
-    assert_eq!(card.received().len(), 3);
+    assert_eq!(card.received().len(), ok.len());
     // The lab can let one confirmed request through, once.
-    let r = Request::set(0x34, 6, 10, vec![0x08]);
+    let r = Request::set(0x34, 6, 10, vec![0x10]);
     l.allow_unverified_once(r.clone());
     assert!(l.send(&r).is_ok());
     assert!(l.send(&r).is_err());
@@ -104,7 +107,7 @@ fn unverified_codes_are_not_written_to_a_real_card() {
 fn the_simulator_gate_still_holds_the_safe_list() {
     let card = SimCard::new();
     let mut l = link(&card, WriteGate::Simulated);
-    assert!(l.send(&Request::set(0x36, 7, 0, vec![1])).is_ok());
+    assert!(l.send(&Request::set(0x36, 0x15, 0, vec![1])).is_ok());
     assert!(l.send(&Request::set(0x36, 7, 0, vec![2])).is_err());
 }
 
@@ -169,31 +172,35 @@ fn short_answer_and_stall_both_halt() {
 fn a_confirmation_never_reaches_clock_rate_or_optical() {
     let card = SimCard::new();
     let mut l = link(&card, WriteGate::VerifiedOnly);
+    // The lab refuses them whatever the profile says.
     for r in [
         Request::set(0x29, 1, 0, 48000u32.to_le_bytes().to_vec()),
         Request::set(0x28, 1, 0, vec![2]),
         Request::set(0x3e, 1, 0, vec![2]),
-        Request::set(0x01, 0, 0, vec![1]),
+        Request::set(0x01, 0, 0, vec![1, 0, 0, 0]),
     ] {
-        if l.profile().safe.check(&r).is_err() {
-            continue;
-        }
-        l.allow_unverified_once(r.clone());
-        assert_eq!(l.send(&r), Err(LinkError::Refused(Refusal::NotVerified)), "{r}");
+        assert!(crate::lab::write(&mut l, r.clone(), true).is_err(), "{r}");
     }
     assert!(card.received().is_empty());
+    // A confirmation does not widen their values, and the daemon's own
+    // writes of the selector and the mode pass as verified codes.
+    let r = Request::set(0x28, 1, 0, vec![3]);
+    l.allow_unverified_once(r.clone());
+    assert!(l.send(&r).is_err());
+    assert!(l.send(&Request::set(0x28, 1, 0, vec![2])).is_ok());
+    assert!(l.send(&Request::set(0x01, 0, 0, vec![0, 0, 0, 0])).is_ok());
 }
 
 #[test]
 fn a_confirmation_lasts_one_request() {
     let card = SimCard::new();
     let mut l = link(&card, WriteGate::VerifiedOnly);
-    let talkback = Request::set(0x36, 7, 0, vec![1]);
-    l.allow_unverified_once(talkback.clone());
+    let code = Request::set(0x34, 6, 10, vec![0x11]);
+    l.allow_unverified_once(code.clone());
     l.send(&Request::get(0x36, 0x12, 0, 2)).unwrap();
-    assert_eq!(l.send(&talkback), Err(LinkError::Refused(Refusal::NotVerified)));
-    l.allow_unverified_once(talkback.clone());
-    assert!(l.send(&talkback).is_ok());
+    assert_eq!(l.send(&code), Err(LinkError::Refused(Refusal::NotVerified)));
+    l.allow_unverified_once(code.clone());
+    assert!(l.send(&code).is_ok());
 }
 
 #[test]

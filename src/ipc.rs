@@ -15,7 +15,7 @@ use crate::desk::ops::{Op, OpError};
 use crate::device::Meters;
 
 /// Bumped on any change to the messages below.
-pub const PROTOCOL: u32 = 2;
+pub const PROTOCOL: u32 = 3;
 
 /// How long a request waits for its reply.
 pub const REPLY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
@@ -75,6 +75,9 @@ pub enum Req {
         name: String,
         /// The user agreed to outputs that bypass the volume knob.
         confirmed: bool,
+        /// The answer to a preset that turns Mute speakers off: `None`
+        /// asks, `Some(false)` loads and keeps the speakers muted.
+        unmute: Option<bool>,
     },
     PresetSave {
         device: Option<String>,
@@ -137,6 +140,10 @@ pub enum Req {
     },
     /// Forget the finished job's outcome.
     FirmwareDismiss,
+    /// Clear every latched clip LED (spec §8.2).
+    ClearClips {
+        device: Option<String>,
+    },
     Quit,
 }
 
@@ -176,6 +183,8 @@ pub enum DaemonError {
     Unverified(String),
     #[error(transparent)]
     Op(#[from] OpError),
+    #[error("{0} turns Mute speakers off; confirm first")]
+    PresetUnmutes(String),
     #[error("firmware {0} is not yet tested with audient-desk: the mixer stays read-only with it")]
     UntestedFirmware(String),
     #[error("a firmware update is running")]
@@ -203,6 +212,8 @@ pub enum Event {
 pub struct PresetInfo {
     pub name: String,
     pub builtin: bool,
+    /// What it holds beyond the mixer (spec §8.5).
+    pub holds: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -310,6 +321,9 @@ pub struct DeviceStatus {
     /// Codes the model writes on the simulator but not yet on this card.
     pub unverified_skipped: usize,
     pub clock: Option<ClockStatus>,
+    /// The talkback source the optical mode or the rate took away, set to
+    /// none (spec §6.6): the input's key.
+    pub talkback_dropped: Option<String>,
     /// The saved state could not be read and was moved here; the card
     /// starts from the factory state.
     pub broken_state: Option<String>,
@@ -340,12 +354,52 @@ pub struct PipeWireNode {
     pub apps: Vec<String>,
 }
 
+/// The clock as the card reads it (spec §6.6).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ClockStatus {
-    pub source: String,
+    /// The clock in use, computed: the selector names what may drive the
+    /// clock, not what does (protocol §6).
+    pub in_use: crate::desk::Clock,
+    /// The interface's rate.
     pub rate: u32,
-    /// The selected source has a valid clock.
-    pub locked: bool,
+    /// The optical input carries a valid signal, at this rate.
+    pub optical_valid: bool,
+    pub optical_rate: u32,
+    /// Why the preferred clock is not in use.
+    pub message: Option<ClockMessage>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClockMessage {
+    /// Optical is preferred and the input is not valid.
+    Invalid,
+    /// Optical is preferred and valid at another rate.
+    Mismatch { optical: u32, interface: u32 },
+}
+
+impl ClockMessage {
+    /// The two messages of the official app, in full or short (spec §6.6).
+    pub fn text(&self, short: bool) -> String {
+        match (self, short) {
+            (ClockMessage::Invalid, false) => {
+                "Clock Source Invalid — no valid digital input. Check the cable and the optical input mode".into()
+            }
+            (ClockMessage::Invalid, true) => "Clock Source Invalid — no valid digital input".into(),
+            (ClockMessage::Mismatch { optical, interface }, false) => {
+                format!("Mismatched Sample Rates — the optical input runs at {}, the interface at {}", khz(*optical), khz(*interface))
+            }
+            (ClockMessage::Mismatch { optical, interface }, true) => {
+                format!("Mismatched Sample Rates — optical {} ≠ {}", khz(*optical), khz(*interface))
+            }
+        }
+    }
+}
+
+/// 44100 → "44.1 kHz", 48000 → "48 kHz".
+pub fn khz(hz: u32) -> String {
+    let k = f64::from(hz) / 1000.0;
+    if hz.is_multiple_of(1000) { format!("{k:.0} kHz") } else { format!("{k:.1} kHz") }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

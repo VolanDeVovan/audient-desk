@@ -71,7 +71,7 @@ fn card() {
     lab::drain_events(link, 64).expect("drain");
     let trim = link.send(&Request::get(0x36, 0x17, 1, 2)).expect("read alt trim");
     let trim_db = f32::from(bytes_i16(&trim).unwrap()) / 256.0;
-    assert!((-12.0..=12.0).contains(&trim_db), "alt trim {trim_db}");
+    assert!((-12.0..=6.0).contains(&trim_db), "alt trim {trim_db}");
     link.send(&Request::set(0x36, 0x17, 1, trim.clone())).expect("write alt trim");
     let flags = lab::drain_events(link, 64).expect("events");
     assert!(!flags.iter().any(|f| f[3] == 0x36 && f[0] == 0x17), "no alt trim flag in {flags:x?}");

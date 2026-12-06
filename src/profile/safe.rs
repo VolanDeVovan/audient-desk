@@ -101,7 +101,7 @@ impl fmt::Display for Refusal {
             Refusal::NotInList => write!(f, "not in the safe list"),
             Refusal::WrongLength { want, got } => write!(f, "wLength {got}, the safe list has {want}"),
             Refusal::BadValue(v) => write!(f, "value out of range: {v}"),
-            Refusal::NotVerified => write!(f, "the profile does not mark this code as verified on hardware"),
+            Refusal::NotVerified => write!(f, "the profile does not mark this code as verified"),
             Refusal::Halted => write!(f, "the card stopped responding; all requests are off"),
             Refusal::MetersOnly => write!(f, "read-only mode: only the meter read is allowed"),
             Refusal::NothingAllowed => write!(f, "no safe list for this model or firmware: nothing is sent"),
@@ -234,7 +234,7 @@ mod tests {
         (0x32, &[6], (0, 15), 1),
         (0x33, &[6], (0, 5), 1),
         (0x34, &[6], (0, 11), 1),
-        (0x36, &[0, 1, 3, 4, 5, 7, 8, 0x0c, 0x15], (0, 0), 1),
+        (0x36, &[0, 1, 3, 4, 5, 7, 0x0c, 0x15], (0, 0), 1),
         (0x36, &[6, 0x12], (0, 0), 2),
         (0x36, &[0x17], (1, 1), 2),
         (0x3c, &[1], (0, 95), 2),
@@ -244,14 +244,12 @@ mod tests {
     ];
     const SET_3: &[Row] = &[
         (0x01, &[0], (0, 0), 4),
-        (0x0a, &[1], (1, 6), 1),
-        (0x0a, &[2], (1, 6), 2),
-        (0x0b, &[1, 0x0d], (1, 12), 1),
-        (0x0b, &[2, 0x0b], (1, 12), 2),
+        (0x0a, &[1], (5, 6), 1),
+        (0x0a, &[2], (5, 6), 2),
+        (0x0b, &[0x0d], (1, 10), 1),
+        (0x0b, &[0x0b], (1, 2), 2),
         (0x0c, &[2], (1, 6), 2),
         (0x28, &[1], (0, 0), 1),
-        (0x29, &[1], (0, 0), 4),
-        (0x32, &[6], (0, 15), 1),
         (0x33, &[6], (0, 5), 1),
         (0x34, &[6], (0, 11), 1),
         (0x36, &[0, 1, 3, 4, 5, 7, 8, 0x0c, 0x15], (0, 0), 1),
@@ -259,7 +257,6 @@ mod tests {
         (0x36, &[0x10], (0, 0), 2),
         (0x36, &[0x17], (1, 1), 2),
         (0x3c, &[1], (0, 95), 2),
-        (0x3e, &[1, 2], (0, 0), 1),
     ];
     const MEM_3: [u16; 4] = [32, 12, 16, 6];
 
@@ -364,9 +361,10 @@ mod tests {
         for db in [6.01, 7.0, 20.0, 127.0] {
             assert!(s.check(&Request::set(0x3c, 1, 0, db_bytes(db))).is_err(), "matrix {db}");
         }
-        for db in [-12.01, 12.01, 20.0, -40.0] {
+        for db in [-12.01, 6.01, 12.0, 20.0, -40.0] {
             assert!(s.check(&Request::set(0x36, 0x17, 1, db_bytes(db))).is_err(), "alt trim {db}");
         }
+        assert!(s.check(&Request::set(0x36, 0x17, 1, db_bytes(6.0))).is_ok());
         assert!(s.check(&Request::set(0x36, 0x12, 0, db_bytes(0.0))).is_ok());
         assert!(s.check(&Request::set(0x36, 0x12, 0, db_bytes(-128.0))).is_ok());
         assert!(s.check(&Request::set(0x3c, 1, 95, db_bytes(6.0))).is_ok());
@@ -385,5 +383,80 @@ mod tests {
         assert!(s.check(&Request::set(0x36, 4, 0, vec![2])).is_err(), "cut 2");
         assert!(s.check(&Request::set(0x0b, 0x0b, 1, db_bytes(20.0))).is_err(), "boost +20");
         assert!(s.check(&Request::set(0x29, 1, 0, 12345u32.to_le_bytes().to_vec())).is_err());
+    }
+
+    fn bad(s: &SafeList, r: Request) {
+        assert!(matches!(s.check(&r), Err(Refusal::BadValue(_))), "{r}");
+    }
+
+    fn absent(s: &SafeList, r: Request) {
+        assert_eq!(s.check(&r), Err(Refusal::NotInList), "{r}");
+    }
+
+    /// The ranges the firmware does not check itself (protocol §3, §9): one
+    /// assertion per boundary.
+    #[test]
+    fn values_the_firmware_indexes_with_stay_in_range() {
+        let s = list();
+        // Talkback source: a store index on tile 1.
+        assert!(s.check(&Request::set(0x36, 8, 0, vec![15])).is_ok());
+        assert!(s.check(&Request::set(0x36, 8, 0, vec![0xff])).is_ok());
+        bad(&s, Request::set(0x36, 8, 0, vec![16]));
+        bad(&s, Request::set(0x36, 8, 0, vec![0x21]));
+        bad(&s, Request::set(0x36, 8, 0, vec![0xfe]));
+        bad(&s, Request::set(0x36, 7, 0, vec![2]));
+        // The function key: six modes, exactly two bytes, CN 0 only.
+        for mode in [-1i16, 0, 3, 5, 7, 0x0c] {
+            assert!(s.check(&Request::set(0x36, 0x10, 0, mode.to_le_bytes().to_vec())).is_ok(), "{mode}");
+        }
+        for mode in [4i16, 8, 1] {
+            bad(&s, Request::set(0x36, 0x10, 0, mode.to_le_bytes().to_vec()));
+        }
+        assert_eq!(s.check(&Request::set(0x36, 0x10, 0, vec![0])), Err(Refusal::WrongLength { want: 2, got: 1 }));
+        absent(&s, Request::set(0x36, 0x10, 1, vec![0, 0]));
+        // Input polarity: a byte 0/1 on CN 1..10.
+        bad(&s, Request::set(0x0b, 0x0d, 1, vec![2]));
+        assert!(s.check(&Request::set(0x0b, 0x0d, 10, vec![1])).is_ok());
+        absent(&s, Request::set(0x0b, 0x0d, 11, vec![1]));
+        absent(&s, Request::set(0x0b, 0x0d, 0, vec![1]));
+        // Boost on the mics only, and never volume or mute.
+        absent(&s, Request::set(0x0b, 0x0b, 3, vec![0, 0]));
+        absent(&s, Request::set(0x0b, 1, 1, vec![0]));
+        absent(&s, Request::set(0x0b, 2, 1, vec![0, 0]));
+        // Optical mode.
+        bad(&s, Request::set(0x01, 0, 0, vec![2, 0, 0, 0]));
+        // Clock selector: Internal or Optical 1.
+        bad(&s, Request::set(0x28, 1, 0, vec![0]));
+        bad(&s, Request::set(0x28, 1, 0, vec![3]));
+        assert!(s.check(&Request::set(0x28, 1, 0, vec![1])).is_ok());
+        assert!(s.check(&Request::set(0x28, 1, 0, vec![2])).is_ok());
+        // FU 0x0a CN 1..4: the monitor level, CUT and the Line 3/4 DAC.
+        for cn in 1..=4 {
+            absent(&s, Request::set(0x0a, 1, cn, vec![0]));
+            absent(&s, Request::set(0x0a, 2, cn, vec![0, 0x80]));
+        }
+        assert!(s.check(&Request::set(0x0a, 2, 6, db_bytes(-20.0))).is_ok());
+        // The rate, the mixer input selection and 0x3e are never written.
+        absent(&s, Request::set(0x29, 1, 0, 48000u32.to_le_bytes().to_vec()));
+        absent(&s, Request::set(0x32, 6, 0, vec![0]));
+        absent(&s, Request::set(0x3e, 1, 0, vec![1]));
+        // The talkback source never reads.
+        absent(&s, Request::get(0x36, 8, 0, 1));
+        // Alt trim up to +6 dB.
+        bad(&s, Request::set(0x36, 0x17, 1, db_bytes(6.01)));
+    }
+
+    /// No row takes a SET of 0 bytes or of more than one packet.
+    #[test]
+    fn no_set_of_zero_or_65_bytes() {
+        let s = list();
+        for r in s.rows().iter().filter(|r| r.dir == Dir::Set) {
+            for cs in &r.cs {
+                for len in [0usize, 65] {
+                    let q = Request::set(r.unit, *cs, r.cn.0, vec![0; len]);
+                    assert!(matches!(s.check(&q), Err(Refusal::WrongLength { .. })), "{q}");
+                }
+            }
+        }
     }
 }

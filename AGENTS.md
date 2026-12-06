@@ -13,11 +13,18 @@ hung card. A USB reset after a hang takes it off the bus and ends the sound.
    with exactly the listed wLength, through the DFU interface (class `0xfe`,
    interface 4). The transport enforces the list; never bypass it.
 2. Write only codes the profile marks `verified`, and only values inside the
-   profile's range.
-3. Never: a USB reset, a port power cycle, unbinding or detaching a driver,
-   a USB autosuspend change, DFU or any firmware request, `0x3e` CS `0xff`,
-   `0x36` CS `0x18`, a change of sample rate, clock source or optical mode.
-   The firmware updater is tested on the simulated card only.
+   profile's range. A code is `verified` by a test on the card or by proof
+   from the firmware and app code (method `firmware`, `docs/profiles.md` §2.1).
+3. In your own tests and `lab` runs on the card, never: a USB reset, a port
+   power cycle, unbinding or detaching a driver, a USB autosuspend change, DFU
+   or any firmware request, `0x3e` CS `0xff`, `0x36` CS `0x18`, a change of
+   sample rate, clock source or optical mode. The firmware updater is tested
+   on the simulated card only. This rule governs what an agent does to the
+   card, not what the product is built to do: the daemon's guarded write of
+   the clock selector `0x28` (only Internal or Optical, under the
+   preconditions of protocol §6) is allowed. An agent does not trigger that
+   write on the card; the clock-switch test needs the owner at the card
+   (protocol §17).
 4. On the first timeout, stop all requests to the card for the session and
    write what was sent into protocol §13.
 5. One process talks to the card at a time: stop the daemon before `lab`.
@@ -38,7 +45,11 @@ wrote, not what is audible (protocol §4).
 - iD14 MKII protocol, safe list, hardware status of each code →
   `docs/protocol-id14mk2.md`
 - Profile schema; iD14, iD4, iD44 MKII profiles → `docs/profiles.md`
-- Window mockup → https://claude.ai/artifact/NFJXfmSyy2eZpbk8rTrUjs#page-dcb81aee8d83
+- Window mockup → the claude.ai artifact
+  https://claude.ai/artifact/NFJXfmSyy2eZpbk8rTrUjs (pages Main, Main900,
+  Matrix, Inputs, Device, Menus, OutputSource, ChangedOutside, Error,
+  ErrorStates, FirstRun1–4, Tray). It is the only mockup: the repo holds no
+  mockup files.
 
 ## How to work
 

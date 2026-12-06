@@ -2,7 +2,7 @@
 //! It runs on its own thread with the card's [`Link`] and is the only
 //! reader of the event flags.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::HashMap;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
@@ -16,8 +16,9 @@ pub const EVENTS_ACTIVE: Duration = Duration::from_millis(10);
 pub const EVENTS_IDLE: Duration = Duration::from_millis(100);
 pub const METERS: Duration = Duration::from_millis(50);
 pub const MONITOR_REREAD: Duration = Duration::from_secs(5);
-/// An event this soon after our own write of the same parameter is ours.
-pub const OWN_WINDOW: Duration = Duration::from_millis(500);
+/// How long after a write the card has applied it and raised its flag:
+/// one 40 ms apply tick (protocol §11) and a margin.
+pub const SETTLE: Duration = Duration::from_millis(50);
 /// Most flags read in one tick; repeats collapse, so a burst is short.
 const EVENTS_PER_TICK: usize = 16;
 
@@ -77,10 +78,14 @@ pub enum Reading {
     Mono(bool),
     MonoMode(u8),
     Talkback(bool),
+    /// 0 none, 1 the first cue mix, 2 the second.
+    CueSolo(u8),
     Polarity(bool),
     PhonesMute(bool),
     /// Clock selector pin, 1-based into the profile's clock sources.
     ClockSource(u8),
+    /// The optical input's mode, as the profile codes it.
+    OpticalMode(u8),
     /// Sample rate and validity of one clock source, by unit.
     SourceRate {
         unit: u8,
@@ -174,12 +179,16 @@ fn monitor_reads(p: &Profile, unknown: bool) -> Vec<Read> {
     add(&m.mono_mode, |b| Reading::MonoMode(b[0]));
     add(&m.talkback, |b| Reading::Talkback(b[0] != 0));
     add(&m.polarity, |b| Reading::Polarity(b[0] != 0));
+    add(&m.cue_solo, |b| Reading::CueSolo(b[0]));
     if let Some(r) = p.reg_opt(&m.phones_mute) {
         v.push((Request::get(r.unit, r.cs, r.cn, 1), |b| Reading::PhonesMute(b[0] != 0)));
     }
-    // The clock, for the status line; read only, the kernel owns it.
+    // The clock and the optical mode, for the clock rule (spec §6.6).
     if let Some(sel) = p.file.entities.get("clock_select").and_then(|e| e.id.get()) {
         v.push((Request::get(sel, 1, 0, 1), |b| Reading::ClockSource(b[0])));
+    }
+    if let Some(r) = p.file.optical.as_ref().and_then(|o| p.reg(&o.reg)) {
+        v.push((Request::get(r.unit, r.cs, r.cn, 4), |b| Reading::OpticalMode(b[0])));
     }
     for src in p.file.clock_sources.iter().filter_map(|c| c.id.get()) {
         v.push((Request::get(src, 1, 0, 4), |b| Reading::SourceRate {
@@ -220,9 +229,17 @@ pub fn outside_reads(p: &Profile) -> Vec<Read> {
     v
 }
 
-/// The read to repeat after a flag, if the register reads the truth.
+/// The reads to repeat after a flag, if the register reads the truth.
+/// Talk saves Quieter and polarity saves mono, and one tick raises their
+/// flags one by one in parameter order (protocol §9, §11): a flag of
+/// either reads both, so the pair is never taken half applied.
 fn reread_for(p: &Profile, flag: Flag) -> Vec<Read> {
-    monitor_reads(p, true).into_iter().filter(|(r, _)| r.unit == flag.unit && r.cs == flag.cs).collect()
+    let m = &p.file.monitor;
+    let key = |def: &Option<crate::profile::RegDef>| p.reg_opt(def).map(|r| (r.unit, r.cs));
+    let groups = [vec![key(&m.dim), key(&m.talkback)], vec![key(&m.mono), key(&m.polarity), key(&m.mono_mode)]];
+    let this = Some((flag.unit, flag.cs));
+    let group: Vec<Option<(u8, u8)>> = groups.into_iter().find(|g| g.contains(&this)).unwrap_or_else(|| vec![this]);
+    monitor_reads(p, true).into_iter().filter(|(r, _)| group.contains(&Some((r.unit, r.cs)))).collect()
 }
 
 pub fn decode_meters(blocks: [&[u8]; 4]) -> Meters {
@@ -291,9 +308,11 @@ pub struct Worker {
     cmds: Receiver<Cmd>,
     reports: Box<dyn FnMut(Report) + Send>,
     watching: bool,
-    /// Our recent writes: unit, CS, the flag index they raise, and when
-    /// their batch ended (none while it runs: they do not age then).
-    own: VecDeque<(u8, u8, u8, Option<Instant>)>,
+    /// The flags the batch being written may raise: unit, CS, index.
+    own: Vec<Flag>,
+    /// The flags a poll took as ours; a press folded into one shows only in
+    /// what the register reads afterwards.
+    own_hit: Vec<Flag>,
     /// The flags the last poll took for the panel's.
     polled: Vec<Flag>,
     /// Something of ours is on the card: a power loss would undo it.
@@ -301,7 +320,7 @@ pub struct Worker {
     /// What each register last held as far as the worker knows (written or
     /// read): a write of the same value raises no flag (protocol §11), so
     /// it must not wait for one to absorb.
-    last: std::collections::HashMap<(u8, u8, u8), Vec<u8>>,
+    last: HashMap<(u8, u8, u8), Vec<u8>>,
 }
 
 impl Worker {
@@ -311,7 +330,8 @@ impl Worker {
             cmds,
             reports: Box::new(reports),
             watching: false,
-            own: VecDeque::new(),
+            own: Vec::new(),
+            own_hit: Vec::new(),
             polled: Vec::new(),
             wrote: false,
             last: Default::default(),
@@ -377,10 +397,6 @@ impl Worker {
                     if !self.write(reqs) {
                         return;
                     }
-                    // Our flags are taken at once, after Wrote: a press of
-                    // the same button folds into one of them only within
-                    // that short time, not a whole poll interval.
-                    next_events = Instant::now();
                 }
                 Ok(Cmd::CheckPower) => match power_on_pattern(&mut self.link) {
                     Ok(b) => self.report(Report::PowerLoss(b)),
@@ -495,156 +511,209 @@ impl Worker {
         }
     }
 
+    /// Write a batch in order. The card applies a write, and raises its
+    /// flag, at its next 40 ms tick: the batch's flags are taken once that
+    /// has passed after the last write. A press of a button the batch wrote
+    /// folds into the same flag; it shows in what the button reads then.
     fn write(&mut self, reqs: Vec<Request>) -> bool {
         // A panel press not yet polled would be written over and its flag
         // then taken for ours: report it first, and the hub keeps it.
         if !self.poll_events() {
             return false;
         }
+        let p = self.link.profile().clone();
         let mut sent = 0;
         let mut refused = Vec::new();
-        // A press during a long batch would be written over by that batch's
-        // own write of the button: take the flags again before each.
-        let panel: HashSet<(u8, u8)> = monitor_reads(self.link.profile(), true).into_iter().map(|(r, _)| (r.unit, r.cs)).collect();
-        // Registers this batch has written, and flags of them a poll inside
-        // it took for the panel's: the hub takes the batch as answering
-        // them, so they are read again after it.
-        let mut done: HashSet<(u8, u8)> = HashSet::new();
-        let mut late: Vec<Flag> = Vec::new();
         // A full write mutes the speakers first and sets Mute speakers back
-        // last (spec §6.2). A press of it in between toggles our mute off
-        // and its flag folds into our own: any flag of it there is a press,
-        // and quieter wins, so the restore writes it on.
-        let p = self.link.profile().clone();
-        let cut = p.reg_opt(&p.file.monitor.cut).map(|r| (r.unit, r.cs));
-        let restore_at = cut
-            .filter(|c| reqs.first().is_some_and(|r| (r.unit, r.cs) == *c && r.data == [1]))
-            .and_then(|c| reqs.iter().rposition(|r| (r.unit, r.cs) == c))
-            .filter(|&i| i > 0);
-        let mut lead_in = false;
-        let mut mute_kept = false;
-        // A press the first poll saw is written over by the restore too.
-        let mut pressed = restore_at.is_some() && self.polled.iter().any(|f| Some((f.unit, f.cs)) == cut);
+        // last (spec §6.2). A press in between means the user wants them
+        // muted: quieter wins, and the restore writes on.
+        let cut = p.reg_opt(&p.file.monitor.cut).map(|r| (r.unit, r.cs, r.cn));
+        let is_cut = |r: &Request| Some((r.unit, r.cs, r.cn)) == cut;
+        let restore_at = reqs.first().filter(|r| is_cut(r) && r.data == [1]).and_then(|_| reqs.iter().rposition(is_cut)).filter(|&i| i > 0);
+        let mut lead_in: Option<Instant> = None;
+        let mut forced = false;
+        // Polarity off puts back the mono it saved and Talk off the Quieter,
+        // when their tick applies them; one tick applies its parameters in
+        // number order, mono and Quieter first (protocol §9, §15). A write
+        // of mono or Quieter after one of polarity or Talk waits a tick.
+        let m = &p.file.monitor;
+        let key = |def: &Option<crate::profile::RegDef>| p.reg_opt(def).map(|d| (d.unit, d.cs, d.cn));
+        // The optical mode waits a tick after the selector went to
+        // Internal: the receiver must not reset under a selected Optical
+        // (protocol §6), whatever order one tick applies them in.
+        let sel = p.file.clock.as_ref().and_then(|c| p.reg(&c.selector)).map(|r| (r.unit, r.cs, r.cn));
+        let optical = p.file.optical.as_ref().and_then(|o| p.reg(&o.reg)).map(|r| (r.unit, r.cs, r.cn));
+        let after = [(key(&m.polarity), key(&m.mono)), (key(&m.talkback), key(&m.dim)), (sel, optical)];
+        let mut wait_for: HashMap<(u8, u8, u8), Instant> = HashMap::new();
+        let mut last_send: Option<Instant> = None;
         for (i, mut r) in reqs.into_iter().enumerate() {
             if let Err(why) = self.link.check(&r) {
                 refused.push((r, why));
                 continue;
             }
-            let now_panel = panel.contains(&(r.unit, r.cs));
-            let restore = lead_in && Some(i) == restore_at;
-            // Before every write of a panel register, not once per run of
-            // them: a press of the button the next write covers is then
-            // folded only within one transfer.
-            if now_panel && sent > 0 || restore {
+            if Some(i) == restore_at
+                && let Some(t) = lead_in
+            {
+                // Our mute is applied and its flag raised by now. A flag of
+                // it after that, or a read of off, is a press.
+                std::thread::sleep(SETTLE.saturating_sub(t.elapsed()));
                 if !self.poll_events() {
                     return false;
                 }
-                late.extend(self.polled.iter().filter(|f| done.contains(&(f.unit, f.cs))));
-                pressed |= lead_in && self.polled.iter().any(|f| Some((f.unit, f.cs)) == cut);
-                // Our flags are in by now: an entry still here raised none
-                // and would swallow a press later in the batch.
-                self.own.retain(|e| !panel.contains(&(e.0, e.1)));
-            }
-            let forced = restore && pressed;
-            if forced {
-                r.data = vec![1];
-                // What the card holds after the presses is unknown.
-                self.last.retain(|(u, c, _), _| Some((*u, *c)) != cut);
-            }
-            // The batch writes the register again after the flag was taken:
-            // the card holds this write.
-            late.retain(|f| (f.unit, f.cs) != (r.unit, r.cs));
-            match self.link.send(&r) {
-                Ok(_) => {
-                    sent += 1;
-                    self.wrote = true;
-                    done.insert((r.unit, r.cs));
-                    // Known only for the monitor section: the output unit's
-                    // levels change on the knob with nothing read back.
-                    let monitor = self.link.profile().unit("monitor") == Some(r.unit);
-                    let same = monitor && self.last.insert((r.unit, r.cs, r.cn), r.data.clone()).as_ref() == Some(&r.data);
-                    if !same {
-                        let index = flag_index(self.link.profile(), r.unit, r.cn);
-                        self.own.push_back((r.unit, r.cs, index, None));
-                    }
-                    if i == 0 && restore_at.is_some() {
-                        // Take our mute's flag now, and let no entry of it
-                        // stay to claim a press.
-                        if !self.poll_events() {
-                            return false;
-                        }
-                        pressed |= self.polled.iter().any(|f| Some((f.unit, f.cs)) == cut);
-                        self.own.retain(|e| Some((e.0, e.1)) != cut);
-                        lead_in = true;
-                    }
-                    if forced {
-                        mute_kept = true;
-                        // Its flag, if the card raised one, is taken now; an
-                        // entry left by a write that raised none would
-                        // swallow the next press.
-                        if !self.poll_events() {
-                            return false;
-                        }
-                        self.own.retain(|e| Some((e.0, e.1)) != cut);
-                        late.extend(self.polled.iter().filter(|f| done.contains(&(f.unit, f.cs)) && Some((f.unit, f.cs)) != cut));
-                        // Pressed again after our write of on: the card is off.
-                        if self.polled.iter().any(|f| Some((f.unit, f.cs)) == cut) {
-                            mute_kept = false;
-                        }
-                    }
+                let flagged = self.polled.iter().any(|f| cut.is_some_and(|c| (f.unit, f.cs) == (c.0, c.1)));
+                let off = match self.link.send(&Request::get(r.unit, r.cs, r.cn, 1)) {
+                    Ok(d) => d.first() == Some(&0),
+                    Err(e) => return self.fail(e),
+                };
+                if flagged || off {
+                    r.data = vec![1];
+                    forced = true;
                 }
-                Err(e) => {
+            }
+            // After power-on storage holds source 0 and tile 1 none, and a
+            // write of the stored value is skipped (protocol §9): Computer 1
+            // as the source goes through none a tick earlier.
+            if self.is_talkback_source(&p, &r) && r.data == [0] {
+                let none = Request { data: vec![0xff], ..r.clone() };
+                if let Err(e) = self.send_own(&p, &none) {
                     self.report(Report::Wrote { sent, refused });
                     return self.fail(e);
                 }
+                std::thread::sleep(SETTLE);
             }
-        }
-        // The card raises the flags as it takes the writes; the window to
-        // claim them as ours runs from the end of the batch, however long
-        // it took.
-        let now = Instant::now();
-        for e in self.own.iter_mut().filter(|e| e.3.is_none()) {
-            e.3 = Some(now);
+            let k = (r.unit, r.cs, r.cn);
+            if let Some(t) = wait_for.get(&k) {
+                std::thread::sleep(SETTLE.saturating_sub(t.elapsed()));
+            }
+            if let Err(e) = self.send_own(&p, &r) {
+                self.report(Report::Wrote { sent, refused });
+                return self.fail(e);
+            }
+            for (cause, effect) in after {
+                if cause == Some(k)
+                    && let Some(e) = effect
+                {
+                    wait_for.insert(e, Instant::now());
+                }
+            }
+            sent += 1;
+            last_send = Some(Instant::now());
+            if i == 0 && restore_at.is_some() {
+                lead_in = last_send;
+            }
         }
         if !refused.is_empty() {
             tracing::debug!("skipped {} unverified writes", refused.len());
         }
         self.report(Report::Wrote { sent, refused });
-        // Our flags are set by the end of each SET (protocol §11): take them
-        // now. An entry of a panel register still left is a write that
-        // raised none (the card already held the value) and would swallow
-        // the next press of that button.
+        if self.own.is_empty() {
+            return true;
+        }
+        if let Some(t) = last_send {
+            std::thread::sleep(SETTLE.saturating_sub(t.elapsed()));
+        }
+        self.own_hit.clear();
         if !self.poll_events() {
             return false;
         }
-        self.own.retain(|e| !panel.contains(&(e.0, e.1)));
-        if self.polled.iter().any(|f| Some((f.unit, f.cs)) == cut) {
-            mute_kept = false;
-        }
-        if mute_kept {
-            // No flag: the card holds what we just wrote, and a read of it
-            // later could undo a window unmute.
+        // Every flag of the batch is in: an entry left is a write of the
+        // value the card held, which raised none.
+        self.own.clear();
+        let hit = std::mem::take(&mut self.own_hit);
+        if forced && !self.polled.iter().any(|f| cut.is_some_and(|c| (f.unit, f.cs) == (c.0, c.1))) {
+            // The card holds the mute the restore kept on.
             self.report(Report::Read { readings: vec![Reading::Cut(true)], flags: vec![] });
         }
-        if late.is_empty() {
-            return true;
+        self.check_own(&p, hit)
+    }
+
+    fn is_talkback_source(&self, p: &Profile, r: &Request) -> bool {
+        p.reg_opt(&p.file.monitor.talkback_src).is_some_and(|d| (d.unit, d.cs, d.cn) == (r.unit, r.cs, r.cn))
+    }
+
+    /// Send one write and note the flags it may raise.
+    fn send_own(&mut self, p: &Profile, r: &Request) -> Result<(), LinkError> {
+        self.link.send(r)?;
+        self.wrote = true;
+        self.last.insert((r.unit, r.cs, r.cn), r.data.clone());
+        let monitor = p.unit("monitor");
+        let m = &p.file.monitor;
+        let is = |def: &Option<crate::profile::RegDef>| p.reg_opt(def).is_some_and(|d| (d.unit, d.cs, d.cn) == (r.unit, r.cs, r.cn));
+        // Mono mode and cue solo go to tile 1 directly: no flag (§11).
+        let direct = is(&m.mono_mode) || is(&m.cue_solo);
+        let flagging = [p.unit("output_fu"), monitor, p.file.clock.as_ref().and_then(|c| p.unit(&c.selector.unit))].contains(&Some(r.unit))
+            || p.file.optical.as_ref().and_then(|o| p.unit(&o.reg.unit)).is_some_and(|u| u == r.unit);
+        if !flagging || direct {
+            return Ok(());
         }
-        let mut reads = Vec::new();
-        for f in &late {
-            reads.extend(reread_for(&p, *f));
+        let index = flag_index(p, r.unit, r.cn);
+        self.own.push(Flag { unit: r.unit, cs: r.cs, index });
+        if p.unit("output_fu") == Some(r.unit) {
+            // The pair link repeats the write on the other side (§9).
+            self.own.push(Flag { unit: r.unit, cs: r.cs, index: index ^ 1 });
         }
-        self.read_for(reads, late)
+        // Talk sets Quieter, polarity sets mono, and tile 0 copies them back
+        // to storage with their flags (protocol §9).
+        for (cause, effect) in [(&m.talkback, &m.dim), (&m.polarity, &m.mono)] {
+            if is(cause)
+                && let Some(e) = p.reg_opt(effect)
+            {
+                self.own.push(Flag { unit: e.unit, cs: e.cs, index: 0 });
+            }
+        }
+        Ok(())
+    }
+
+    /// Read the registers whose flags were taken as ours, where the read is
+    /// the truth: one that reads otherwise than the batch left it was
+    /// pressed on the unit in the meantime.
+    fn check_own(&mut self, p: &Profile, hit: Vec<Flag>) -> bool {
+        let truth = monitor_reads(p, false);
+        for flag in hit {
+            for (r, decode) in truth.iter().filter(|(r, _)| r.unit == flag.unit && r.cs == flag.cs) {
+                let want = self.expected(p, r);
+                let d = match self.link.send(r) {
+                    Ok(d) => d,
+                    Err(e) => return self.fail(e),
+                };
+                self.last.insert((r.unit, r.cs, r.cn), d.clone());
+                if want.is_none_or(|w| w == d) {
+                    continue;
+                }
+                self.report(Report::Read { readings: vec![decode(&d)], flags: vec![flag] });
+                self.report(Report::Panel(flag));
+                self.polled.push(flag);
+            }
+        }
+        true
+    }
+
+    /// What a register should read after our writes: what we wrote, with
+    /// Quieter on while Talk is and mono on while polarity is.
+    fn expected(&self, p: &Profile, r: &Request) -> Option<Vec<u8>> {
+        let m = &p.file.monitor;
+        let last = |def: &Option<crate::profile::RegDef>| p.reg_opt(def).and_then(|d| self.last.get(&(d.unit, d.cs, d.cn)));
+        let is = |def: &Option<crate::profile::RegDef>| p.reg_opt(def).is_some_and(|d| (d.unit, d.cs, d.cn) == (r.unit, r.cs, r.cn));
+        let want = self.last.get(&(r.unit, r.cs, r.cn))?.clone();
+        for (effect, cause) in [(&m.dim, &m.talkback), (&m.mono, &m.polarity)] {
+            if is(effect) && last(cause).is_some_and(|v| v.first().is_some_and(|b| *b != 0)) {
+                return Some(vec![1]);
+            }
+        }
+        Some(want)
     }
 
     fn is_own(&mut self, f: Flag) -> bool {
-        let now = Instant::now();
-        self.own.retain(|(_, _, _, t)| t.is_none_or(|t| now.duration_since(t) < OWN_WINDOW));
         // The card folds repeated changes of a parameter into one flag, so
-        // one flag answers all our writes to it; a later flag is the panel.
-        // The headphone level is two parameters (left, right): two flags.
+        // one flag answers all our writes to it. The headphone level is two
+        // parameters (left, right): two flags.
         let n = self.own.len();
-        self.own.retain(|(u, c, i, _)| !(*u == f.unit && *c == f.cs && *i == f.index));
-        self.own.len() != n
+        self.own.retain(|o| *o != f);
+        let own = self.own.len() != n;
+        if own {
+            self.own_hit.push(f);
+        }
+        own
     }
 
     fn poll_events(&mut self) -> bool {
@@ -653,12 +722,20 @@ impl Worker {
         let Some(unit) = p.unit(&ev.unit) else { return true };
         let req = Request::get(unit, ev.cs, 0, ev.len);
         self.polled.clear();
+        let mut key_state = false;
         for _ in 0..EVENTS_PER_TICK {
             let d = match self.link.send(&req) {
                 Ok(d) => d,
                 Err(e) => return self.fail(e),
             };
             if d[3] == 0xff {
+                // The function key's own state reads ff 00 00 ff, and flags
+                // can still be behind it (protocol §11); a second reply of
+                // this kind is the end.
+                if d[0] == 0xff && !key_state {
+                    key_state = true;
+                    continue;
+                }
                 break;
             }
             let flag = Flag { unit: d[3], cs: d[0], index: d[1] };
@@ -754,67 +831,91 @@ mod tests {
         (v, move |r| w.lock().unwrap().push(r))
     }
 
+    fn new_worker(card: &SimCard) -> (Worker, Arc<Mutex<Vec<Report>>>) {
+        let (reports, sink) = collect();
+        let (_tx, rx) = std::sync::mpsc::channel();
+        (Worker::new(link(card), rx, sink), reports)
+    }
+
+    fn panel(r: &[Report]) -> Vec<Flag> {
+        r.iter().filter_map(|r| if let Report::Panel(f) = r { Some(*f) } else { None }).collect()
+    }
+
+    fn read(r: &[Report], want: &Reading) -> bool {
+        r.iter().any(|r| matches!(r, Report::Read { readings, .. } if readings.contains(want)))
+    }
+
     #[test]
     fn panel_knob_is_reported_our_own_write_is_not() {
         let card = SimCard::new();
-        let (reports, sink) = collect();
-        let (_tx, rx) = std::sync::mpsc::channel();
-        let mut w = Worker::new(link(&card), rx, sink);
+        let (mut w, reports) = new_worker(&card);
         assert!(w.write(vec![Request::set(0x36, 0x17, 1, db_bytes(-3.0))]));
-        assert!(w.poll_events());
-        assert!(!reports.lock().unwrap().iter().any(|r| matches!(r, Report::Panel(_))));
-        // Nor re-read: we know what we wrote.
+        assert!(panel(&reports.lock().unwrap()).is_empty());
+        // Nor re-read: we know what we wrote, and it reads so.
         assert!(!reports.lock().unwrap().iter().any(|r| matches!(r, Report::Read { .. })));
         card.select_knob(KnobRole::Monitor);
         card.turn_knob(30.0);
+        card.tick();
         reports.lock().unwrap().clear();
         assert!(w.poll_events());
         let r = reports.lock().unwrap().clone();
-        assert!(r.contains(&Report::Panel(Flag { unit: 0x36, cs: 0x12, index: 0 })));
         let flag = Flag { unit: 0x36, cs: 0x12, index: 0 };
+        assert_eq!(panel(&r), [flag]);
         assert!(r.contains(&Report::Read { readings: vec![Reading::MonitorLevel(-98.0)], flags: vec![flag] }));
         // Our headphone write is two parameters, left and right: two flags,
         // both ours.
         reports.lock().unwrap().clear();
         assert!(w.write(vec![Request::set(0x0a, 2, 5, db_bytes(-20.0)), Request::set(0x0a, 2, 6, db_bytes(-20.0))]));
-        assert!(w.poll_events());
-        assert!(!reports.lock().unwrap().iter().any(|r| matches!(r, Report::Panel(_))), "{:?}", reports.lock().unwrap());
+        assert!(panel(&reports.lock().unwrap()).is_empty(), "{:?}", reports.lock().unwrap());
         // Phones knob: an event, no value to read (protocol §4).
         card.select_knob(KnobRole::Phones);
         card.turn_knob(10.0);
+        card.tick();
         reports.lock().unwrap().clear();
         assert!(w.poll_events());
-        assert_eq!(reports.lock().unwrap().clone(), vec![Report::Panel(Flag { unit: 0x0a, cs: 2, index: 4 })]);
+        assert_eq!(panel(&reports.lock().unwrap()), [Flag { unit: 0x0a, cs: 2, index: 4 }, Flag { unit: 0x0a, cs: 2, index: 5 }]);
     }
 
     #[test]
-    fn a_write_of_the_value_already_there_does_not_swallow_a_press() {
+    fn a_press_folded_into_our_flag_shows_in_the_read() {
         let card = SimCard::new();
-        let (reports, sink) = collect();
-        let (_tx, rx) = std::sync::mpsc::channel();
-        let mut w = Worker::new(link(&card), rx, sink);
-        // Quieter on, twice: the second write raises no flag (protocol §11).
+        let c = card.clone();
+        // Quieter pressed on the unit as our write of the level goes out:
+        // the flag of our Quieter write and the press are one.
+        let (mut w, reports) = worker_on_set(&card, 1, move || {
+            c.state().put(crate::sim::FKEY_MODE, 5);
+            c.state().put((4, 0, 3), 0);
+            c.settle();
+            c.press_fkey();
+        });
+        assert!(w.write(vec![Request::set(0x36, 5, 0, vec![0]), LEVEL()]));
+        let r = reports.lock().unwrap().clone();
+        assert!(read(&r, &Reading::Dim(true)), "{r:?}");
+        assert!(panel(&r).contains(&Flag { unit: 0x36, cs: 5, index: 0 }));
+    }
+
+    #[test]
+    fn a_write_of_the_value_already_there_does_not_swallow_a_later_press() {
+        let card = SimCard::new();
+        let (mut w, reports) = new_worker(&card);
         assert!(w.write(vec![Request::set(0x36, 0x05, 0, vec![1])]));
-        assert!(w.poll_events());
+        // The same value again: no flag, and nothing of it waits to take
+        // the next one.
         assert!(w.write(vec![Request::set(0x36, 0x05, 0, vec![1])]));
         reports.lock().unwrap().clear();
-        // Quieter off on the panel: monitor parameter 3 is CS 5.
-        card.state().monitor[3] = 0;
-        card.state().store_set((4, 0, 3), true);
+        card.state().put((4, 0, 3), 0);
+        card.tick();
         assert!(w.poll_events());
-        let r = reports.lock().unwrap().clone();
-        assert!(r.iter().any(|r| matches!(r, Report::Panel(_))), "{r:?}");
+        assert!(read(&reports.lock().unwrap(), &Reading::Dim(false)));
     }
 
     #[test]
     fn a_press_not_yet_polled_is_reported_before_a_write_over_it() {
         let card = SimCard::new();
-        let (reports, sink) = collect();
-        let (_tx, rx) = std::sync::mpsc::channel();
-        let mut w = Worker::new(link(&card), rx, sink);
+        let (mut w, reports) = new_worker(&card);
         card.select_knob(KnobRole::Monitor);
         card.press_knob();
-        // A full write that sets Mute speakers off, before the next poll.
+        card.tick();
         assert!(w.write(vec![Request::set(0x36, 0x04, 0, vec![0])]));
         let r = reports.lock().unwrap().clone();
         let read = r.iter().position(|r| matches!(r, Report::Read { readings, .. } if readings.contains(&Reading::Cut(true))));
@@ -849,86 +950,76 @@ mod tests {
     const PHONES_MUTE_OFF: fn() -> Request = || Request::set(0x0a, 1, 5, vec![0]);
 
     #[test]
-    fn a_press_during_a_batch_is_reported_before_the_batch_writes_over_it() {
+    fn talk_and_polarity_raise_flags_that_are_ours() {
         let card = SimCard::new();
-        let c = card.clone();
-        let (mut w, reports) = worker_on_set(&card, 0, move || {
-            c.select_knob(KnobRole::Phones);
-            c.press_knob();
-        });
-        // A full write's shape: levels first, the headphone mute near the end.
-        assert!(w.write(vec![LEVEL(), PHONES_MUTE_OFF()]));
+        let (mut w, reports) = new_worker(&card);
+        // Talk turns Quieter on; polarity turns mono on (protocol §9).
+        assert!(w.write(vec![Request::set(0x36, 0x07, 0, vec![1]), Request::set(0x36, 0x03, 0, vec![1])]));
         let r = reports.lock().unwrap().clone();
-        let read = r.iter().position(|r| matches!(r, Report::Read { readings, .. } if readings.contains(&Reading::PhonesMute(true))));
-        let wrote = r.iter().position(|r| matches!(r, Report::Wrote { .. }));
-        assert!(read.is_some() && read < wrote, "{r:?}");
+        assert!(panel(&r).is_empty(), "{r:?}");
+        assert!(card.state().monitor_flag(5) && card.state().monitor_flag(0));
     }
 
     #[test]
-    fn quieter_pressed_inside_a_run_of_panel_writes_is_reported() {
+    fn computer_1_as_the_talkback_source_goes_through_none() {
         let card = SimCard::new();
-        card.state().fkey = 5;
-        let c = card.clone();
-        let (mut w, reports) = worker_on_set(&card, 2, move || c.press_fkey());
-        // Panel registers back to back, Quieter last, as in the monitor phase.
-        let batch = vec![LEVEL(), PHONES_MUTE_OFF(), Request::set(0x36, 0, 0, vec![0]), Request::set(0x36, 5, 0, vec![0])];
-        assert!(w.write(batch));
-        let r = reports.lock().unwrap().clone();
-        assert!(r.iter().any(|r| matches!(r, Report::Read { readings, .. } if readings.contains(&Reading::Dim(true)))), "{r:?}");
+        let (mut w, _) = new_worker(&card);
+        assert!(w.write(vec![Request::set(0x36, 0x08, 0, vec![0])]));
+        assert_eq!(card.state().m.talkback_source, 0, "applied despite the power-on mismatch");
+        let sets: Vec<_> = card.received().into_iter().filter(|s| s.request_type == crate::protocol::RT_SET && s.cs() == 8).collect();
+        assert_eq!(sets.len(), 2);
     }
 
     #[test]
-    fn a_write_that_raised_no_flag_does_not_swallow_the_next_press() {
+    fn the_key_state_flag_does_not_end_the_drain() {
         let card = SimCard::new();
-        card.state().fkey = 5;
-        let (mut w, reports) = worker_on_set(&card, usize::MAX, || {});
-        // A fresh worker writes Quieter off over a card that has it off.
-        assert!(w.write(vec![LEVEL(), Request::set(0x36, 5, 0, vec![0])]));
-        reports.lock().unwrap().clear();
+        card.state().put(crate::sim::FKEY_MODE, 5);
+        card.settle();
+        let (mut w, reports) = new_worker(&card);
         card.press_fkey();
+        card.tick();
         assert!(w.poll_events());
-        let r = reports.lock().unwrap().clone();
-        assert!(r.iter().any(|r| matches!(r, Report::Read { readings, .. } if readings.contains(&Reading::Dim(true)))), "{r:?}");
+        assert!(read(&reports.lock().unwrap(), &Reading::Dim(true)));
     }
 
     #[test]
-    fn a_write_that_raised_no_flag_does_not_swallow_a_press_later_in_the_batch() {
+    fn mute_speakers_pressed_during_a_full_write_stays_on() {
+        // A full write's shape: our mute, levels, the restore to off.
+        let full = || vec![Request::set(0x36, 4, 0, vec![1]), LEVEL(), LEVEL(), PHONES_MUTE_OFF(), Request::set(0x36, 4, 0, vec![0])];
+        // Pressed once our mute is applied, at any point of the batch.
+        for at in 1..4 {
+            let card = SimCard::new();
+            let c = card.clone();
+            let (mut w, reports) = worker_on_set(&card, at, move || {
+                c.tick();
+                c.select_knob(KnobRole::Monitor);
+                c.press_knob();
+            });
+            assert!(w.write(full()));
+            assert!(card.state().monitor_flag(4), "press before SET {at}: the speakers stay muted");
+            assert!(read(&reports.lock().unwrap(), &Reading::Cut(true)));
+        }
+        // Pressed just before the batch: reported first, and the hub keeps it.
         let card = SimCard::new();
-        card.state().fkey = 5;
-        let c = card.clone();
-        let (mut w, reports) = worker_on_set(&card, 2, move || c.press_fkey());
-        assert!(w.write(vec![Request::set(0x36, 5, 0, vec![0]), LEVEL(), PHONES_MUTE_OFF()]));
-        let r = reports.lock().unwrap().clone();
-        assert!(r.iter().any(|r| matches!(r, Report::Read { readings, .. } if readings.contains(&Reading::Dim(true)))), "{r:?}");
-    }
-
-    #[test]
-    fn a_long_batch_does_not_take_its_own_flag_for_a_press() {
+        card.select_knob(KnobRole::Monitor);
+        card.press_knob();
+        card.tick();
+        let (mut w, reports) = new_worker(&card);
+        assert!(w.write(full()));
+        assert!(read(&reports.lock().unwrap(), &Reading::Cut(true)));
+        // Without a press the restore writes what the model has, and the
+        // flags are all ours.
         let card = SimCard::new();
-        let (mut w, reports) = worker_on_set(&card, 1, || std::thread::sleep(OWN_WINDOW + Duration::from_millis(100)));
-        assert!(w.write(vec![Request::set(0x36, 4, 0, vec![1]), LEVEL(), PHONES_MUTE_OFF()]));
-        let r = reports.lock().unwrap().clone();
-        assert!(!r.iter().any(|r| matches!(r, Report::Panel(f) if f.unit == 0x36 && f.cs == 4)), "{r:?}");
-    }
-
-    #[test]
-    fn a_press_read_inside_a_batch_after_its_write_is_read_again_after_it() {
-        let card = SimCard::new();
-        let c = card.clone();
-        // The second batch's Mute speakers write is the value already there
-        // (no flag); the press comes as its level goes out.
-        let (mut w, reports) = worker_on_set(&card, 2, move || {
-            c.select_knob(KnobRole::Monitor);
-            c.press_knob();
-        });
-        assert!(w.write(vec![Request::set(0x36, 4, 0, vec![1])]));
-        assert!(w.write(vec![Request::set(0x36, 4, 0, vec![1]), LEVEL(), PHONES_MUTE_OFF()]));
-        let r = reports.lock().unwrap().clone();
-        let wrote = r.iter().rposition(|r| matches!(r, Report::Wrote { .. })).unwrap();
-        assert!(
-            r[wrote..].iter().any(|r| matches!(r, Report::Read { readings, flags } if readings.contains(&Reading::Cut(false)) && flags.iter().any(|f| f.cs == 4))),
-            "{r:?}"
-        );
+        let (mut w, reports) = new_worker(&card);
+        assert!(w.write(full()));
+        assert!(!card.state().monitor_flag(4));
+        assert!(panel(&reports.lock().unwrap()).is_empty());
+        // Nothing of ours is left to swallow the next press.
+        card.select_knob(KnobRole::Monitor);
+        card.press_knob();
+        card.tick();
+        assert!(w.poll_events());
+        assert!(read(&reports.lock().unwrap(), &Reading::Cut(true)));
     }
 
     #[test]
@@ -946,6 +1037,7 @@ mod tests {
                 let card = SimCard::new();
                 let c = card.clone();
                 let (mut w, _) = worker_on_set(&card, at, move || {
+                    c.tick();
                     c.select_knob(KnobRole::Monitor);
                     c.press_knob();
                 });
@@ -953,58 +1045,6 @@ mod tests {
                 assert!(card.state().monitor_flag(4), "dim {dim}, phones mute {phones_mute}, press before SET {at}");
             }
         }
-    }
-
-    #[test]
-    fn mute_speakers_pressed_during_a_full_write_stays_on() {
-        // A full write's shape: our mute, levels, the restore to off.
-        let full = || vec![Request::set(0x36, 4, 0, vec![1]), LEVEL(), LEVEL(), PHONES_MUTE_OFF(), Request::set(0x36, 4, 0, vec![0])];
-        for at in 1..4 {
-            let card = SimCard::new();
-            let c = card.clone();
-            let (mut w, reports) = worker_on_set(&card, at, move || {
-                c.select_knob(KnobRole::Monitor);
-                c.press_knob();
-            });
-            assert!(w.write(full()));
-            assert!(card.state().monitor_flag(4), "press before SET {at}: the speakers stay muted");
-            let r = reports.lock().unwrap().clone();
-            let wrote = r.iter().position(|r| matches!(r, Report::Wrote { .. })).unwrap();
-            assert!(
-                r[wrote..]
-                    .iter()
-                    .any(|r| matches!(r, Report::Read { readings, flags } if readings == &[Reading::Cut(true)] && flags.is_empty())),
-                "{r:?}"
-            );
-        }
-        // Pressed just before the batch: the restore keeps it too.
-        let card = SimCard::new();
-        card.select_knob(KnobRole::Monitor);
-        card.press_knob();
-        let (mut w, _) = worker_on_set(&card, usize::MAX, || {});
-        assert!(w.write(full()));
-        assert!(card.state().monitor_flag(4));
-        // Two presses: the card is back where it was, the restore writes on,
-        // and no entry of ours is left to swallow the next press.
-        let card = SimCard::new();
-        let c = card.clone();
-        let (mut w, reports) = worker_on_set(&card, 1, move || {
-            c.select_knob(KnobRole::Monitor);
-            c.press_knob();
-            c.press_knob();
-        });
-        assert!(w.write(full()));
-        assert!(card.state().monitor_flag(4));
-        reports.lock().unwrap().clear();
-        card.press_knob();
-        assert!(w.poll_events());
-        assert!(reports.lock().unwrap().iter().any(|r| matches!(r, Report::Panel(f) if f.cs == 4)));
-        // Without a press the restore writes what the model has.
-        let card = SimCard::new();
-        let (mut w, reports) = worker_on_set(&card, usize::MAX, || {});
-        assert!(w.write(full()));
-        assert!(!card.state().monitor_flag(4));
-        assert!(!reports.lock().unwrap().iter().any(|r| matches!(r, Report::Read { .. } | Report::Panel(_))));
     }
 
     #[test]
@@ -1077,7 +1117,7 @@ mod tests {
         let (reports, sink) = collect();
         let (_tx, rx) = std::sync::mpsc::channel();
         let mut w = Worker::new(l, rx, sink);
-        assert!(w.write(vec![Request::set(0x36, 7, 0, vec![1]), Request::set(0x36, 5, 0, vec![1])]));
+        assert!(w.write(vec![Request::set(0x34, 6, 10, vec![0x10]), Request::set(0x36, 5, 0, vec![1])]));
         let r = reports.lock().unwrap();
         let Report::Wrote { sent, refused } = &r[0] else { panic!() };
         assert_eq!(*sent, 1);

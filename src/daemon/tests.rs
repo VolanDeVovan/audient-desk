@@ -188,6 +188,153 @@ fn power_loss_is_noticed_and_the_state_written_again() {
 }
 
 #[test]
+fn talk_and_difference_are_read_on_connect_and_off_after_a_power_loss() {
+    let rig = Rig::new("momentary", SimCard::new());
+    let mut c = rig.client(Encoding::Binary);
+    wait(|| status(&mut c).devices.len() == 1);
+    first_run(&mut c);
+    wait(|| phones_on_a(&rig.card));
+    std::thread::sleep(Duration::from_millis(300));
+    rig.card.unplug();
+    wait(|| status(&mut c).devices.is_empty());
+    // Another program turned Talk and polarity on meanwhile.
+    rig.card.state().put(crate::sim::mon_key(0x07), 1);
+    rig.card.state().put(crate::sim::mon_key(0x03), 1);
+    rig.card.settle();
+    rig.card.plug();
+    wait(|| {
+        let m = status(&mut c).devices.first().map(|d| d.desk.monitor.clone());
+        m.is_some_and(|m| m.talkback && m.listen == crate::desk::Listen::Difference && !m.dim)
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    rig.card.lose_power_keep_address();
+    wait(|| phones_on_a(&rig.card));
+    wait(|| {
+        let m = status(&mut c).devices.remove(0).desk.monitor;
+        !m.talkback && m.listen == crate::desk::Listen::Stereo
+    });
+    assert!(!rig.card.state().monitor_flag(7) && !rig.card.state().monitor_flag(3));
+}
+
+#[test]
+fn the_preferred_clock_follows_the_optical_input() {
+    use crate::desk::{Clock, Optical};
+    use crate::ipc::ClockMessage;
+    use crate::sim::{CLOCK_SELECT, OpticalSignal};
+    let rig = Rig::new("clock", SimCard::new());
+    let mut c = rig.client(Encoding::Binary);
+    wait(|| status(&mut c).devices.len() == 1);
+    first_run(&mut c);
+    let sel = |card: &SimCard| card.state().stored(CLOCK_SELECT);
+    let msg = |c: &mut Client| status(c).devices.remove(0).clock.and_then(|k| k.message);
+    let apply = |c: &mut Client, op: Op| c.request(Req::Apply { device: None, op }).unwrap();
+    // Optical preferred, no input: Internal stays, and the message says why.
+    apply(&mut c, Op::PreferredClock { clock: Clock::Optical });
+    wait(|| msg(&mut c) == Some(ClockMessage::Invalid));
+    assert_eq!(sel(&rig.card), 1);
+    // A valid input at the interface's rate: Optical.
+    rig.card.set_optical_signal(Some(OpticalSignal { format: 0, rate: 44100 }));
+    wait(|| sel(&rig.card) == 2 && msg(&mut c).is_none());
+    assert_eq!(status(&mut c).devices[0].clock.as_ref().unwrap().in_use, Clock::Optical);
+    // The input goes: Internal at once.
+    rig.card.set_optical_signal(None);
+    wait(|| sel(&rig.card) == 1 && msg(&mut c) == Some(ClockMessage::Invalid));
+    // Back at another rate: Internal, with the rates in the message.
+    rig.card.set_optical_signal(Some(OpticalSignal { format: 0, rate: 48000 }));
+    wait(|| msg(&mut c) == Some(ClockMessage::Mismatch { optical: 48000, interface: 44100 }));
+    assert_eq!(sel(&rig.card), 1);
+    // At the right rate again: back to Optical by itself.
+    rig.card.set_optical_signal(Some(OpticalSignal { format: 0, rate: 44100 }));
+    wait(|| sel(&rig.card) == 2);
+    // The optical mode is written with the selector on Internal; the S/PDIF
+    // mode cannot decode the ADAT signal, so Internal stays.
+    apply(&mut c, Op::OpticalMode { mode: Optical::Spdif });
+    wait(|| rig.card.state().stored(crate::sim::OPTICAL_MODE) == 1 && sel(&rig.card) == 1);
+    std::thread::sleep(Duration::from_millis(300));
+    let log = rig.card.received();
+    let reg = |r: &crate::protocol::Setup| ((r.index >> 8) as u8, (r.value >> 8) as u8);
+    let mode_at = log.iter().rposition(|r| r.request_type == 0x21 && reg(r) == (0x01, 0)).unwrap();
+    let sel_at = log.iter().rposition(|r| r.request_type == 0x21 && reg(r) == (0x28, 1)).unwrap();
+    assert!(sel_at < mode_at, "the selector goes to Internal before the mode, and stays there");
+    // Preference Internal: Internal, no message; a write of Optical from
+    // outside while it is not wanted is undone.
+    apply(&mut c, Op::OpticalMode { mode: Optical::Adat });
+    apply(&mut c, Op::PreferredClock { clock: Clock::Internal });
+    wait(|| msg(&mut c).is_none());
+    rig.card.state().put(CLOCK_SELECT, 2);
+    wait(|| sel(&rig.card) == 1);
+}
+
+#[test]
+fn the_function_key_on_talk_and_difference_is_read_whole() {
+    use crate::desk::{FKey, Listen};
+    let rig = Rig::new("fkey-pairs", SimCard::new());
+    let mut c = rig.client(Encoding::Binary);
+    wait(|| status(&mut c).devices.len() == 1);
+    first_run(&mut c);
+    let mon = |c: &mut Client| status(c).devices.remove(0).desk.monitor;
+    // Well inside the 5 s re-read: the flags alone must give the truth.
+    let soon = Duration::from_millis(600);
+    c.request(Req::Apply { device: None, op: Op::FunctionKey { key: 0, mode: FKey::Talkback } }).unwrap();
+    wait(|| rig.card.state().stored(crate::sim::FKEY_MODE) == 7);
+    std::thread::sleep(Duration::from_millis(300));
+    rig.card.press_fkey();
+    std::thread::sleep(soon);
+    let m = mon(&mut c);
+    assert!(m.talkback && !m.dim, "Talk on, Quieter as the user left it");
+    rig.card.press_fkey();
+    std::thread::sleep(soon);
+    let m = mon(&mut c);
+    assert!(!m.talkback && !m.dim);
+    c.request(Req::Apply { device: None, op: Op::FunctionKey { key: 0, mode: FKey::Difference } }).unwrap();
+    wait(|| rig.card.state().stored(crate::sim::FKEY_MODE) == 3);
+    std::thread::sleep(Duration::from_millis(300));
+    rig.card.press_fkey();
+    std::thread::sleep(soon);
+    assert_eq!(mon(&mut c).listen, Listen::Difference);
+    rig.card.press_fkey();
+    std::thread::sleep(soon);
+    assert_eq!(mon(&mut c).listen, Listen::Stereo);
+}
+
+#[test]
+fn a_full_write_keeps_a_running_optical_clock() {
+    use crate::desk::Clock;
+    use crate::sim::{CLOCK_SELECT, OpticalSignal};
+    let rig = Rig::new("clock-full", SimCard::new());
+    rig.card.set_optical_signal(Some(OpticalSignal { format: 0, rate: 44100 }));
+    let mut c = rig.client(Encoding::Binary);
+    wait(|| status(&mut c).devices.len() == 1);
+    first_run(&mut c);
+    c.request(Req::Apply { device: None, op: Op::PreferredClock { clock: Clock::Optical } }).unwrap();
+    wait(|| rig.card.state().stored(CLOCK_SELECT) == 2);
+    let n = rig.card.received().len();
+    c.request(Req::Restore { device: None }).unwrap();
+    wait(|| rig.card.received().len() > n + 20);
+    std::thread::sleep(Duration::from_millis(300));
+    // The optical mode is written again unchanged: the selector stays.
+    let reg = |r: &crate::protocol::Setup| ((r.index >> 8) as u8, (r.value >> 8) as u8);
+    assert!(!rig.card.received()[n..].iter().any(|r| r.request_type == 0x21 && reg(r) == (0x28, 1)));
+    assert_eq!(rig.card.state().stored(CLOCK_SELECT), 2);
+}
+
+#[test]
+fn a_digital_talkback_source_the_mode_takes_away_goes_to_none() {
+    let rig = Rig::new("talkback-drop", SimCard::new());
+    let mut c = rig.client(Encoding::Binary);
+    wait(|| status(&mut c).devices.len() == 1);
+    first_run(&mut c);
+    let apply = |c: &mut Client, op: Op| c.request(Req::Apply { device: None, op }).unwrap();
+    apply(&mut c, Op::TalkbackSource { input: Some("digi5".into()) });
+    apply(&mut c, Op::OpticalMode { mode: crate::desk::Optical::Spdif });
+    wait(|| {
+        let d = status(&mut c).devices.remove(0);
+        d.desk.monitor.talkback_source.is_none() && d.talkback_dropped.as_deref() == Some("digi5")
+    });
+    wait(|| rig.card.state().m.talkback_source == 0xff);
+}
+
+#[test]
 fn replug_writes_the_saved_state_and_restart_keeps_it() {
     let mut rig = Rig::new("replug", SimCard::new());
     let mut c = rig.client(Encoding::Binary);
@@ -229,7 +376,7 @@ fn a_mute_set_while_another_program_had_the_card_is_kept() {
     rig.card.press_knob();
     rig.card.select_knob(crate::sim::KnobRole::Phones);
     rig.card.press_knob();
-    rig.card.state().flags.clear();
+    rig.card.settle();
     rig.card.state().received.clear();
     rig.card.plug();
     wait(|| status(&mut c).devices.len() == 1);
@@ -239,7 +386,7 @@ fn a_mute_set_while_another_program_had_the_card_is_kept() {
     });
     std::thread::sleep(Duration::from_millis(300));
     let st = rig.card.state();
-    assert!(st.monitor_flag(4) && st.out_mute[4] != 0, "the card stays muted after the state is written again");
+    assert!(st.monitor_flag(4) && st.stored((1, 4, 1)) != 0, "the card stays muted after the state is written again");
     // The state is written only after the panel is read: never unmuted
     // in between.
     let log = &st.received;
@@ -304,7 +451,7 @@ fn presets_load_save_and_mark_changes() {
     let mut c = rig.client(Encoding::Binary);
     wait(|| status(&mut c).devices.len() == 1);
     first_run(&mut c);
-    c.request(Req::PresetLoad { device: None, name: "Everyday".into(), confirmed: false }).unwrap();
+    c.request(Req::PresetLoad { device: None, name: "Everyday".into(), confirmed: false, unmute: None }).unwrap();
     wait(|| !phones_on_a(&rig.card));
     assert!(!status(&mut c).devices[0].preset_changed);
     c.request(Req::Apply { device: None, op: Op::Mute { input: "computer1".into(), on: true } }).unwrap();
@@ -396,11 +543,11 @@ fn a_headphone_level_after_a_knob_turn_is_sent_even_if_the_model_had_it() {
     let mut c = rig.client(Encoding::Binary);
     wait(|| status(&mut c).devices.len() == 1);
     first_run(&mut c);
-    let raw = |card: &SimCard| f32::from(card.state().out_vol[4]) / 256.0;
+    let raw = |card: &SimCard| f32::from(card.state().stored((1, 4, 0)) as i16) / 256.0;
     c.request(Req::Apply { device: None, op: Op::PhonesLevel { db: -20.0 } }).unwrap();
     wait(|| (raw(&rig.card) + 20.0).abs() < 0.1);
     // A turn right after our own write folds into its flag (protocol §11).
-    std::thread::sleep(crate::device::OWN_WINDOW);
+    std::thread::sleep(crate::device::SETTLE * 2);
     rig.card.select_knob(crate::sim::KnobRole::Phones);
     rig.card.turn_knob(-30.0);
     wait(|| status(&mut c).devices[0].desk.monitor.phones_origin != crate::desk::Origin::App);
@@ -595,7 +742,8 @@ fn the_first_run_keeps_mute_speakers_pressed_on_the_panel() {
 fn the_first_run_keeps_mute_speakers_whose_flag_was_spent() {
     // Muted by another program or before the daemon started: no flag.
     let card = SimCard::new();
-    card.state().monitor[2] = 1;
+    card.state().put(crate::sim::mon_key(4), 1);
+    card.settle();
     let rig = Rig::new("first-run-spent", card);
     let mut c = rig.client(Encoding::Binary);
     wait(|| status(&mut c).devices.first().is_some_and(|d| d.desk.monitor.cut));
@@ -931,7 +1079,7 @@ fn every_function_reaches_the_card() {
     ap(&mut c, Op::OutputSource { output: s("phones"), source: OutSource::Mix(s("a")), confirmed: true });
     wait(|| card.state().out_routing(4) == 0x14);
     ap(&mut c, Op::PhonesLevel { db: 0.0 });
-    wait(|| card.state().out_vol[4] == 0);
+    wait(|| card.state().stored((1, 4, 0)) == 0);
     ap(&mut c, Op::Master { mix: s("a"), db: -6.0 });
     ap(&mut c, Op::SendLevel { input: s("mic1"), mix: s("a"), db: -10.0 });
     wait(|| near(card.gain(4, mic1), -16.0 + centre));
@@ -993,15 +1141,23 @@ fn every_function_reaches_the_card() {
     ap(&mut c, Op::PhonesMute { on: false });
     wait(|| near(card.gain(4, mic1), -38.0));
 
-    // Speakers play right, left, mono and stereo, from Computer 1 on the left.
+    // Speakers play: the mono sum on one side, both sides, the difference,
+    // from Computer 1 on the left (protocol §9).
     ap(&mut c, Op::Listen { mode: Listen::Right });
-    wait(|| card.gain(0, comp1) == 0.0 && card.gain(1, comp1) == 0.0);
+    wait(|| card.gain(0, comp1) == 0.0 && near(card.gain(1, comp1), -26.0));
     ap(&mut c, Op::Listen { mode: Listen::Left });
-    wait(|| near(card.gain(0, comp1), -20.0) && near(card.gain(1, comp1), -20.0));
+    wait(|| near(card.gain(0, comp1), -26.0) && card.gain(1, comp1) == 0.0);
     ap(&mut c, Op::Listen { mode: Listen::Mono });
-    wait(|| near(card.gain(1, comp1), -26.0));
+    wait(|| near(card.gain(0, comp1), -26.0) && near(card.gain(1, comp1), -26.0));
+    ap(&mut c, Op::Listen { mode: Listen::Difference });
+    wait(|| card.state().monitor_flag(3) && near(card.gain(1, comp1), -26.0));
     ap(&mut c, Op::Listen { mode: Listen::Stereo });
-    wait(|| card.gain(1, comp1) == 0.0);
+    wait(|| !card.state().monitor_flag(3) && !card.state().monitor_flag(0) && card.gain(1, comp1) == 0.0);
+    // A cue mix soloed on the speakers and back.
+    ap(&mut c, Op::MixSolo { mix: Some(s("a")) });
+    wait(|| card.state().m.cue_solo == 1);
+    ap(&mut c, Op::MixSolo { mix: None });
+    wait(|| card.state().m.cue_solo == 0);
 
     // An output straight from a computer pair, past the knob, and back.
     ap(&mut c, Op::OutputSource { output: s("speakers"), source: OutSource::Direct(s("computer34")), confirmed: true });
@@ -1009,7 +1165,14 @@ fn every_function_reaches_the_card() {
     ap(&mut c, Op::OutputSource { output: s("speakers"), source: OutSource::Mix(s("main")), confirmed: true });
     wait(|| near(card.gain(0, comp1), -20.0));
     // The headphones split: Mix A in the left ear, Mix B in the right.
-    ap(&mut c, Op::OutputSource { output: s("phones"), source: OutSource::Split(s("a"), s("b")), confirmed: true });
+    ap(
+        &mut c,
+        Op::OutputSource {
+            output: s("phones"),
+            source: OutSource::Sides(crate::desk::Side::Mono(s("a")), crate::desk::Side::Mono(s("b"))),
+            confirmed: true,
+        },
+    );
     wait(|| card.state().out_routing(4) == 0x19 && card.state().out_routing(5) == 0x1a);
     ap(&mut c, Op::OutputSource { output: s("phones"), source: OutSource::Mix(s("a")), confirmed: true });
     wait(|| card.state().out_routing(4) == 0x14 && card.state().out_routing(5) == 0x15);
@@ -1032,13 +1195,16 @@ fn every_function_reaches_the_card() {
     wait(|| card.state().input_fu[1][2] == 10 * 256 && card.state().input_fu[1][3] != 0);
     ap(&mut c, Op::TalkbackSource { input: Some(s("mic1")) });
     ap(&mut c, Op::Talkback { on: true });
-    wait(|| card.state().monitor_flag(7) && card.state().monitor[5] == 0x06);
+    wait(|| card.state().monitor_flag(7) && card.state().stored(crate::sim::mon_key(8)) == 0x06);
+    // Talk off: the source is cut from every mix (protocol §9).
     ap(&mut c, Op::Talkback { on: false });
-    wait(|| !card.state().monitor_flag(7));
-    ap(&mut c, Op::FunctionKey { key: 0, mode: FKey::Dim });
-    wait(|| card.state().fkey == 5);
+    wait(|| !card.state().monitor_flag(7) && card.gain(4, mic1) == 0.0);
+    ap(&mut c, Op::TalkbackSource { input: None });
+    wait(|| card.state().m.talkback_source == 0xff && card.gain(4, mic1) > 0.0);
+    ap(&mut c, Op::FunctionKey { key: 0, mode: FKey::Quieter });
+    wait(|| card.state().stored(crate::sim::FKEY_MODE) == 5);
     ap(&mut c, Op::OpticalMode { mode: Optical::Spdif });
-    wait(|| card.state().optical == 1);
+    wait(|| card.state().stored(crate::sim::OPTICAL_MODE) == 1);
 
     // Copy a mix: Mic 1 enters Mix B on the card.
     let b_l = 4;
@@ -1063,7 +1229,7 @@ fn every_function_reaches_the_card() {
     ap(&mut c, Op::MonitorStep { by: 2.0 });
     wait(|| near(card.gain(0, comp1), -18.0));
     ap(&mut c, Op::PhonesStep { by: -2.0 });
-    wait(|| card.state().out_vol[4] == -12 * 256);
+    wait(|| card.state().stored((1, 4, 0)) == -12 * 256);
 
     // Undo and redo reach the card.
     ap(&mut c, Op::Master { mix: s("a"), db: -30.0 });
@@ -1077,7 +1243,7 @@ fn every_function_reaches_the_card() {
     c.request(Req::PresetSave { device: None, name: s("Walk") }).unwrap();
     ap(&mut c, Op::Master { mix: s("a"), db: -40.0 });
     wait(|| near(card.gain(4, mic1), -62.0));
-    c.request(Req::PresetLoad { device: None, name: s("Walk"), confirmed: true }).unwrap();
+    c.request(Req::PresetLoad { device: None, name: s("Walk"), confirmed: true, unmute: Some(true) }).unwrap();
     wait(|| near(card.gain(4, mic1), -52.0));
 
     // The panel shows in the model.
