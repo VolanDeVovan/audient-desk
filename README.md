@@ -58,32 +58,36 @@ Living in userspace has a few side effects:
 - Linux with PipeWire and WirePlumber, and a user systemd session.
 - For the window: Wayland or X11, libxkbcommon, a Vulkan or GL driver.
 - To build: Rust (from [rustup](https://rustup.rs); `rust-toolchain.toml`
-  pins the version), [just](https://github.com/casey/just), pkg-config,
-  libclang, and the ALSA and PipeWire headers:
+  pins the version), curl, pkg-config, libclang, and the ALSA and PipeWire
+  headers:
 
 | Distro | Packages |
 |---|---|
-| Debian, Ubuntu | `build-essential pkg-config libclang-dev libasound2-dev libpipewire-0.3-dev libxkbcommon0` |
-| Fedora | `gcc pkgconf clang-devel alsa-lib-devel pipewire-devel libxkbcommon` |
-| Arch | `base-devel clang alsa-lib pipewire libxkbcommon` |
+| Debian, Ubuntu | `build-essential curl pkg-config libclang-dev libasound2-dev libpipewire-0.3-dev libxkbcommon0` |
+| Fedora | `gcc curl pkgconf clang-devel alsa-lib-devel pipewire-devel libxkbcommon` |
+| Arch | `base-devel curl clang alsa-lib pipewire libxkbcommon` |
 
 ## Install
 
 ```sh
-just install
-sudo ~/.local/bin/audient-desk udev install
-systemctl --user restart wireplumber
-systemctl --user enable --now audient-desk
+curl -fsSL https://raw.githubusercontent.com/VolanDeVovan/audient-desk/main/install.sh | bash
 ```
 
-- `just install` builds and installs for the current user: the binary, the
-  desktop file and the icons into `~/.local`; the systemd unit, a
-  WirePlumber rule and the bar plugin into `~/.config`. `~/.local/bin` must
-  be on your `PATH` for the bar widget and the commands below.
-- `udev install` writes `/etc/udev/rules.d/70-audient-desk.rules`. No
-  replug is needed.
-- The WirePlumber restart applies the Pro Audio profile and cuts the sound
-  for a moment.
+Or `./install.sh` from a checkout. The script, as your own user:
+
+- builds the source with cargo, in `~/.cache/audient-desk` when it
+  downloads it; it stops and names the packages if a build dependency is
+  missing;
+- installs the binary, the desktop file and the icons into `~/.local`; the
+  systemd unit, a WirePlumber rule and the bar plugin into `~/.config`.
+  `~/.local/bin` must be on your `PATH` for the bar widget and the commands
+  below;
+- asks for sudo once to write the udev rule,
+  `/etc/udev/rules.d/70-audient-desk.rules`. No replug is needed;
+- restarts WirePlumber, which applies the Pro Audio profile and cuts the
+  sound for a moment, then enables and starts the driver.
+
+To update, run it again.
 
 ### Nix
 
@@ -136,11 +140,11 @@ firmware.
 ## Uninstall
 
 ```sh
-just uninstall
+curl -fsSL https://raw.githubusercontent.com/VolanDeVovan/audient-desk/main/install.sh | bash -s -- --uninstall
 ```
 
-It leaves your settings (`~/.config/audient-desk`) and the udev rule, and
-prints how to remove them.
+It removes what the install put in place, the udev rule included, and
+leaves your settings in `~/.config/audient-desk`.
 
 ## Troubleshooting
 

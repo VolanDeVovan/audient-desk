@@ -811,8 +811,9 @@ systemd unit; a desktop file and icons, with the four tray states; the
 WirePlumber rule for the Pro Audio profile; the DankMaterialShell bar
 plugin. The daemon writes the PipeWire node config itself (§7).
 
-It builds with plain `cargo` on any distribution. `just install` puts the
-package into `~/.local` and `~/.config` for the current user. The flake
+It builds with plain `cargo` on any distribution. `install.sh` builds it
+and puts the package into `~/.local` and `~/.config` for the current user,
+the udev rule through sudo; `install.sh --uninstall` removes it. The flake
 gives `nix build`, a NixOS module (`programs.audient-desk.enable`: the
 package, the udev rule, the unit, the WirePlumber rule) and a home-manager
 module (the package, the unit, the WirePlumber rule, and the bar plugin with

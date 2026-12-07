@@ -237,7 +237,7 @@ fn every_citation_resolves() {
     for dir in ["src", "tests", "examples", "assets", "docs"] {
         cited_from(&root.join(dir), &mut files);
     }
-    files.extend(["AGENTS.md", "README.md", "flake.nix", "justfile", "Cargo.toml"].map(|f| root.join(f)));
+    files.extend(["AGENTS.md", "README.md", "flake.nix", "justfile", "install.sh", "Cargo.toml"].map(|f| root.join(f)));
     let mut wrong = Vec::new();
     let mut count = 0;
     for path in files {
