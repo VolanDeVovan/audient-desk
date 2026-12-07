@@ -90,8 +90,7 @@
             cargoArtifacts = craneLib.buildDepsOnly commonArgs;
             # The unit, the udev rule, the desktop file, the icons (the tray's
             # four states among them; the normal one is the symbolic icon
-            # too), the WirePlumber rule and the DMS bar
-            # plugin (spec §10). The PipeWire node config is the daemon's.
+            # too) and the WirePlumber rule (spec §10). The PipeWire node config is the daemon's.
             postInstall = ''
               a=${./assets}
               install -Dm644 $a/systemd/audient-desk.service $out/lib/systemd/user/audient-desk.service
@@ -104,9 +103,6 @@
                 install -Dm644 $a/tray-$s.svg $out/share/icons/hicolor/scalable/status/audient-desk-tray-$s.svg
               done
               install -Dm644 $a/wireplumber/50-audient-desk.conf $out/share/wireplumber/wireplumber.conf.d/50-audient-desk.conf
-              for f in $a/dms/audient-desk/*; do
-                install -Dm644 $f $out/share/audient-desk/dms/audient-desk/$(basename $f)
-              done
             '';
             postFixup = ''
               patchelf --add-rpath ${lib.makeLibraryPath runtimeLibs} $out/bin/audient-desk
@@ -197,7 +193,7 @@
         };
 
       # For a user without the NixOS module: the package, the unit and the
-      # DMS bar plugin. The udev rule needs the system (`audient-desk udev
+      # WirePlumber rule. The udev rule needs the system (`audient-desk udev
       # install` prints it).
       homeManagerModules.default =
         {
@@ -217,7 +213,6 @@
               default = self.packages.${pkgs.stdenv.hostPlatform.system}.default;
               description = "The audient-desk package.";
             };
-            dms = lib.mkEnableOption "the DankMaterialShell bar plugin";
           };
           config = lib.mkIf cfg.enable {
             home.packages = [ cfg.package ];
@@ -229,9 +224,6 @@
               "${cfg.package}/lib/systemd/user/audient-desk.service";
             xdg.configFile."wireplumber/wireplumber.conf.d/50-audient-desk.conf".source =
               "${cfg.package}/share/wireplumber/wireplumber.conf.d/50-audient-desk.conf";
-            xdg.configFile."DankMaterialShell/plugins/audient-desk" = lib.mkIf cfg.dms {
-              source = "${cfg.package}/share/audient-desk/dms/audient-desk";
-            };
           };
         };
     };

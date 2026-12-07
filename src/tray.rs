@@ -545,13 +545,6 @@ fn open_mixer() {
 mod tests {
     use super::*;
 
-    /// The bar plugin is released with the program: one version for both.
-    #[test]
-    fn the_bar_plugin_carries_the_programs_version() {
-        let plugin: serde_json::Value = serde_json::from_str(include_str!("../assets/dms/audient-desk/plugin.json")).unwrap();
-        assert_eq!(plugin["version"], env!("CARGO_PKG_VERSION"));
-    }
-
     #[test]
     fn the_icon_follows_mute_then_quieter_or_mono() {
         let p = profile::by_model("id14mk2").unwrap();

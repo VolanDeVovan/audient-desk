@@ -649,7 +649,7 @@ full scale wraps around (protocol §5), and the row says so.
   preset, `Ctrl+O` the preset menu, `Ctrl+R` Revert changes, `Ctrl+W` and
   `Ctrl+Q` close the window (the driver keeps running).
 
-### 8.7 Tray and DMS bar
+### 8.7 Tray
 
 - The tray is a StatusNotifierItem in the daemon's process, a client of
   the same socket. Without a session bus the daemon runs without it.
@@ -661,10 +661,6 @@ full scale wraps around (protocol §5), and the row says so.
   record ▸; Clock ▸; Preset ▸; a firmware line when there is an update;
   Quit driver. A preset that needs confirmation (§6.2) opens the window
   instead.
-- The DankMaterialShell bar widget is a plugin fed by `audient-desk watch
-  --json`; its actions are CLI calls. The bar shows the speaker volume; a
-  click opens a popover with both volumes, Quieter, Mute speakers,
-  Headphones play, the preset and Open mixer.
 
 ### 8.8 First run
 
@@ -808,16 +804,14 @@ protocol's tables and in the profile's `verified`.
 
 The binary; a `uaccess` udev rule for Audient's USB vendor id; the user
 systemd unit; a desktop file and icons, with the four tray states; the
-WirePlumber rule for the Pro Audio profile; the DankMaterialShell bar
-plugin. The daemon writes the PipeWire node config itself (§7).
+WirePlumber rule for the Pro Audio profile. The daemon writes the PipeWire node config itself (§7).
 
 It builds with plain `cargo` on any distribution. `install.sh` builds it
 and puts the package into `~/.local` and `~/.config` for the current user,
 the udev rule through sudo; `install.sh --uninstall` removes it. The flake
 gives `nix build`, a NixOS module (`programs.audient-desk.enable`: the
 package, the udev rule, the unit, the WirePlumber rule) and a home-manager
-module (the package, the unit, the WirePlumber rule, and the bar plugin with
-`programs.audient-desk.dms`). The steps are in the README.
+module (the package, the unit, the WirePlumber rule). The steps are in the README.
 
 ## 11. Development
 

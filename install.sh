@@ -6,7 +6,7 @@
 #   ./install.sh [--uninstall]          # from a checkout
 #
 # Installs the binary, the desktop file and the icons into ~/.local; the
-# systemd unit, the WirePlumber rule and the DMS bar plugin into ~/.config;
+# systemd unit and the WirePlumber rule into ~/.config;
 # the udev rule into /etc (through sudo, the only step that needs root).
 # Then it starts the driver. Without Nix: the flake has its own modules.
 #
@@ -42,7 +42,6 @@ uninstall() {
         "$prefix"/share/icons/hicolor/scalable/status/audient-desk-tray-*.svg \
         "$cfg/wireplumber/wireplumber.conf.d/50-audient-desk.conf" \
         "$cfg/pipewire/pipewire.conf.d/50-audient-desk.conf"
-    rm -rf "$cfg/DankMaterialShell/plugins/audient-desk"
     systemctl --user daemon-reload 2>/dev/null || true
     if [ -e "$udev_rule" ]; then
         say "removing the udev rule (sudo)"
@@ -129,9 +128,6 @@ install_files() {
         install -Dm644 "$src/assets/tray-$s.svg" "$icons/scalable/status/audient-desk-tray-$s.svg"
     done
     install -Dm644 "$src/assets/wireplumber/50-audient-desk.conf" "$cfg/wireplumber/wireplumber.conf.d/50-audient-desk.conf"
-    for f in "$src"/assets/dms/audient-desk/*; do
-        install -Dm644 "$f" "$cfg/DankMaterialShell/plugins/audient-desk/$(basename "$f")"
-    done
 }
 
 install_all() {
@@ -162,7 +158,7 @@ install_all() {
 
     case ":$PATH:" in
         *":$prefix/bin:"*) ;;
-        *) echo "note: $prefix/bin is not on your PATH; add it for the commands and the bar widget" ;;
+        *) echo "note: $prefix/bin is not on your PATH; add it for the commands" ;;
     esac
     say "done: open the mixer from the tray, the app menu, or with: audient-desk mixer"
 }

@@ -15,7 +15,7 @@ Exit status: 0 done, 1 failed, 2 wrong command line, 3 needs confirmation (--yes
 
 #[derive(Args, Clone, Copy)]
 pub struct Json {
-    /// JSON for scripts and bar widgets.
+    /// JSON for scripts.
     #[arg(long)]
     pub json: bool,
 }

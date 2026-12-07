@@ -2,8 +2,8 @@
 
 A Linux driver for the Audient iD14 MKII USB audio interface: the mixer,
 routing, monitor control and metering that the vendor ships only for Windows
-and macOS. One binary holds a background driver, a mixer window, a tray icon,
-a bar widget for DankMaterialShell and a command line.
+and macOS. One binary holds a background driver, a mixer window, a tray icon
+and a command line.
 
 ![The mixer: input strips for Mix A, the outputs and the monitor section](docs/screenshots/mixer.png)
 
@@ -95,9 +95,8 @@ Or `./install.sh` from a checkout. The script, as your own user:
   downloads it; it stops and names the packages if a build dependency is
   missing;
 - installs the binary, the desktop file and the icons into `~/.local`; the
-  systemd unit, a WirePlumber rule and the bar plugin into `~/.config`.
-  `~/.local/bin` must be on your `PATH` for the bar widget and the commands
-  below;
+  systemd unit and a WirePlumber rule into `~/.config`. `~/.local/bin` must
+  be on your `PATH` for the commands below;
 - asks for sudo once to write the udev rule,
   `/etc/udev/rules.d/70-audient-desk.rules`. No replug is needed;
 - restarts WirePlumber, which applies the Pro Audio profile and cuts the
@@ -117,9 +116,8 @@ programs.audient-desk.enable = true;
 
 The NixOS module installs the package, the udev rule, the unit and the
 WirePlumber rule. `homeManagerModules.default` installs the package, the
-unit and the WirePlumber rule for one user, and the bar plugin with
-`programs.audient-desk.dms = true`; the udev rule still needs the NixOS
-module or `udev install`. Nix is optional: plain cargo builds on any distro.
+unit and the WirePlumber rule for one user; the udev rule still needs the
+NixOS module or `udev install`. Nix is optional: plain cargo builds on any distro.
 
 ## Use
 
