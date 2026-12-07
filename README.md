@@ -1,25 +1,57 @@
 # audient-desk
 
-A driver and mixer for the Audient iD14 MKII USB audio interface on Linux:
-the routing, monitor control and metering of the vendor's app, which has no
-Linux version. One binary holds a background driver, a mixer window, a tray
-icon, a bar widget for DankMaterialShell and a command line.
-
-It supports the iD14 MKII on firmware 1.1.2 and no other model. The sound
-itself stays with the kernel's `snd-usb-audio` and PipeWire; audient-desk
-controls the card's mixer beside them.
+A Linux driver for the Audient iD14 MKII USB audio interface: the mixer,
+routing, monitor control and metering that the vendor ships only for Windows
+and macOS. One binary holds a background driver, a mixer window, a tray icon,
+a bar widget for DankMaterialShell and a command line.
 
 The project is unofficial and not affiliated with Audient. "Audient" and
 "iD14" are trademarks of their owner.
 
-## Warning
+> **Vibe-coded.** This project was written by an AI coding agent under the
+> author's direction and tested on one real card. Read the code before you
+> trust it with your hardware.
 
-The control protocol is not published: it was worked out from the card and
-from the vendor's software. audient-desk sends only requests it has verified
-and refuses the rest, but it comes with no warranty. A request the firmware
-does not expect can stop the card's control until its USB cable is replugged.
-The firmware updater writes the card's flash: use it only if you accept that
-risk.
+## Status and limits
+
+- **One card only: the iD14 MKII on firmware 1.1.2.** No other iD model is
+  supported. On any other firmware the card is read-only: the meters work
+  and nothing is written until you update (see Firmware update).
+- **No warranty.** The card's control protocol is not published. audient-desk
+  sends only requests it has verified and refuses the rest, but a request
+  the firmware does not expect can stop the card's control until its USB
+  cable is replugged. The firmware updater writes the card's flash: use it
+  only if you accept that risk.
+
+## How it works: a userspace driver
+
+audient-desk is not a kernel module. The sound itself stays with the
+kernel's `snd-usb-audio` and PipeWire, which already play and record on the
+card; audient-desk controls the card's mixer beside them, from userspace:
+
+- the driver is a user systemd service that talks to the card's control
+  interface over USB, which no kernel driver holds;
+- it holds the mixer state and writes it back after a replug, sleep or power
+  loss, since the card forgets it;
+- it does not depend on the kernel version and needs no DKMS or rebuild
+  after a kernel update.
+
+Living in userspace has a few side effects:
+
+- **A udev rule** (`audient-desk udev install`) lets the logged-in user open
+  the card; that is the only step that needs root.
+- **WirePlumber and PipeWire.** A WirePlumber rule gives the card the Pro
+  Audio profile, and the driver writes PipeWire nodes with readable names
+  (Computer 1–2, Mic 1, Mix recording). PipeWire reads them only when it
+  starts, so a rename takes effect after a PipeWire restart. The driver never
+  restarts PipeWire on its own, because that briefly cuts all sound and
+  moves playing apps to the default output: the window offers a Restart
+  PipeWire button, or run `systemctl --user restart wireplumber pipewire`.
+- **One controller at a time.** Only one program can drive the card: quit
+  the vendor's app (in Wine or a VM) while the driver runs.
+- **The kernel's own mixer controls** (bus masters, boost, polarity, clock)
+  write the same registers. When `alsamixer` or WirePlumber changes them, the
+  window shows "Changed outside audient-desk" with Restore and Accept.
 
 ## Requirements
 
@@ -48,11 +80,10 @@ systemctl --user enable --now audient-desk
   desktop file and the icons into `~/.local`; the systemd unit, a
   WirePlumber rule and the bar plugin into `~/.config`. `~/.local/bin` must
   be on your `PATH` for the bar widget and the commands below.
-- `udev install` writes `/etc/udev/rules.d/70-audient-desk.rules`, which
-  lets the logged-in user open the card. No replug is needed.
-- The WirePlumber rule gives the card the Pro Audio profile, which the
-  named channels need; the restart applies it and cuts the sound for a
-  moment.
+- `udev install` writes `/etc/udev/rules.d/70-audient-desk.rules`. No
+  replug is needed.
+- The WirePlumber restart applies the Pro Audio profile and cuts the sound
+  for a moment.
 
 ### Nix
 
@@ -68,7 +99,7 @@ The NixOS module installs the package, the udev rule, the unit and the
 WirePlumber rule. `homeManagerModules.default` installs the package, the
 unit and the WirePlumber rule for one user, and the bar plugin with
 `programs.audient-desk.dms = true`; the udev rule still needs the NixOS
-module or `udev install`.
+module or `udev install`. Nix is optional: plain cargo builds on any distro.
 
 ## Use
 
@@ -95,13 +126,12 @@ never restores them. Settings and presets are in `~/.config/audient-desk/`.
 
 ## Firmware update
 
-On firmware other than 1.1.2 the card is read-only: the meters work and
-nothing is written. The Device page, the tray and `audient-desk firmware
-check` show what the vendor's index offers; `audient-desk firmware update
---yes` or the Update button installs it. The file is downloaded and checked
-before the card is touched, and the card restarts on the new firmware in
-about a minute. Do not unplug it meanwhile. `firmware revert --yes` returns
-to the factory firmware.
+The Device page, the tray and `audient-desk firmware check` show what the
+vendor's index offers; `audient-desk firmware update --yes` or the Update
+button installs it. The file is downloaded and checked before the card is
+touched, and the card restarts on the new firmware in about a minute. Do not
+unplug it meanwhile. `firmware revert --yes` returns to the factory
+firmware.
 
 ## Uninstall
 
@@ -122,6 +152,7 @@ prints how to remove them.
 | "Update the firmware to use the mixer" | see Firmware update |
 | "Driver is not running" | `systemctl --user start audient-desk` |
 | No named channels (Computer 1–2, Mic 1) in the system | restart WirePlumber, then PipeWire: `systemctl --user restart wireplumber pipewire` |
+| A renamed channel keeps its old name | the same PipeWire restart, or Device → Names in the system → Restart PipeWire |
 | No tray icon | the tray needs a StatusNotifierItem host in your panel |
 
 The driver's log: `journalctl --user -u audient-desk`, or the Device page.
@@ -136,14 +167,15 @@ just check                               # fmt, clippy, tests: before a commit
 ```
 
 Everything is developed against the simulated card; nothing in the tests
-touches a real one. On NixOS work inside `nix develop`.
+touches a real one.
 
 - [`docs/spec.md`](docs/spec.md) — what the product does, and how the code
   is laid out
 - [`docs/protocol-id14mk2.md`](docs/protocol-id14mk2.md) — the iD14 MKII's
   control protocol
 - [`docs/profiles.md`](docs/profiles.md) — the file that describes a model
-- [`AGENTS.md`](AGENTS.md) — the rules for work on a real card
+- [`AGENTS.md`](AGENTS.md) — rules for coding agents and for work on a real
+  card
 
 ## License
 
