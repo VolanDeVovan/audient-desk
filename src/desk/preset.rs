@@ -10,10 +10,7 @@ use serde::{Deserialize, Serialize};
 use super::{Clock, Desk, FKey, Listen, Optical, OutSource, Send};
 use crate::profile::{InputKind, Profile};
 
-/// Schema 1 held the mixer part without names, boost and polarity; it is
-/// still read, as such.
-pub const SCHEMA: u32 = 2;
-const OLDEST: u32 = 1;
+pub const SCHEMA: u32 = 1;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PresetInput {
@@ -93,7 +90,7 @@ impl Preset {
                 let sends = desk.mixes.iter().zip(&i.sends).map(|(m, s)| (m.key.clone(), *s)).collect();
                 let def = p.input(&i.key);
                 let boost = def.is_some_and(|d| d.caps.boost).then_some(i.boost);
-                let polarity = def.is_some_and(|d| d.caps.polarity.get() == Some(true)).then_some(i.polarity);
+                let polarity = def.is_some_and(|d| d.caps.polarity).then_some(i.polarity);
                 (i.key.clone(), PresetInput { mute: i.mute, solo: i.solo, sends, name: Some(i.name.clone()), boost, polarity })
             })
             .collect();
@@ -127,7 +124,7 @@ impl Preset {
         }
     }
 
-    /// The mixer part only, as the built-in presets and schema 1 files are.
+    /// The mixer part only, as the built-in presets are.
     fn mixer_only(mut self) -> Preset {
         for i in self.inputs.values_mut() {
             i.name = None;
@@ -143,15 +140,11 @@ impl Preset {
         self
     }
 
-    /// A preset file's text, of this schema or an older one.
+    /// A preset file's text.
     pub fn parse(text: &str) -> Result<Preset, String> {
-        let mut x: Preset = toml::from_str(text).map_err(|e| format!("not a preset: {e}"))?;
-        if !(OLDEST..=SCHEMA).contains(&x.schema) {
+        let x: Preset = toml::from_str(text).map_err(|e| format!("not a preset: {e}"))?;
+        if x.schema != SCHEMA {
             return Err(format!("preset schema {} is not supported", x.schema));
-        }
-        if x.schema < SCHEMA {
-            x = x.mixer_only();
-            x.schema = SCHEMA;
         }
         Ok(x)
     }
@@ -196,7 +189,7 @@ impl Preset {
             if let Some(b) = pi.boost.filter(|_| def.is_some_and(|d| d.caps.boost)) {
                 i.boost = b;
             }
-            if let Some(b) = pi.polarity.filter(|_| def.is_some_and(|d| d.caps.polarity.get() == Some(true))) {
+            if let Some(b) = pi.polarity.filter(|_| def.is_some_and(|d| d.caps.polarity)) {
                 i.polarity = b;
             }
         }

@@ -13,7 +13,6 @@ pub struct Status {
     /// Why no card is in use, one line each (spec §8.9).
     pub problems: Vec<Problem>,
     /// The firmware update running or just finished.
-    #[serde(default)]
     pub firmware: Option<FirmwareJob>,
 }
 
@@ -54,10 +53,8 @@ pub struct FirmwareJob {
     /// The version running after it, or why it failed.
     pub outcome: Option<Result<String, String>>,
     /// It failed because the card stopped answering: only a replug helps.
-    #[serde(default)]
     pub hung: bool,
     /// The file it installs, when not from the index.
-    #[serde(default)]
     pub file: Option<String>,
 }
 
@@ -98,7 +95,6 @@ pub struct DeviceStatus {
     pub name: String,
     pub firmware: String,
     /// The USB serial number, if the interface reports one.
-    #[serde(default)]
     pub serial: Option<String>,
     /// What audient-desk thinks of this card (spec §5.4); the window picks
     /// its error sheet by it.
@@ -124,7 +120,6 @@ pub struct DeviceStatus {
     /// The named PipeWire nodes; `None` where the daemon does not manage
     /// PipeWire (the simulator).
     pub pipewire: Option<PipeWireStatus>,
-    #[serde(default)]
     pub firmware_update: FirmwareStatus,
 }
 

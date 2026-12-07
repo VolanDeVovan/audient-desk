@@ -51,6 +51,8 @@ fn card() {
     }
     let mut bench = lab::open().expect("open the card");
     let link = &mut bench.link;
+    let probe = lab::RecordProbe::of(link.profile()).expect("the record probe");
+    let carried = link.send(&probe.get()).expect("read the record probe");
 
     // Verified on hardware: the regression check of the bench itself.
     let m = lab::measure_code(link, 0x04, &cfg(5), false).expect("0x04");
@@ -62,8 +64,7 @@ fn card() {
     let m = lab::measure_code(link, 0x05, &cfg(5), true).expect("0x05 against Computer 5");
     assert!(m.tone_db < SILENT_DB, "0x05 does not carry Computer 5: {m:?}");
 
-    let restored = link.send(&Request::get(0x34, 6, lab::PROBE_CN, 1)).expect("read back 0x34 CN 10");
-    assert_eq!(restored, [lab::PROBE_RESTORE]);
+    assert_eq!(link.send(&probe.get()).expect("read back the record probe"), carried);
 
     // Events: a host write of the value already stored raises no flag
     // (protocol §11). Alt trim is written with the value it has, so nothing
@@ -83,7 +84,7 @@ fn card() {
     assert_eq!(read(link, 0x36, 0x06, 0, 2), depth);
 
     // Every verified source code goes through the record probe: the card
-    // takes it, keeps answering, and the probe comes back to 0x12.
+    // takes it, keeps answering, and the probe comes back to what it carried.
     let p = bench.link.profile().clone();
     let link = &mut bench.link;
     for code in p.file.routing.codes.iter().map(|c| c.value).filter(|c| p.code_writable(*c)) {
@@ -91,7 +92,7 @@ fn card() {
         // code and answering is the check. Digital silence is an answer.
         let m = lab::measure_code(link, code, &cfg(5), false).unwrap_or_else(|e| panic!("code 0x{code:02x}: {e}"));
         eprintln!("code 0x{code:02x}: tone {:.1} dBFS, rms {:.1} dBFS", m.tone_db, m.rms_db);
-        assert_eq!(read(link, 0x34, 6, lab::PROBE_CN, 1), [lab::PROBE_RESTORE], "probe restored after 0x{code:02x}");
+        assert_eq!(link.send(&probe.get()).expect("read back the record probe"), carried, "probe restored after 0x{code:02x}");
     }
 }
 

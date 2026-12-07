@@ -59,10 +59,10 @@ impl App {
             self.listen(p, d),
             Space::new().height(6),
             sep(),
-            self.speakers(p, d),
+            self.speakers(d),
             Space::new().height(6),
             sep(),
-            self.headphones(p, d),
+            self.headphones(d),
             Space::new().height(6),
             sep(),
             self.talkback(p, d),
@@ -182,7 +182,7 @@ impl App {
             .into()
     }
 
-    fn speakers<'a>(&'a self, _p: &'a Profile, d: &'a DeviceStatus) -> Element<'a, Message> {
+    fn speakers<'a>(&'a self, d: &'a DeviceStatus) -> Element<'a, Message> {
         let m = &d.desk.monitor;
         let desk = &d.desk;
         let right: Element<'a, Message> = if m.level_origin == Origin::App {
@@ -247,7 +247,7 @@ impl App {
         .into()
     }
 
-    /// Speakers play has a block of its own: it acts on every output that
+    /// Main mix check has a block of its own: it acts on every output that
     /// plays Main mix, the headphones included, not on the speakers alone.
     fn listen<'a>(&'a self, p: &'a Profile, d: &'a DeviceStatus) -> Element<'a, Message> {
         let m = &d.desk.monitor;
@@ -276,7 +276,7 @@ impl App {
             .into()
     }
 
-    fn headphones<'a>(&'a self, _p: &'a Profile, d: &'a DeviceStatus) -> Element<'a, Message> {
+    fn headphones<'a>(&'a self, d: &'a DeviceStatus) -> Element<'a, Message> {
         let m = &d.desk.monitor;
         let right: Element<'a, Message> = if m.phones_origin == Origin::App {
             tag("set here", false)

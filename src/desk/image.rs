@@ -102,7 +102,7 @@ impl Image {
             && let Some(k) = self.cut
             && let Some((_, cut)) = self.regs.get(&k)
         {
-            v.retain(|(_, r)| (r.unit, r.cs) != (k.unit, k.cs));
+            v.retain(|(_, r)| (r.unit(), r.cs()) != (k.unit, k.cs));
             // First of all: the worker knows the lead-in by its place.
             v.insert(0, (Phase::MuteOn, Request::set(k.unit, k.cs, k.cn, vec![1])));
             v.push((Phase::MuteRestore, Request::set(k.unit, k.cs, k.cn, cut.clone())));
@@ -116,7 +116,7 @@ impl Image {
     /// §9): with a write of Talk, Quieter is written again after it.
     fn then_quieter(&self, v: &mut Vec<(Phase, Request)>) {
         let Some((talk, dim)) = self.talk else { return };
-        let is = |r: &Request, k: Key| (r.unit, r.cs, r.cn) == (k.unit, k.cs, k.cn);
+        let is = |r: &Request, k: Key| (r.unit(), r.cs(), r.cn()) == (k.unit, k.cs, k.cn);
         if v.iter().any(|(_, r)| is(r, talk))
             && !v.iter().any(|(ph, r)| *ph == Phase::MuteRestore && is(r, dim))
             && let Some((_, d)) = self.regs.get(&dim)
@@ -163,7 +163,7 @@ fn level(d: &[u8]) -> i16 {
     d.get(..2).map(|b| i16::from_le_bytes([b[0], b[1]])).unwrap_or(i16::MIN)
 }
 
-/// The app's pan law (protocol §7), p ∈ [0, 1], in dB.
+/// The vendor app's pan law (protocol §7), p ∈ [0, 1], in dB.
 pub fn pan_law(p: f32) -> (f32, f32) {
     let p = p.clamp(0.0, 1.0);
     let k = 2.0 - 4.0 * 10f32.powf(-0.3);
@@ -257,7 +257,7 @@ pub fn build(p: &Profile, desk: &Desk) -> Image {
         for o in &desk.outputs {
             let Some(def) = p.output(&o.key) else { continue };
             if let Some(codes) = o.source.codes(p, &o.key) {
-                for (cn, code) in def.channels().iter().zip(codes) {
+                for (cn, code) in def.routing_cn.iter().zip(codes) {
                     img.put(Phase::Routing, reg.unit, reg.cs, *cn, vec![code]);
                 }
             }
@@ -302,7 +302,7 @@ pub fn build(p: &Profile, desk: &Desk) -> Image {
     if let (Some(a), Some(b)) = (p.reg_opt(&m.talkback), p.reg_opt(&m.dim)) {
         img.talk = Some((key(a), key(b)));
     }
-    let tb_code = mon.talkback_source.as_deref().and_then(|k| p.input(k)).and_then(|i| i.source_code.get()).unwrap_or(0xff);
+    let tb_code = mon.talkback_source.as_deref().and_then(|k| p.input(k)).map_or(0xff, |i| i.source_code);
     // The source in the phase before Talk: a Talk with no source yet would
     // open the gate of whatever source was last set.
     put_reg(&mut img, &m.talkback_src, vec![tb_code], Phase::Monitor);
@@ -335,7 +335,7 @@ pub fn build(p: &Profile, desk: &Desk) -> Image {
     for input in &f.inputs {
         let Some(cn) = input.input_fu_cn else { continue };
         let Some(st) = desk.inputs.iter().find(|i| i.key == input.key) else { continue };
-        if input.caps.polarity.get() == Some(true)
+        if input.caps.polarity
             && let Some(r) = p.reg_opt(&f.input_controls.polarity)
         {
             img.put(Phase::Inputs, r.unit, r.cs, cn, bool8(st.polarity));

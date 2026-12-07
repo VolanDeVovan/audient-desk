@@ -19,6 +19,11 @@ pub trait RawTransport: Send {
     fn control_out(&mut self, setup: Setup, data: &[u8]) -> Result<(), UsbError>;
 }
 
+/// A transport that is no card: a simulator declares itself with this,
+/// and only such a transport is given the gate that takes unverified
+/// codes ([`Link::simulated`]).
+pub trait Simulated: RawTransport {}
+
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum UsbError {
     #[error("timeout")]
@@ -41,12 +46,6 @@ pub enum LinkError {
     Usb(UsbError),
     #[error("short answer: {got} of {want} bytes")]
     Short { want: u16, got: usize },
-}
-
-impl LinkError {
-    pub fn is_disconnect(&self) -> bool {
-        matches!(self, LinkError::Usb(UsbError::Disconnected))
-    }
 }
 
 /// What the profile and firmware allow on this card at all.
@@ -93,23 +92,19 @@ const HISTORY: usize = 64;
 
 impl Link {
     /// A link to a real card: only codes verified on hardware are written.
-    pub fn new(raw: Box<dyn RawTransport>, profile: Arc<Profile>, policy: Policy) -> Result<Self, Refusal> {
+    pub fn new(raw: Box<dyn RawTransport>, profile: Arc<Profile>, policy: Policy) -> Self {
         Self::build(raw, profile, policy, WriteGate::VerifiedOnly)
     }
 
-    /// A link to the simulator, which takes every register of the profile.
-    /// The type keeps this gate away from real cards.
-    pub fn simulated(raw: crate::sim::SimTransport, profile: Arc<Profile>, policy: Policy) -> Result<Self, Refusal> {
+    /// A link to a simulator, which takes every register of the profile.
+    /// The bound keeps this gate away from real cards.
+    pub fn simulated(raw: impl Simulated + 'static, profile: Arc<Profile>, policy: Policy) -> Self {
         Self::build(Box::new(raw), profile, policy, WriteGate::Simulated)
     }
 
-    pub fn gate(&self) -> WriteGate {
-        self.gate
-    }
-
-    fn build(raw: Box<dyn RawTransport>, profile: Arc<Profile>, policy: Policy, gate: WriteGate) -> Result<Self, Refusal> {
-        let interface = profile.interface().ok_or(Refusal::NothingAllowed)?;
-        Ok(Self { raw, profile, policy, gate, interface, halted: None, halt_marker: None, history: VecDeque::new(), allow_once: None })
+    fn build(raw: Box<dyn RawTransport>, profile: Arc<Profile>, policy: Policy, gate: WriteGate) -> Self {
+        let interface = profile.interface();
+        Self { raw, profile, policy, gate, interface, halted: None, halt_marker: None, history: VecDeque::new(), allow_once: None }
     }
 
     /// Persist a hang across restarts of the process: while the marker
@@ -153,14 +148,14 @@ impl Link {
         }
         match self.policy {
             Policy::Nothing => return Err(Refusal::NothingAllowed),
-            Policy::MetersOnly if req.dir != Dir::GetMem => return Err(Refusal::MetersOnly),
+            Policy::MetersOnly if req.dir() != Dir::GetMem => return Err(Refusal::MetersOnly),
             _ => {}
         }
         if self.profile.safe.is_empty() {
             return Err(Refusal::NothingAllowed);
         }
         self.profile.safe.check(req)?;
-        if req.dir == Dir::Set && self.gate == WriteGate::VerifiedOnly && !self.profile.write_verified(req) {
+        if req.dir() == Dir::Set && self.gate == WriteGate::VerifiedOnly && !self.profile.write_verified(req) {
             // A `lab` confirmation lets one unverified write through, but
             // never one that changes the clock, the rate or the optical mode
             // (AGENTS.md rule 3).
@@ -179,18 +174,18 @@ impl Link {
         self.allow_once = None;
         checked.map_err(LinkError::Refused)?;
         let setup = req.setup(self.interface);
-        let result = match req.dir {
-            Dir::Set => self.raw.control_out(setup, &req.data).map(|()| Vec::new()),
+        let result = match req.dir() {
+            Dir::Set => self.raw.control_out(setup, req.data()).map(|()| Vec::new()),
             Dir::Get | Dir::GetMem => self.raw.control_in(setup),
         };
         self.record(req, &result);
         match result {
-            Ok(data) if req.dir != Dir::Set && data.len() != usize::from(req.len) => {
+            Ok(data) if req.dir() != Dir::Set && data.len() != usize::from(req.w_length()) => {
                 // A request from the list is answered in full. A short or
                 // empty data stage is how the zero-length hang looks from
                 // the host (protocol §3, mechanism 2).
-                self.halt(format!("short answer ({} of {} bytes) to {req}", data.len(), req.len));
-                Err(LinkError::Short { want: req.len, got: data.len() })
+                self.halt(format!("short answer ({} of {} bytes) to {req}", data.len(), req.w_length()));
+                Err(LinkError::Short { want: req.w_length(), got: data.len() })
             }
             Ok(data) => Ok(data),
             Err(UsbError::Disconnected) => Err(LinkError::Usb(UsbError::Disconnected)),

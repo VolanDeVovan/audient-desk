@@ -18,7 +18,7 @@ impl App {
             }
             DriverMsg::Restart => {
                 return Task::perform(
-                    async move { tokio::task::spawn_blocking(systemd::restart).await.unwrap_or_else(|e| Err(e.to_string())) },
+                    async move { tokio::task::spawn_blocking(crate::ipc::restart_driver).await.unwrap_or_else(|e| Err(e.to_string())) },
                     done,
                 )
                 .chain(fetch_unit());

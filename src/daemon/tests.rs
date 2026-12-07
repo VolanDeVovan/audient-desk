@@ -24,6 +24,8 @@ struct Rig {
     card: SimCard,
     handle: Option<Handle>,
     index: Option<String>,
+    /// The link has the gate of a real card.
+    verified_only: bool,
 }
 
 impl Rig {
@@ -37,8 +39,17 @@ impl Rig {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let index = index(&dir);
-        let mut r = Rig { dir, card, handle: None, index };
+        let mut r = Rig { dir, card, handle: None, index, verified_only: false };
         r.start();
+        r
+    }
+
+    /// A rig whose daemon is refused what a real card's link refuses: a
+    /// write of a code the profile does not mark verified.
+    fn verified_only(name: &str, card: SimCard) -> Rig {
+        let mut r = Rig::new(name, card);
+        r.verified_only = true;
+        r.restart();
         r
     }
 
@@ -49,7 +60,8 @@ impl Rig {
             neighbours: false,
             firmware_index: self.index.clone(),
         };
-        self.handle = Some(spawn(cfg, Box::new(SimBus::with(self.card.clone()))).unwrap());
+        let bus = if self.verified_only { SimBus::verified_only(self.card.clone()) } else { SimBus::with(self.card.clone()) };
+        self.handle = Some(spawn(cfg, Box::new(bus)).unwrap());
     }
 
     fn restart(&mut self) {
@@ -75,8 +87,7 @@ fn wait(mut f: impl FnMut() -> bool) {
     let start = Instant::now();
     while !f() {
         // Only a bound for a hang: a test that passes waits as long as it
-        // must. 5 s ran out in a Nix build beside a system build, where the
-        // slowest wait takes half of that on an idle machine.
+        // must, and a loaded machine makes the slowest wait several seconds.
         assert!(start.elapsed() < Duration::from_secs(30), "timed out");
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -884,7 +895,7 @@ fn ask(hub: &mut Hub, req: Req) -> Result<Reply, DaemonError> {
 
 fn panel_reread(cmds: &[Cmd]) -> Option<Vec<Flag>> {
     cmds.iter().find_map(|c| match c {
-        Cmd::ReadPanel { flags: Some(f), .. } => Some(f.clone()),
+        Cmd::ReadPanel { flags } => Some(flags.clone()),
         _ => None,
     })
 }
@@ -951,7 +962,7 @@ fn a_press_read_on_the_power_on_pattern_survives_the_rewrite() {
     b.report(Report::PowerLossRead { readings: vec![Reading::Cut(true), Reading::Dim(false)], flags: vec![CUT] });
     assert!(b.cut(), "the press is taken");
     assert!(
-        b.sent().iter().any(|c| matches!(c, Cmd::Write(w) if w.iter().any(|r| r.unit == 0x36 && r.cs == 4 && r.data == [1]))),
+        b.sent().iter().any(|c| matches!(c, Cmd::Write(w) if w.iter().any(|r| r.unit() == 0x36 && r.cs() == 4 && r.data() == [1]))),
         "and written after the rewrite"
     );
 }
@@ -962,7 +973,7 @@ fn mute_speakers_seen_on_behind_a_write_is_written_at_once() {
     b.drag();
     b.report(Report::Read { readings: vec![Reading::Cut(true)], flags: vec![CUT] });
     assert!(b.cut());
-    assert!(b.sent().iter().any(|c| matches!(c, Cmd::Write(w) if w.iter().any(|r| r.unit == 0x36 && r.cs == 4 && r.data == [1]))));
+    assert!(b.sent().iter().any(|c| matches!(c, Cmd::Write(w) if w.iter().any(|r| r.unit() == 0x36 && r.cs() == 4 && r.data() == [1]))));
 }
 
 #[test]
@@ -978,7 +989,7 @@ fn a_refused_write_does_not_answer_a_flag() {
         _ => None,
     });
     let talkback =
-        full.unwrap().into_iter().filter(|r| r.unit == 0x36 && r.cs == 7).map(|r| (r, crate::profile::Refusal::NotVerified)).collect();
+        full.unwrap().into_iter().filter(|r| r.unit() == 0x36 && r.cs() == 7).map(|r| (r, crate::profile::Refusal::NotVerified)).collect();
     b.wrote();
     b.report(Report::Wrote { sent: 1, refused: talkback });
     assert_eq!(panel_reread(&b.sent()), Some(vec![TALKBACK]));
@@ -1090,7 +1101,7 @@ fn a_knob_turn_down_behind_a_step_is_written_back() {
     b.report(Report::Read { readings: vec![Reading::MonitorLevel(-60.0)], flags: vec![LEVEL] });
     assert_eq!(b.hub.session.as_ref().unwrap().file.desk.monitor.level, -60.0);
     let wrote_back = b.sent().into_iter().any(
-        |c| matches!(c, Cmd::Write(w) if w.iter().any(|r| r.unit == 0x36 && r.cs == 0x12 && r.data == crate::protocol::db_bytes(-60.0))),
+        |c| matches!(c, Cmd::Write(w) if w.iter().any(|r| r.unit() == 0x36 && r.cs() == 0x12 && r.data() == crate::protocol::db_bytes(-60.0))),
     );
     assert!(wrote_back);
 }
@@ -1098,6 +1109,8 @@ fn a_knob_turn_down_behind_a_step_is_written_back() {
 /// Every function of spec §4 that writes the card, through the daemon to
 /// what the simulated card plays or holds. Each wait turns true only by the
 /// operation before it: a value it sets, not a state that was already there.
+/// The link has the gate of a real card, so a function whose code the
+/// profile does not mark verified would stop here, off the card.
 #[test]
 fn every_function_reaches_the_card() {
     use crate::desk::{FKey, Listen, Optical};
@@ -1113,7 +1126,7 @@ fn every_function_reaches_the_card() {
             }
         }
     }
-    let rig = Rig::new("every-function", SimCard::new());
+    let rig = Rig::verified_only("every-function", SimCard::new());
     let mut c = rig.client(Encoding::Binary);
     wait(|| status(&mut c).device.is_some());
     first_run(&mut c);
@@ -1201,7 +1214,7 @@ fn every_function_reaches_the_card() {
     ap(&mut c, Op::PhonesMute { on: false });
     wait(|| near(card.gain(4, mic1), -38.0));
 
-    // Speakers play: the mono sum on one side, both sides, the difference,
+    // Main mix check: the mono sum on one side, both sides, the difference,
     // from Computer 1 on the left (protocol §9).
     ap(&mut c, Op::Listen { mode: Listen::Right });
     wait(|| card.gain(0, comp1) == 0.0 && near(card.gain(1, comp1), -26.0));
@@ -1310,4 +1323,7 @@ fn every_function_reaches_the_card() {
     card.select_knob(crate::sim::KnobRole::Monitor);
     card.turn_knob(-5.0);
     wait(|| (dev(&mut c).desk.monitor.level + 23.0).abs() < 0.2);
+
+    // Nothing of all this was held back for a code that is not verified.
+    assert_eq!(dev(&mut c).unverified_skipped, 0);
 }

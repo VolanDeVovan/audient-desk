@@ -59,12 +59,7 @@ pub struct InputState {
     /// One per mix, in bus order.
     pub sends: Vec<Send>,
     /// Shown in the window; the first run hides what is not connected.
-    #[serde(default = "shown")]
     pub visible: bool,
-}
-
-fn shown() -> bool {
-    true
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -86,35 +81,13 @@ pub struct MixState {
 
 /// What a physical output plays.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case", from = "OutSourceFile")]
+#[serde(rename_all = "snake_case")]
 pub enum OutSource {
     Mix(String),
     /// A computer pair straight to the output, without a mix.
     Direct(String),
     /// Each side its own source, left then right (spec §8.2).
     Sides(Side, Side),
-}
-
-/// What state files and presets hold, including `split`, the one form of
-/// two sides the earlier builds wrote: a cue mix summed to mono on each.
-#[derive(Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum OutSourceFile {
-    Mix(String),
-    Direct(String),
-    Sides(Side, Side),
-    Split(String, String),
-}
-
-impl From<OutSourceFile> for OutSource {
-    fn from(f: OutSourceFile) -> Self {
-        match f {
-            OutSourceFile::Mix(m) => OutSource::Mix(m),
-            OutSourceFile::Direct(p) => OutSource::Direct(p),
-            OutSourceFile::Sides(l, r) => OutSource::Sides(l, r),
-            OutSourceFile::Split(l, r) => OutSource::Sides(Side::Mono(l), Side::Mono(r)),
-        }
-    }
 }
 
 /// The source of one side of an output.
@@ -133,7 +106,7 @@ impl OutSource {
     /// The routing codes that make `output` play this, one for each of its
     /// channels; `None` when the model has no code for it.
     pub fn codes(&self, p: &Profile, output: &str) -> Option<Vec<u8>> {
-        let n = p.output(output)?.channels().len();
+        let n = p.output(output)?.routing_cn.len();
         let pair = |c: [u8; 2]| -> Vec<u8> { (0..n).map(|i| c[i % 2]).collect() };
         match self {
             OutSource::Mix(m) => Some(pair(p.mix_out_codes(output, m)?)),
@@ -186,7 +159,7 @@ pub struct OutputState {
     pub visible: bool,
 }
 
-/// Speakers play (spec §8.3): what the monitor section does to Main mix,
+/// Main mix check (spec §8.3): what the monitor section does to Main mix,
 /// or to the soloed cue, on the speakers and the headphone feed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -292,7 +265,6 @@ pub struct MonitorState {
     pub talkback_source: Option<String>,
     /// The cue mix the speakers and the headphones play in place of Main
     /// mix (spec §8.2).
-    #[serde(default)]
     pub solo: Option<String>,
     /// Which volume the panel knob changed last.
     pub knob_last: Option<Knob>,
@@ -331,13 +303,9 @@ pub enum FKey {
     #[default]
     Scroll,
     Mono,
-    // The aliases are the names earlier builds saved.
-    #[serde(alias = "mono_polarity")]
     Difference,
-    #[serde(alias = "dim")]
     Quieter,
     Talkback,
-    #[serde(alias = "alt")]
     SecondSpeakers,
 }
 
@@ -396,12 +364,6 @@ pub enum Clock {
 }
 
 impl Clock {
-    pub fn key(self) -> &'static str {
-        match self {
-            Clock::Internal => "internal",
-            Clock::Optical => "optical1",
-        }
-    }
     pub fn label(self) -> &'static str {
         match self {
             Clock::Internal => "Internal",
@@ -422,7 +384,6 @@ pub struct Desk {
     pub monitor: MonitorState,
     pub fkeys: Vec<FKey>,
     pub optical: Optical,
-    #[serde(default)]
     pub clock: Clock,
 }
 
@@ -603,12 +564,6 @@ impl Desk {
         self.mixes.iter().find(|m| m.key == key).map(|m| m.name.clone()).unwrap_or_else(|| key.to_string())
     }
 
-    /// Outputs that play this mix as a whole.
-    pub fn outputs_playing(&self, mix: &str) -> Vec<&OutputState> {
-        self.outputs.iter().filter(|o| matches!(&o.source, OutSource::Mix(m) if m == mix)).collect()
-    }
-
-    /// Line outputs on anything but Main bypass the monitor knob (spec §6.2).
     /// The level an output plays at now, as far as the host can tell: the
     /// knob for a mix through the knob, the mix's master past it, full
     /// scale for a computer pair past it.
@@ -700,6 +655,7 @@ impl Desk {
         }
     }
 
+    /// Line outputs on anything but Main bypass the monitor knob (spec §6.2).
     pub fn bypasses_knob(p: &Profile, output: &str, source: &OutSource) -> bool {
         let Some(o) = p.output(output) else { return false };
         if o.kind != OutKind::Line {

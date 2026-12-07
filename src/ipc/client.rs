@@ -32,7 +32,6 @@ pub struct Client {
     stream: UnixStream,
     enc: Encoding,
     next_id: u64,
-    pub daemon_version: String,
     /// Events that arrived while waiting for a reply.
     pending: std::collections::VecDeque<Event>,
 }
@@ -54,7 +53,7 @@ impl Client {
                 ClientError::Refused(why)
             });
         }
-        Ok(Client { stream, enc, next_id: 1, daemon_version: w.version, pending: Default::default() })
+        Ok(Client { stream, enc, next_id: 1, pending: Default::default() })
     }
 
     pub fn request(&mut self, req: Req) -> Result<Reply, ClientError> {
@@ -89,10 +88,6 @@ impl Client {
                 return Ok(e);
             }
         }
-    }
-
-    pub fn try_clone_stream(&self) -> std::io::Result<UnixStream> {
-        self.stream.try_clone()
     }
 
     fn read(&mut self) -> Result<ServerMsg, ClientError> {
@@ -137,4 +132,43 @@ pub fn connect(enc: Encoding) -> Result<Client, ClientError> {
             other => return other,
         }
     }
+}
+
+/// Start or restart the driver: through systemd when the unit is installed
+/// (running or stopped: a client never starts a driver beside the unit),
+/// otherwise it is told to quit and started again by connecting. The unit
+/// is read again here: the window's copy is only fetched on the Device
+/// page.
+pub fn restart_driver() -> Result<(), String> {
+    if crate::systemd::unit().installed {
+        return crate::systemd::restart_unit();
+    }
+    match connect(Encoding::Binary) {
+        Ok(mut c) => {
+            c.request(Req::Quit).map_err(|e| e.to_string())?;
+        }
+        // An older driver refuses this client's protocol, Quit included.
+        Err(ClientError::DaemonOlder { .. }) => terminate_peer()?,
+        Err(e) => return Err(e.to_string()),
+    }
+    let start = Instant::now();
+    loop {
+        std::thread::sleep(Duration::from_millis(200));
+        match connect(Encoding::Binary) {
+            Ok(_) => return Ok(()),
+            Err(ClientError::DaemonOlder { .. }) if start.elapsed() < Duration::from_secs(10) => continue,
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+}
+
+/// SIGTERM to the process behind the driver's socket, if it is this program.
+fn terminate_peer() -> Result<(), String> {
+    let s = UnixStream::connect(crate::runtime::socket_path()).map_err(|e| e.to_string())?;
+    let cred = rustix::net::sockopt::socket_peercred(&s).map_err(|e| e.to_string())?;
+    let exe = std::fs::read_link(format!("/proc/{}/exe", cred.pid.as_raw_nonzero())).map_err(|e| e.to_string())?;
+    if !exe.file_name().is_some_and(|n| n.to_string_lossy().starts_with("audient-desk")) {
+        return Err(format!("the driver's socket belongs to {}", exe.display()));
+    }
+    rustix::process::kill_process(cred.pid, rustix::process::Signal::TERM).map_err(|e| e.to_string())
 }

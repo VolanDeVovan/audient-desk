@@ -37,7 +37,7 @@ pub struct Config {
 impl Config {
     /// The driver's own socket and firmware index, with this store.
     pub fn new(store: Store, neighbours: bool) -> Config {
-        Config { socket: crate::runtime::socket_path(), store, neighbours, firmware_index: firmware::index_source() }
+        Config { socket: crate::runtime::socket_path(), store, neighbours, firmware_index: Some(firmware::index_source()) }
     }
 }
 

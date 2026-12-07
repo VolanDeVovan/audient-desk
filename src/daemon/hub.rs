@@ -35,7 +35,7 @@ pub(super) enum Msg {
     Report(String, Report),
     Outside(String, String),
     Graph(pipewire::Graph),
-    Index(String, Result<Vec<crate::firmware::index::Release>, String>),
+    Index(String, Result<Vec<crate::firmware::index::Release>, crate::firmware::index::IndexError>),
     Firmware(firmware::Progress),
     /// The image an update waited for, downloaded and checked.
     Image(Result<crate::firmware::container::Firmware, String>),
@@ -277,7 +277,7 @@ impl Hub {
             }
             if let Some(s) = self.session.as_mut() {
                 // A writer that starts later, or a VM that takes the card,
-                // must stop us too (§6.2); /proc is scanned every few seconds.
+                // must stop us too (spec §6.2); /proc is scanned every few seconds.
                 if !check_neighbours || s.last_neighbours.elapsed() < NEIGHBOURS_CHECK {
                     continue;
                 }

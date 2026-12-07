@@ -3,7 +3,7 @@
 /// The first 16 bytes of an `.img` file.
 pub const SIGNATURE: &[u8; 16] = b"AUDIENT_FIRMWARE";
 
-/// Largest update image the firmware writes (protocol §16).
+/// Largest update image the firmware writes (protocol §14).
 pub const MAX_IMAGE: usize = 0x20000;
 
 /// A firmware file checked and unpacked.
@@ -45,7 +45,7 @@ pub fn image_tag_ok(payload: &[u8]) -> bool {
 /// The image's own length from its `libflash` header (the word at +16,
 /// nibbles swapped back). The payload may be longer: the vendor's files pad
 /// it with zeros (0x13ab8 of 0x13b00 in 1.1.2), and the firmware's UPLOAD
-/// reads back only the image this word gives (protocol §16).
+/// reads back only the image this word gives (protocol §14).
 pub fn image_size(payload: &[u8]) -> Option<usize> {
     let swap = |b: u8| b.rotate_left(4);
     let w = payload.get(16..20)?;
@@ -94,7 +94,7 @@ pub fn parse(file: &[u8]) -> Result<Firmware, ContainerError> {
 
 impl Firmware {
     /// The firmware writes an image of any model (the tag is the same for
-    /// every XMOS part): the container is the only check (protocol §16).
+    /// every XMOS part): the container is the only check (protocol §14).
     pub fn check_device(&self, vendor: u16, product: u16) -> Result<(), ContainerError> {
         match self.usb {
             Some((v, p)) if (v, p) != (vendor, product) => Err(ContainerError::OtherDevice { vendor: v, product: p }),
@@ -136,14 +136,12 @@ mod tests {
         assert!(matches!(parse(&long), Err(ContainerError::ImageSize(_))));
     }
 
-    /// The vendor's own file, from the folder `AUDIENT_DESK_VENDOR_FILES`
-    /// names (it is never committed).
+    /// The vendor's own file.
     #[test]
+    #[ignore = "needs the vendor's firmware file, in the folder AUDIENT_DESK_VENDOR_FILES names"]
     fn the_vendor_file_parses() {
-        let Ok(dir) = std::env::var("AUDIENT_DESK_VENDOR_FILES") else { return };
-        let path = std::path::Path::new(&dir).join("id14mk2_UPGRADE_firmware_v1_1_2.img");
-        let Ok(file) = std::fs::read(path) else { return };
-        let fw = parse(&file).unwrap();
+        let path = std::path::Path::new(&std::env::var("AUDIENT_DESK_VENDOR_FILES").unwrap()).join("id14mk2_UPGRADE_firmware_v1_1_2.img");
+        let fw = parse(&std::fs::read(path).unwrap()).unwrap();
         assert_eq!((fw.usb, fw.version.as_deref(), fw.payload.len()), (Some((0x2708, 0x0008)), Some("1.1.2"), 0x13b00));
         assert_eq!(image_size(&fw.payload), Some(0x13ab8));
     }

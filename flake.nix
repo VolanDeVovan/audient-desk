@@ -1,10 +1,11 @@
 {
   # Optional: plain `cargo build` works without Nix on any distro that has
-  # libusb, Wayland/X11 and Vulkan or GL libraries installed. The flake gives
+  # the ALSA and PipeWire development files and, to run the window, the
+  # Wayland/X11 and Vulkan or GL libraries installed. The flake gives
   # a dev shell with those libraries for NixOS (where nothing sits in /usr/lib
   # for winit and wgpu to dlopen) and `nix build`, a package with them on its
   # rpath. Rust comes from rust-toolchain.toml in both.
-  description = "audient-desk — mixer and monitor control for Audient iD interfaces";
+  description = "Driver daemon and mixer for Audient iD USB audio interfaces";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
@@ -59,9 +60,9 @@
             ./Cargo.toml
             ./Cargo.lock
             ./src
-            # Built in: the udev rule (`udev install`) and the descriptors
-            # the simulator answers with.
+            # Built in: the udev rule (`udev install`) and the fonts.
             ./assets
+            # The package's check phase runs the tests.
             ./tests/fixtures
           ];
         };
@@ -88,7 +89,8 @@
           // {
             cargoArtifacts = craneLib.buildDepsOnly commonArgs;
             # The unit, the udev rule, the desktop file, the icons (the tray's
-            # four states among them), the WirePlumber rule and the DMS bar
+            # four states among them; the normal one is the symbolic icon
+            # too), the WirePlumber rule and the DMS bar
             # plugin (spec §10). The PipeWire node config is the daemon's.
             postInstall = ''
               a=${./assets}
@@ -97,7 +99,7 @@
               install -Dm644 $a/udev/70-audient-desk.rules $out/lib/udev/rules.d/70-audient-desk.rules
               install -Dm644 $a/audient-desk.desktop $out/share/applications/audient-desk.desktop
               install -Dm644 $a/audient-desk.svg $out/share/icons/hicolor/scalable/apps/audient-desk.svg
-              install -Dm644 $a/audient-desk-symbolic.svg $out/share/icons/hicolor/symbolic/apps/audient-desk-symbolic.svg
+              install -Dm644 $a/tray-normal.svg $out/share/icons/hicolor/symbolic/apps/audient-desk-symbolic.svg
               for s in normal dim cut disconnected; do
                 install -Dm644 $a/tray-$s.svg $out/share/icons/hicolor/scalable/status/audient-desk-tray-$s.svg
               done
@@ -110,7 +112,7 @@
               patchelf --add-rpath ${lib.makeLibraryPath runtimeLibs} $out/bin/audient-desk
             '';
             meta = {
-              description = "Mixer and monitor control for Audient iD interfaces";
+              description = "Driver daemon and mixer for Audient iD USB audio interfaces";
               license = lib.licenses.mit;
               mainProgram = "audient-desk";
               platforms = lib.platforms.linux;
@@ -124,6 +126,8 @@
           inherit audient-desk;
         };
 
+        # The package builds and its tests pass. Formatting and clippy are
+        # `just check`, which a commit must pass.
         checks.package = audient-desk;
 
         devShells.default = pkgs.mkShell {
@@ -217,24 +221,12 @@
           };
           config = lib.mkIf cfg.enable {
             home.packages = [ cfg.package ];
-            systemd.user.services.audient-desk = {
-              Unit = {
-                Description = "audient-desk driver for Audient iD interfaces";
-                PartOf = [ "graphical-session.target" ];
-                After = [ "graphical-session.target" "pipewire.service" "wireplumber.service" ];
-              };
-              Service = {
-                ExecStart = "${cfg.package}/bin/audient-desk daemon";
-                Restart = "on-failure";
-                RestartSec = 2;
-                # The mixer window opened from the tray is a child of the
-                # driver: a restart of the driver must not close it.
-                KillMode = "process";
-                # A stop waits for a firmware update in progress.
-                TimeoutStopSec = "5min";
-              };
-              Install.WantedBy = [ "graphical-session.target" ];
-            };
+            # The package's own unit, wanted by the graphical session: the
+            # unit is defined once, in assets/systemd.
+            xdg.configFile."systemd/user/audient-desk.service".source =
+              "${cfg.package}/lib/systemd/user/audient-desk.service";
+            xdg.configFile."systemd/user/graphical-session.target.wants/audient-desk.service".source =
+              "${cfg.package}/lib/systemd/user/audient-desk.service";
             xdg.configFile."wireplumber/wireplumber.conf.d/50-audient-desk.conf".source =
               "${cfg.package}/share/wireplumber/wireplumber.conf.d/50-audient-desk.conf";
             xdg.configFile."DankMaterialShell/plugins/audient-desk" = lib.mkIf cfg.dms {

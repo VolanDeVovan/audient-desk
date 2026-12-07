@@ -79,7 +79,7 @@ pub fn check(profile: &Profile, descriptors: &[u8]) -> Vec<String> {
     let units = units(descriptors);
     let mut problems = Vec::new();
     for (role, e) in &profile.file.entities {
-        let Some(id) = e.id.get() else { continue };
+        let id = e.id;
         let Some(u) = units.get(&id) else {
             problems.push(format!("{role}: unit {id} is not in the descriptor"));
             continue;

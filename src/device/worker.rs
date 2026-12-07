@@ -1,34 +1,44 @@
 //! The device worker. It runs on its own thread with the card's [`Link`]
 //! and is the only reader of the event flags.
+//!
+//! A write of ours raises the same flags as a press on the unit (protocol
+//! §11), so the worker keeps account of them. Each write notes the flags it
+//! may raise; a poll inside or right after the batch takes those as ours and
+//! every other as the panel's. After the last write it waits one apply tick
+//! (`SETTLE`), polls once more and forgets what is left: a write of the
+//! value the card held raised nothing. A press that fell on a register of
+//! the batch is folded into our flag, so the registers that read truthfully
+//! are read again and compared with what the batch left there.
 
 use std::collections::HashMap;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
+use super::family::{EVENTS_PER_TICK, Event, Key, key_of, power_on_pattern, power_on_routing};
 use super::reads::*;
 use super::*;
-use crate::profile::{Profile, Refusal};
+use crate::profile::Refusal;
 use crate::protocol::Request;
 use crate::transport::{Link, LinkError, Policy};
 
 pub struct Worker {
-    link: Link,
+    pub(super) link: Link,
     cmds: Receiver<Cmd>,
     reports: Box<dyn FnMut(Report) + Send>,
     watching: bool,
     /// The flags the batch being written may raise: unit, CS, index.
-    own: Vec<Flag>,
+    pub(super) own: Vec<Flag>,
     /// The flags a poll took as ours; a press folded into one shows only in
     /// what the register reads afterwards.
-    own_hit: Vec<Flag>,
+    pub(super) own_hit: Vec<Flag>,
     /// The flags the last poll took for the panel's.
-    polled: Vec<Flag>,
+    pub(super) polled: Vec<Flag>,
     /// Something of ours is on the card: a power loss would undo it.
-    wrote: bool,
+    pub(super) wrote: bool,
     /// What each register last held as far as the worker knows (written or
     /// read): a write of the same value raises no flag (protocol §11), so
     /// it must not wait for one to absorb.
-    last: HashMap<(u8, u8, u8), Vec<u8>>,
+    pub(super) last: HashMap<Key, Vec<u8>>,
 }
 
 impl Worker {
@@ -55,7 +65,7 @@ impl Worker {
         (tx, h)
     }
 
-    fn report(&mut self, r: Report) {
+    pub(super) fn report(&mut self, r: Report) {
         // A power loss put the firmware's defaults in every register.
         if matches!(r, Report::PowerLoss(true) | Report::PowerLossRead { .. }) {
             self.last.clear();
@@ -64,7 +74,7 @@ impl Worker {
     }
 
     /// Returns false when the worker must stop.
-    fn fail(&mut self, e: LinkError) -> bool {
+    pub(super) fn fail(&mut self, e: LinkError) -> bool {
         match e {
             LinkError::Usb(crate::transport::UsbError::Disconnected) => {
                 self.report(Report::Disconnected);
@@ -136,13 +146,7 @@ impl Worker {
                         false
                     };
                     let p = self.link.profile().clone();
-                    let (reads, flags): (Vec<Read>, Vec<Flag>) = match flags {
-                        Some(flags) => (flags.iter().flat_map(|f| reread_for(&p, *f)).collect(), flags),
-                        None => (
-                            monitor_reads(&p, true).into_iter().filter(|r| !monitor_reads(&p, false).iter().any(|t| t.0 == r.0)).collect(),
-                            Vec::new(),
-                        ),
-                    };
+                    let reads: Vec<Read> = flags.iter().flat_map(|f| reread_for(&p, *f)).collect();
                     let ok = if lost {
                         self.read_all_as(reads, move |readings| Report::PowerLossRead { readings, flags })
                     } else {
@@ -170,7 +174,7 @@ impl Worker {
                             continue;
                         }
                     };
-                    let reads = monitor_reads(self.link.profile(), true);
+                    let reads = monitor_reads(self.link.profile());
                     // Always answered: the hub holds the full write for it.
                     if reads.iter().all(|(r, _)| self.link.check(r).is_err()) {
                         self.report(Report::Handover { readings: Vec::new(), power_on });
@@ -206,7 +210,7 @@ impl Worker {
                         }
                     }
                 }
-                let reads = monitor_reads(self.link.profile(), false);
+                let reads = monitor_reads(self.link.profile());
                 if !self.read_all(reads) {
                     return;
                 }
@@ -218,198 +222,6 @@ impl Worker {
                 }
             }
         }
-    }
-
-    /// Write a batch in order. The card applies a write, and raises its
-    /// flag, at its next 40 ms tick: the batch's flags are taken once that
-    /// has passed after the last write. A press of a button the batch wrote
-    /// folds into the same flag; it shows in what the button reads then.
-    fn write(&mut self, reqs: Vec<Request>) -> bool {
-        // A panel press not yet polled would be written over and its flag
-        // then taken for ours: report it first, and the hub keeps it.
-        if !self.poll_events() {
-            return false;
-        }
-        let p = self.link.profile().clone();
-        let mut sent = 0;
-        let mut refused = Vec::new();
-        // A full write mutes the speakers first and sets Mute speakers back
-        // last (spec §6.2). A press in between means the user wants them
-        // muted: quieter wins, and the restore writes on.
-        let cut = p.reg_opt(&p.file.monitor.cut).map(|r| (r.unit, r.cs, r.cn));
-        let is_cut = |r: &Request| Some((r.unit, r.cs, r.cn)) == cut;
-        let restore_at = reqs.first().filter(|r| is_cut(r) && r.data == [1]).and_then(|_| reqs.iter().rposition(is_cut)).filter(|&i| i > 0);
-        let mut lead_in: Option<Instant> = None;
-        let mut forced = false;
-        // Polarity off puts back the mono it saved and Talk off the Quieter,
-        // when their tick applies them; one tick applies its parameters in
-        // number order, mono and Quieter first (protocol §9, §15). A write
-        // of mono or Quieter after one of polarity or Talk waits a tick.
-        let m = &p.file.monitor;
-        let key = |def: &Option<crate::profile::RegDef>| p.reg_opt(def).map(|d| (d.unit, d.cs, d.cn));
-        // The optical mode waits a tick after the selector went to
-        // Internal: the receiver must not reset under a selected Optical
-        // (protocol §6), whatever order one tick applies them in.
-        let sel = p.file.clock.as_ref().and_then(|c| p.reg(&c.selector)).map(|r| (r.unit, r.cs, r.cn));
-        let optical = p.file.optical.as_ref().and_then(|o| p.reg(&o.reg)).map(|r| (r.unit, r.cs, r.cn));
-        let after = [(key(&m.polarity), key(&m.mono)), (key(&m.talkback), key(&m.dim)), (sel, optical)];
-        let mut wait_for: HashMap<(u8, u8, u8), Instant> = HashMap::new();
-        let mut last_send: Option<Instant> = None;
-        for (i, mut r) in reqs.into_iter().enumerate() {
-            if let Err(why) = self.link.check(&r) {
-                refused.push((r, why));
-                continue;
-            }
-            if Some(i) == restore_at
-                && let Some(t) = lead_in
-            {
-                // Our mute is applied and its flag raised by now. A flag of
-                // it after that, or a read of off, is a press.
-                std::thread::sleep(SETTLE.saturating_sub(t.elapsed()));
-                if !self.poll_events() {
-                    return false;
-                }
-                let flagged = self.polled.iter().any(|f| cut.is_some_and(|c| (f.unit, f.cs) == (c.0, c.1)));
-                let off = match self.link.send(&Request::get(r.unit, r.cs, r.cn, 1)) {
-                    Ok(d) => d.first() == Some(&0),
-                    Err(e) => return self.fail(e),
-                };
-                if flagged || off {
-                    r.data = vec![1];
-                    forced = true;
-                }
-            }
-            // After power-on storage holds source 0 and tile 1 none, and a
-            // write of the stored value is skipped (protocol §9): Computer 1
-            // as the source goes through none a tick earlier.
-            if self.is_talkback_source(&p, &r) && r.data == [0] {
-                let none = Request { data: vec![0xff], ..r.clone() };
-                if let Err(e) = self.send_own(&p, &none) {
-                    self.report(Report::Wrote { sent, refused });
-                    return self.fail(e);
-                }
-                std::thread::sleep(SETTLE);
-            }
-            let k = (r.unit, r.cs, r.cn);
-            if let Some(t) = wait_for.get(&k) {
-                std::thread::sleep(SETTLE.saturating_sub(t.elapsed()));
-            }
-            if let Err(e) = self.send_own(&p, &r) {
-                self.report(Report::Wrote { sent, refused });
-                return self.fail(e);
-            }
-            for (cause, effect) in after {
-                if cause == Some(k)
-                    && let Some(e) = effect
-                {
-                    wait_for.insert(e, Instant::now());
-                }
-            }
-            sent += 1;
-            last_send = Some(Instant::now());
-            if i == 0 && restore_at.is_some() {
-                lead_in = last_send;
-            }
-        }
-        if !refused.is_empty() {
-            tracing::debug!("skipped {} unverified writes", refused.len());
-        }
-        self.report(Report::Wrote { sent, refused });
-        if self.own.is_empty() {
-            return true;
-        }
-        if let Some(t) = last_send {
-            std::thread::sleep(SETTLE.saturating_sub(t.elapsed()));
-        }
-        self.own_hit.clear();
-        if !self.poll_events() {
-            return false;
-        }
-        // Every flag of the batch is in: an entry left is a write of the
-        // value the card held, which raised none.
-        self.own.clear();
-        let hit = std::mem::take(&mut self.own_hit);
-        if forced && !self.polled.iter().any(|f| cut.is_some_and(|c| (f.unit, f.cs) == (c.0, c.1))) {
-            // The card holds the mute the restore kept on.
-            self.report(Report::Read { readings: vec![Reading::Cut(true)], flags: vec![] });
-        }
-        self.check_own(&p, hit)
-    }
-
-    fn is_talkback_source(&self, p: &Profile, r: &Request) -> bool {
-        p.reg_opt(&p.file.monitor.talkback_src).is_some_and(|d| (d.unit, d.cs, d.cn) == (r.unit, r.cs, r.cn))
-    }
-
-    /// Send one write and note the flags it may raise.
-    fn send_own(&mut self, p: &Profile, r: &Request) -> Result<(), LinkError> {
-        self.link.send(r)?;
-        self.wrote = true;
-        self.last.insert((r.unit, r.cs, r.cn), r.data.clone());
-        let monitor = p.unit("monitor");
-        let m = &p.file.monitor;
-        let is = |def: &Option<crate::profile::RegDef>| p.reg_opt(def).is_some_and(|d| (d.unit, d.cs, d.cn) == (r.unit, r.cs, r.cn));
-        // Mono mode and cue solo go to tile 1 directly: no flag (§11).
-        let direct = is(&m.mono_mode) || is(&m.cue_solo);
-        let flagging = [p.unit("output_fu"), monitor, p.file.clock.as_ref().and_then(|c| p.unit(&c.selector.unit))].contains(&Some(r.unit))
-            || p.file.optical.as_ref().and_then(|o| p.unit(&o.reg.unit)).is_some_and(|u| u == r.unit);
-        if !flagging || direct {
-            return Ok(());
-        }
-        let index = flag_index(p, r.unit, r.cn);
-        self.own.push(Flag { unit: r.unit, cs: r.cs, index });
-        if p.unit("output_fu") == Some(r.unit) {
-            // The pair link repeats the write on the other side (§9).
-            self.own.push(Flag { unit: r.unit, cs: r.cs, index: index ^ 1 });
-        }
-        // Talk sets Quieter, polarity sets mono, and tile 0 copies them back
-        // to storage with their flags (protocol §9).
-        for (cause, effect) in [(&m.talkback, &m.dim), (&m.polarity, &m.mono)] {
-            if is(cause)
-                && let Some(e) = p.reg_opt(effect)
-            {
-                self.own.push(Flag { unit: e.unit, cs: e.cs, index: 0 });
-            }
-        }
-        Ok(())
-    }
-
-    /// Read the registers whose flags were taken as ours, where the read is
-    /// the truth: one that reads otherwise than the batch left it was
-    /// pressed on the unit in the meantime.
-    fn check_own(&mut self, p: &Profile, hit: Vec<Flag>) -> bool {
-        let truth = monitor_reads(p, false);
-        for flag in hit {
-            for (r, decode) in truth.iter().filter(|(r, _)| r.unit == flag.unit && r.cs == flag.cs) {
-                let want = self.expected(p, r);
-                let d = match self.link.send(r) {
-                    Ok(d) => d,
-                    Err(e) => return self.fail(e),
-                };
-                self.last.insert((r.unit, r.cs, r.cn), d.clone());
-                if want.is_none_or(|w| w == d) {
-                    continue;
-                }
-                self.report(Report::Read { readings: vec![decode(&d)], flags: vec![flag] });
-                self.report(Report::Panel(flag));
-                self.polled.push(flag);
-            }
-        }
-        true
-    }
-
-    /// What a register should read after our writes: what we wrote, with
-    /// Quieter on while Talk is and mono on while polarity is.
-    fn expected(&self, p: &Profile, r: &Request) -> Option<Vec<u8>> {
-        let m = &p.file.monitor;
-        let last = |def: &Option<crate::profile::RegDef>| p.reg_opt(def).and_then(|d| self.last.get(&(d.unit, d.cs, d.cn)));
-        let is = |def: &Option<crate::profile::RegDef>| p.reg_opt(def).is_some_and(|d| (d.unit, d.cs, d.cn) == (r.unit, r.cs, r.cn));
-        let want = self.last.get(&(r.unit, r.cs, r.cn))?.clone();
-        for (effect, cause) in [(&m.dim, &m.talkback), (&m.mono, &m.polarity)] {
-            if is(effect) && last(cause).is_some_and(|v| v.first().is_some_and(|b| *b != 0)) {
-                return Some(vec![1]);
-            }
-        }
-        Some(want)
     }
 
     fn is_own(&mut self, f: Flag) -> bool {
@@ -425,7 +237,9 @@ impl Worker {
         own
     }
 
-    fn poll_events(&mut self) -> bool {
+    /// Take every flag that waits. One of a write of ours is absorbed; any
+    /// other is the panel's: its registers are read and it is reported.
+    pub(super) fn poll_events(&mut self) -> bool {
         let p = self.link.profile().clone();
         let Some(ev) = &p.file.events else { return true };
         let Some(unit) = p.unit(&ev.unit) else { return true };
@@ -437,17 +251,16 @@ impl Worker {
                 Ok(d) => d,
                 Err(e) => return self.fail(e),
             };
-            if d[3] == 0xff {
-                // The function key's own state reads ff 00 00 ff, and flags
-                // can still be behind it (protocol §11); a second reply of
-                // this kind is the end.
-                if d[0] == 0xff && !key_state {
+            let flag = match Event::decode(&d) {
+                Event::Flag(f) => f,
+                // Flags can still be behind the key's state; a second
+                // answer of this kind is the end.
+                Event::KeyState if !key_state => {
                     key_state = true;
                     continue;
                 }
-                break;
-            }
-            let flag = Flag { unit: d[3], cs: d[0], index: d[1] };
+                Event::KeyState | Event::Empty => break,
+            };
             // Our own write raised it: we know the value, and a read-back of
             // a register that does not report the truth would undo it.
             if self.is_own(flag) {
@@ -456,7 +269,7 @@ impl Worker {
             // The panel changed it: what we last wrote there is no longer
             // what it holds, until it is read.
             self.last.retain(|(u, c, _), _| !(*u == flag.unit && *c == flag.cs));
-            // A flag carries no value: re-read what it names (§6.3).
+            // A flag carries no value: re-read what it names (spec §6.3).
             let reads = reread_for(&p, flag);
             if !self.read_for(reads, vec![flag]) {
                 return false;
@@ -482,20 +295,10 @@ impl Worker {
                 continue;
             }
             match self.link.send(&r) {
-                Ok(d) => out.push(
-                    match f({
-                        self.last.insert((r.unit, r.cs, r.cn), d.clone());
-                        &d
-                    }) {
-                        // The decoders are plain fns; the channel comes from the request.
-                        Reading::BusMaster { db, .. } => Reading::BusMaster { cn: r.cn, db },
-                        Reading::InputBoost { on, .. } => Reading::InputBoost { cn: r.cn, on },
-                        Reading::InputPolarity { on, .. } => Reading::InputPolarity { cn: r.cn, on },
-                        Reading::SourceRate { hz, .. } => Reading::SourceRate { unit: r.unit, hz },
-                        Reading::SourceValid { ok, .. } => Reading::SourceValid { unit: r.unit, ok },
-                        x => x,
-                    },
-                ),
+                Ok(d) => {
+                    out.push(f(&r, &d));
+                    self.last.insert(key_of(&r), d);
+                }
                 Err(e) => return self.fail(e),
             }
         }
@@ -531,7 +334,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     fn link(card: &SimCard) -> Link {
-        Link::simulated(card.transport(), by_model("id14mk2").unwrap(), Policy::Full).unwrap()
+        Link::simulated(card.transport(), by_model("id14mk2").unwrap(), Policy::Full)
     }
 
     fn collect() -> (Arc<Mutex<Vec<Report>>>, impl FnMut(Report) + Send + 'static) {
@@ -648,7 +451,7 @@ mod tests {
     }
 
     fn worker_on_set(card: &SimCard, n: usize, f: impl FnMut() + Send + 'static) -> (Worker, Arc<Mutex<Vec<Report>>>) {
-        let link = Link::new(Box::new(OnSet(card.transport(), n, Box::new(f))), by_model("id14mk2").unwrap(), Policy::Full).unwrap();
+        let link = Link::new(Box::new(OnSet(card.transport(), n, Box::new(f))), by_model("id14mk2").unwrap(), Policy::Full);
         let (reports, sink) = collect();
         let (_tx, rx) = std::sync::mpsc::channel();
         (Worker::new(link, rx, sink), reports)
@@ -740,7 +543,7 @@ mod tests {
             d.monitor.dim = dim;
             d.monitor.phones_mute = phones_mute;
             let reqs = crate::desk::image::build(&p, &d).full();
-            assert_eq!((reqs[0].unit, reqs[0].cs, reqs[0].data.clone()), (0x36, 4, vec![1]));
+            assert_eq!((reqs[0].unit(), reqs[0].cs(), reqs[0].data()), (0x36, 4, &[1][..]));
             for at in [2, 20, 120] {
                 let card = SimCard::new();
                 let c = card.clone();
@@ -821,7 +624,7 @@ mod tests {
     #[test]
     fn unverified_writes_are_skipped_not_fatal() {
         let card = SimCard::new();
-        let l = Link::new(Box::new(card.transport()), by_model("id14mk2").unwrap(), Policy::Full).unwrap();
+        let l = Link::new(Box::new(card.transport()), by_model("id14mk2").unwrap(), Policy::Full);
         let (reports, sink) = collect();
         let (_tx, rx) = std::sync::mpsc::channel();
         let mut w = Worker::new(l, rx, sink);

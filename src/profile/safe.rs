@@ -5,8 +5,8 @@ use std::fmt;
 
 use serde::Deserialize;
 
-use super::ProfileFile;
-use crate::protocol::{Dir, Request, bytes_i16, bytes_u32};
+use super::{Invalid, ProfileFile};
+use crate::protocol::{Dir, Request, bytes_i16};
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -54,13 +54,11 @@ pub struct SetRow {
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum ValueRule {
     U8(Vec<u8>),
-    U8Range([u8; 2]),
     Db256([f32; 2]),
     I16(Vec<i16>),
-    U32(Vec<u32>),
     Bytes(Vec<Vec<u8>>),
     /// One of the routing codes of the profile (protocol §8).
-    Codes(bool),
+    Codes,
 }
 
 /// One row of the list as the transport checks it.
@@ -110,7 +108,7 @@ impl fmt::Display for Refusal {
 }
 
 impl SafeList {
-    pub(super) fn build(file: &ProfileFile) -> Result<Self, String> {
+    pub(super) fn build(file: &ProfileFile) -> Result<Self, Invalid> {
         let s = &file.safe;
         let mut rows = Vec::new();
         for r in &s.get {
@@ -130,18 +128,18 @@ impl SafeList {
             });
         }
         for r in &rows {
-            if r.len == 0 {
-                return Err(format!("unit 0x{:02x}: wLength 0", r.unit));
-            }
             if r.unit == 0 {
-                return Err("the safe list names unit 0".into());
+                return Err(Invalid::SafeUnitZero);
+            }
+            if r.len == 0 {
+                return Err(Invalid::SafeNoLength { unit: r.unit });
             }
             if r.cn.0 > r.cn.1 {
-                return Err(format!("unit 0x{:02x}: CN range is reversed", r.unit));
+                return Err(Invalid::SafeRangeReversed { unit: r.unit });
             }
         }
         if !rows.is_empty() && s.firmware.is_empty() {
-            return Err("a safe list must name the firmware it was derived from".into());
+            return Err(Invalid::SafeNoFirmware);
         }
         let codes = file.routing.codes.iter().map(|c| c.value).collect();
         Ok(SafeList { firmware: s.firmware.clone(), rows, codes })
@@ -159,31 +157,26 @@ impl SafeList {
         &self.rows
     }
 
-    pub fn has_set(&self, unit: u8, cs: u8) -> bool {
-        self.rows.iter().any(|r| r.dir == Dir::Set && r.unit == unit && r.cs.contains(&cs))
+    /// The row a request of this direction on this control falls under.
+    /// A memory read is `cs` 0 and its block as `cn`.
+    pub(super) fn row(&self, dir: Dir, unit: u8, cs: u8, cn: u8) -> Option<&SafeRow> {
+        self.rows.iter().find(|r| r.dir == dir && r.unit == unit && r.cs.contains(&cs) && (r.cn.0..=r.cn.1).contains(&cn))
     }
 
     /// Check one request against the list. This decides alone whether a
     /// request may go on the wire; the verification gate comes on top.
     pub fn check(&self, req: &Request) -> Result<(), Refusal> {
-        if req.unit == 0 {
+        if req.unit() == 0 {
             return Err(Refusal::UnitZero);
         }
-        let row = self
-            .rows
-            .iter()
-            .find(|r| r.dir == req.dir && r.unit == req.unit && r.cs.contains(&req.cs) && (r.cn.0..=r.cn.1).contains(&req.cn))
-            .ok_or(Refusal::NotInList)?;
-        let got = match req.dir {
-            Dir::Set => req.data.len() as u16,
-            _ => req.len,
-        };
+        let row = self.row(req.dir(), req.unit(), req.cs(), req.cn()).ok_or(Refusal::NotInList)?;
+        let got = req.w_length();
         if got != row.len {
             return Err(Refusal::WrongLength { want: row.len, got });
         }
-        if req.dir == Dir::Set {
+        if req.dir() == Dir::Set {
             let rule = row.values.as_ref().ok_or(Refusal::NotInList)?;
-            check_value(rule, &req.data, &self.codes)?;
+            check_value(rule, req.data(), &self.codes)?;
         }
         Ok(())
     }
@@ -193,16 +186,14 @@ fn check_value(rule: &ValueRule, data: &[u8], codes: &[u8]) -> Result<(), Refusa
     let bad = || Refusal::BadValue(crate::protocol::hex(data));
     match rule {
         ValueRule::U8(list) => list.contains(&data[0]).then_some(()).ok_or_else(bad),
-        ValueRule::U8Range([lo, hi]) => (*lo..=*hi).contains(&data[0]).then_some(()).ok_or_else(bad),
         ValueRule::Db256([min, max]) => {
             let v = bytes_i16(data).ok_or_else(bad)?;
             let db = f32::from(v) / 256.0;
             (db >= *min && db <= *max).then_some(()).ok_or_else(bad)
         }
         ValueRule::I16(list) => list.contains(&bytes_i16(data).ok_or_else(bad)?).then_some(()).ok_or_else(bad),
-        ValueRule::U32(list) => list.contains(&bytes_u32(data).ok_or_else(bad)?).then_some(()).ok_or_else(bad),
         ValueRule::Bytes(list) => list.iter().any(|b| b == data).then_some(()).ok_or_else(bad),
-        ValueRule::Codes(_) => codes.contains(&data[0]).then_some(()).ok_or_else(bad),
+        ValueRule::Codes => codes.contains(&data[0]).then_some(()).ok_or_else(bad),
     }
 }
 
@@ -261,7 +252,8 @@ mod tests {
     const MEM_3: [u16; 4] = [32, 12, 16, 6];
 
     fn in_table(t: &[Row], r: &Request) -> bool {
-        t.iter().any(|(u, cs, (lo, hi), len)| *u == r.unit && cs.contains(&r.cs) && (*lo..=*hi).contains(&r.cn) && *len == r.len)
+        t.iter()
+            .any(|(u, cs, (lo, hi), len)| *u == r.unit() && cs.contains(&r.cs()) && (*lo..=*hi).contains(&r.cn()) && *len == r.w_length())
     }
 
     /// Passes the structural part of the check (a value refusal still means
@@ -327,8 +319,7 @@ mod tests {
             }
         }
         // Unit 0 on interface 4 is a DFU request.
-        for dir in [Dir::Get, Dir::Set, Dir::GetMem] {
-            let r = Request { dir, unit: 0, cs: 0, cn: 0, len: 0, data: vec![] };
+        for r in [Request::get(0, 0, 0, 0), Request::set(0, 0, 0, vec![]), Request::get_mem(0, 0, 0)] {
             assert_eq!(s.check(&r), Err(Refusal::UnitZero));
         }
         // Never: chip reboot and "store standalone state".
@@ -452,7 +443,8 @@ mod tests {
         let s = list();
         for r in s.rows().iter().filter(|r| r.dir == Dir::Set) {
             for cs in &r.cs {
-                for len in [0usize, 65] {
+                // 65537 bytes would read as wLength 1 if the length wrapped.
+                for len in [0usize, 65, 65537] {
                     let q = Request::set(r.unit, *cs, r.cn.0, vec![0; len]);
                     assert!(matches!(s.check(&q), Err(Refusal::WrongLength { .. })), "{q}");
                 }

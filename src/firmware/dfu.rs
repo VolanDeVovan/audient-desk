@@ -1,4 +1,4 @@
-//! The DFU procedure of protocol §16. Only the requests of [`Op`] can be
+//! The DFU procedure of protocol §14. Only the requests of [`Op`] can be
 //! sent: DETACH and the bare reboot `0xf0` are not among them, and every
 //! request has its fixed wLength.
 
@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use crate::firmware::container;
-use crate::protocol::Setup;
+use crate::protocol::{RT_GET, RT_SET, Setup};
 use crate::transport::usb::{CardInfo, DFU_CLASS, OpenError};
 use crate::transport::{RawTransport, UsbError};
 
@@ -15,7 +15,7 @@ use crate::transport::{RawTransport, UsbError};
 pub const BLOCK: usize = 64;
 
 /// The vendor's DLL waits this long for each DFU request: writing a flash
-/// page takes longer than an ordinary control request (protocol §16).
+/// page takes longer than an ordinary control request (protocol §14).
 pub const TIMEOUT: Duration = Duration::from_secs(30);
 
 /// How long the card may take to enumerate again after a chip reset; the
@@ -25,9 +25,6 @@ pub const ENUMERATE: Duration = Duration::from_secs(15);
 pub const STATE_IDLE: u8 = 2;
 pub const STATE_DNLOAD_IDLE: u8 = 5;
 pub const STATE_ERROR: u8 = 10;
-
-const RT_OUT: u8 = 0x21;
-const RT_IN: u8 = 0xa1;
 
 /// Every DFU request audient-desk sends.
 #[derive(Debug, Clone, Copy)]
@@ -41,7 +38,6 @@ pub enum Op<'a> {
     GetState,
     GetStatus,
     Abort,
-    ClrStatus,
     Download {
         block: u16,
         data: &'a [u8],
@@ -55,15 +51,15 @@ pub enum Op<'a> {
 impl Op<'_> {
     fn setup(&self, interface: u8) -> Setup {
         let (request_type, request, value, length) = match *self {
-            Op::Enter => (RT_OUT, 0xf2, 0, 0),
-            Op::Leave => (RT_OUT, 0xf3, 0, 0),
-            Op::Revert => (RT_OUT, 0xf1, 0, 0),
-            Op::GetState => (RT_IN, 5, 0, 1),
-            Op::GetStatus => (RT_IN, 3, 0, 6),
-            Op::Abort => (RT_OUT, 6, 0, 0),
-            Op::ClrStatus => (RT_OUT, 4, 0, 0),
-            Op::Download { block, data } => (RT_OUT, 1, block, data.len() as u16),
-            Op::Upload { block, len } => (RT_IN, 2, block, len),
+            Op::Enter => (RT_SET, 0xf2, 0, 0),
+            Op::Leave => (RT_SET, 0xf3, 0, 0),
+            Op::Revert => (RT_SET, 0xf1, 0, 0),
+            Op::GetState => (RT_GET, 5, 0, 1),
+            Op::GetStatus => (RT_GET, 3, 0, 6),
+            Op::Abort => (RT_SET, 6, 0, 0),
+            // At most a block: `send` refuses more.
+            Op::Download { block, data } => (RT_SET, 1, block, data.len() as u16),
+            Op::Upload { block, len } => (RT_GET, 2, block, len),
         };
         Setup { request_type, request, value, index: u16::from(interface), length }
     }
@@ -84,14 +80,18 @@ impl DfuLink {
         let setup = op.setup(self.interface);
         match op {
             Op::Download { data, .. } => {
-                assert!(data.len() <= BLOCK, "a DFU block is at most {BLOCK} bytes");
+                if data.len() > BLOCK {
+                    return Err(UsbError::Other(format!("a DFU block is at most {BLOCK} bytes, not {}", data.len())));
+                }
                 self.raw.control_out(setup, data).map(|()| Vec::new())
             }
             Op::Upload { len, .. } => {
                 // An answer that is a multiple of 64 and shorter than asked
                 // ends with a zero-length packet the firmware then waits on
                 // forever (protocol §3): ask exactly for what is there.
-                assert!((1..=BLOCK as u16).contains(&len), "an upload asks for 1 to {BLOCK} bytes");
+                if !(1..=BLOCK as u16).contains(&len) {
+                    return Err(UsbError::Other(format!("an upload asks for 1 to {BLOCK} bytes, not {len}")));
+                }
                 self.answer(setup)
             }
             Op::GetState | Op::GetStatus => self.answer(setup),
@@ -126,10 +126,12 @@ impl DfuLink {
 /// The bus as the updater needs it: the card comes back under a new
 /// address after every chip reset.
 pub trait Port: Send {
-    /// The card with this VID and PID now on the bus.
-    fn find(&mut self, vendor: u16, product: u16) -> Option<CardInfo>;
-    /// Claim the DFU interface; DFU requests take up to [`TIMEOUT`].
-    fn open(&mut self, info: &CardInfo, interface: u8) -> Result<Box<dyn RawTransport>, OpenError>;
+    /// The card with this VID and PID now in this USB socket: the socket
+    /// is what a chip reset keeps, so a second card of the model plugged
+    /// in during an update is never taken for the first.
+    fn find(&mut self, vendor: u16, product: u16, socket: &str) -> Option<CardInfo>;
+    /// Claim the DFU interface; each request on it may take `timeout`.
+    fn open(&mut self, info: &CardInfo, interface: u8, timeout: Duration) -> Result<Box<dyn RawTransport>, OpenError>;
 }
 
 /// Where an update is; the window draws a bar from it.
@@ -217,6 +219,8 @@ pub struct Updater<'a> {
     pub port: &'a mut dyn Port,
     pub vendor: u16,
     pub product: u16,
+    /// The USB socket the card is in ([`CardInfo::port`]).
+    pub socket: String,
     pub progress: &'a mut dyn FnMut(Stage),
     /// How often to look for the card while it enumerates.
     pub poll: Duration,
@@ -226,11 +230,17 @@ impl Updater<'_> {
     /// Write `payload` as the update image, read it back and restart the
     /// card into it. Returns the bcdDevice it reports then.
     pub fn install(&mut self, payload: &[u8]) -> Result<u16, DfuError> {
+        // Before the card is touched: the read-back needs the size the
+        // header gives, and a block number is 16 bits.
+        let image = container::image_size(payload).filter(|n| (1..=payload.len()).contains(n)).ok_or(DfuError::NoSize)?;
+        if payload.len().div_ceil(BLOCK) >= usize::from(u16::MAX) {
+            return Err(DfuError::NoSize);
+        }
         let mut link = self.enter_dfu()?;
         let mut tries = 0;
         loop {
             match self.write(&mut link, payload) {
-                // An error state: ABORT and start over once (protocol §16).
+                // An error state: ABORT and start over once (protocol §14).
                 Err(DfuError::Refused) if tries == 0 => {
                     tries += 1;
                     to_idle(&mut link)?;
@@ -238,7 +248,7 @@ impl Updater<'_> {
                 r => break r?,
             }
         }
-        self.verify(&mut link, payload)?;
+        self.verify(&mut link, &payload[..image])?;
         self.leave(link)
     }
 
@@ -259,7 +269,7 @@ impl Updater<'_> {
     fn wait_for(&mut self, dfu: bool) -> Result<CardInfo, DfuError> {
         let start = Instant::now();
         loop {
-            if let Some(info) = self.port.find(self.vendor, self.product)
+            if let Some(info) = self.port.find(self.vendor, self.product, &self.socket)
                 && is_dfu_mode(&info) == dfu
             {
                 return Ok(info);
@@ -273,13 +283,13 @@ impl Updater<'_> {
 
     fn open(&mut self, info: &CardInfo) -> Result<DfuLink, DfuError> {
         let iface = info.dfu_interface().ok_or(DfuError::NoInterface)?;
-        let raw = self.port.open(info, iface).map_err(|e| DfuError::Open(e.to_string()))?;
+        let raw = self.port.open(info, iface, TIMEOUT).map_err(|e| DfuError::Open(e.to_string()))?;
         Ok(DfuLink::new(raw, iface))
     }
 
     /// The card in DFU mode and idle; a card already there is taken as is.
     fn enter_dfu(&mut self) -> Result<DfuLink, DfuError> {
-        let info = self.port.find(self.vendor, self.product).ok_or(DfuError::Lost)?;
+        let info = self.port.find(self.vendor, self.product, &self.socket).ok_or(DfuError::Lost)?;
         if !is_dfu_mode(&info) {
             (self.progress)(Stage::Entering);
             let mut link = self.open(&info)?;
@@ -314,12 +324,10 @@ impl Updater<'_> {
         await_state(link, STATE_IDLE)
     }
 
-    fn verify(&mut self, link: &mut DfuLink, payload: &[u8]) -> Result<(), DfuError> {
-        // UPLOAD gives back the image its header describes, not the padding
-        // sent after it: asking past its end gets a short answer, and at the
-        // very end an empty one, which hangs the card (protocol §3).
-        let image = container::image_size(payload).filter(|&n| n <= payload.len()).ok_or(DfuError::NoSize)?;
-        let image = &payload[..image];
+    /// Read back `image`: what the header describes, not the padding sent
+    /// after it. Asking past its end gets a short answer, and at the very
+    /// end an empty one, which hangs the card (protocol §3).
+    fn verify(&mut self, link: &mut DfuLink, image: &[u8]) -> Result<(), DfuError> {
         let total = image.len();
         for (n, chunk) in image.chunks(BLOCK).enumerate() {
             let got = link.send(Op::Upload { block: n as u16, len: chunk.len() as u16 })?;
@@ -371,7 +379,7 @@ fn await_state(link: &mut DfuLink, want: u8) -> Result<(), DfuError> {
     Err(DfuError::State(last))
 }
 
-/// GETSTATE; anything but idle gets one ABORT (protocol §16, step 4).
+/// GETSTATE; anything but idle gets one ABORT (protocol §14, step 4).
 fn to_idle(link: &mut DfuLink) -> Result<(), DfuError> {
     if link.state()? == STATE_IDLE {
         return Ok(());
@@ -383,31 +391,16 @@ fn to_idle(link: &mut DfuLink) -> Result<(), DfuError> {
     }
 }
 
-/// The simulated bus as the updater sees it.
-pub struct SimPort(pub std::sync::Arc<std::sync::Mutex<Vec<crate::sim::SimCard>>>);
-
-impl Port for SimPort {
-    fn find(&mut self, vendor: u16, product: u16) -> Option<CardInfo> {
-        self.0.lock().unwrap().iter().filter(|c| c.plugged()).map(|c| c.info()).find(|i| i.vendor == vendor && i.product == product)
-    }
-
-    fn open(&mut self, info: &CardInfo, _interface: u8) -> Result<Box<dyn RawTransport>, OpenError> {
-        let cards = self.0.lock().unwrap();
-        let card = cards.iter().find(|c| c.plugged() && c.info().instance() == info.instance()).ok_or(OpenError::Gone)?;
-        Ok(Box::new(card.transport()))
-    }
-}
-
 /// The real bus.
 pub struct UsbPort;
 
 impl Port for UsbPort {
-    fn find(&mut self, vendor: u16, product: u16) -> Option<CardInfo> {
-        crate::transport::usb::enumerate().ok()?.into_iter().find(|i| i.vendor == vendor && i.product == product)
+    fn find(&mut self, vendor: u16, product: u16, socket: &str) -> Option<CardInfo> {
+        crate::transport::usb::enumerate().ok()?.into_iter().find(|i| (i.vendor, i.product, i.port.as_str()) == (vendor, product, socket))
     }
 
-    fn open(&mut self, info: &CardInfo, interface: u8) -> Result<Box<dyn RawTransport>, OpenError> {
-        Ok(Box::new(crate::transport::usb::UsbRaw::open(info, interface)?.with_timeout(TIMEOUT)))
+    fn open(&mut self, info: &CardInfo, interface: u8, timeout: Duration) -> Result<Box<dyn RawTransport>, OpenError> {
+        Ok(Box::new(crate::transport::usb::UsbRaw::open(info, interface)?.with_timeout(timeout)))
     }
 }
 
@@ -416,14 +409,21 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use super::*;
-    use crate::sim::SimCard;
     use crate::sim::fixtures::{padded_payload, sample_payload};
+    use crate::sim::{SimCard, SimPort};
 
     fn run<T>(card: &SimCard, f: impl FnOnce(&mut Updater) -> T) -> (T, Vec<Stage>) {
         let mut port = SimPort(Arc::new(Mutex::new(vec![card.clone()])));
         let mut stages = Vec::new();
         let mut progress = |s: Stage| stages.push(s);
-        let mut u = Updater { port: &mut port, vendor: 0x2708, product: 0x0008, progress: &mut progress, poll: Duration::from_millis(1) };
+        let mut u = Updater {
+            port: &mut port,
+            vendor: 0x2708,
+            product: 0x0008,
+            socket: card.info().port,
+            progress: &mut progress,
+            poll: Duration::from_millis(1),
+        };
         let r = f(&mut u);
         (r, stages)
     }
@@ -445,13 +445,29 @@ mod tests {
         assert!(s.received.iter().all(|r| r.index & 0xff00 == 0 && r.request != 0xf0 && r.request != 0));
     }
 
+    /// The erase outlasts an ordinary control request's timeout, which the
+    /// simulated card holds the updater to.
     #[test]
     fn the_first_block_waits_for_the_erase() {
         let card = SimCard::with_firmware(0x0110);
-        card.state().dfu.erase = Duration::from_millis(300);
+        card.state().dfu.erase = crate::transport::usb::TIMEOUT + Duration::from_millis(50);
         let image = sample_payload((1, 1, 2), 300);
         let (r, _) = run(&card, |u| u.install(&image));
         assert_eq!(r, Ok(0x0112));
+    }
+
+    /// The firmware reports no write error (protocol §14): only the
+    /// read-back finds one.
+    #[test]
+    fn a_byte_the_flash_got_wrong_is_found_by_the_read_back() {
+        let card = SimCard::with_firmware(0x0110);
+        card.state().dfu.corrupt = Some(1234);
+        let image = sample_payload((1, 1, 2), 5000);
+        let (r, stages) = run(&card, |u| u.install(&image));
+        assert_eq!(r, Err(DfuError::Mismatch(1234)));
+        assert!(!stages.contains(&Stage::Restarting));
+        // The card stays in DFU mode with the image it cannot be trusted with.
+        assert_eq!(card.state().mode, crate::sim::dfu::Mode::Dfu);
     }
 
     #[test]
@@ -481,6 +497,38 @@ mod tests {
     }
 
     #[test]
+    fn an_image_without_a_size_is_refused_before_the_card_is_touched() {
+        let card = SimCard::with_firmware(0x0110);
+        let (r, stages) = run(&card, |u| u.install(&[0u8; 300]));
+        assert_eq!(r, Err(DfuError::NoSize));
+        assert!(stages.is_empty());
+        assert!(card.state().received.is_empty());
+    }
+
+    /// The card is found by its socket: a second one of the model, plugged
+    /// in while the first restarts, is not sent the image.
+    #[test]
+    fn a_second_card_of_the_model_is_never_taken() {
+        let card = SimCard::with_firmware(0x0110).on_bus(3);
+        let other = SimCard::with_firmware(0x0110).on_bus(5);
+        let image = sample_payload((1, 1, 2), 500);
+        // The other card is listed first.
+        let mut port = SimPort(Arc::new(Mutex::new(vec![other.clone(), card.clone()])));
+        let mut progress = |_| {};
+        let mut u = Updater {
+            port: &mut port,
+            vendor: 0x2708,
+            product: 0x0008,
+            socket: card.info().port,
+            progress: &mut progress,
+            poll: Duration::from_millis(1),
+        };
+        assert_eq!(u.install(&image), Ok(0x0112));
+        assert!(other.state().received.is_empty());
+        assert_eq!(other.state().bcd, 0x0110);
+    }
+
+    #[test]
     fn a_card_left_in_dfu_mode_is_taken_from_there() {
         let card = SimCard::with_firmware(0x0112);
         DfuLink::new(Box::new(card.transport()), 4).send(Op::Enter).unwrap();
@@ -501,8 +549,14 @@ mod tests {
                     cut.power_cycle();
                 }
             };
-            let mut u =
-                Updater { port: &mut port, vendor: 0x2708, product: 0x0008, progress: &mut progress, poll: Duration::from_millis(1) };
+            let mut u = Updater {
+                port: &mut port,
+                vendor: 0x2708,
+                product: 0x0008,
+                socket: card.info().port,
+                progress: &mut progress,
+                poll: Duration::from_millis(1),
+            };
             (u.install(&image), ())
         };
         assert!(r.is_err());

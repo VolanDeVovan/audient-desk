@@ -7,6 +7,7 @@
 mod routing;
 mod safe;
 mod targets;
+mod validate;
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -14,49 +15,11 @@ use std::sync::{Arc, LazyLock};
 
 use serde::{Deserialize, Deserializer};
 
-pub use safe::{Refusal, SafeList, SafeRow, ValueRule};
+pub use safe::{Refusal, SafeList};
 pub use targets::WriteTarget;
+pub use validate::Invalid;
 
-/// A protocol number that may not be known yet. TOML spells the unknown
-/// case as the string `"unknown"`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Known<T> {
-    Value(T),
-    Unknown,
-}
-
-impl<T: Default> Default for Known<T> {
-    fn default() -> Self {
-        Known::Value(T::default())
-    }
-}
-
-impl<T: Copy> Known<T> {
-    pub fn get(&self) -> Option<T> {
-        match self {
-            Known::Value(v) => Some(*v),
-            Known::Unknown => None,
-        }
-    }
-}
-
-impl<'de, T: Deserialize<'de>> Deserialize<'de> for Known<T> {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        #[derive(Deserialize)]
-        #[serde(untagged)]
-        enum Raw<T> {
-            Value(T),
-            Text(String),
-        }
-        match Raw::<T>::deserialize(d)? {
-            Raw::Value(v) => Ok(Known::Value(v)),
-            Raw::Text(s) if s == "unknown" => Ok(Known::Unknown),
-            Raw::Text(s) => Err(serde::de::Error::custom(format!("expected a value or \"unknown\", got {s:?}"))),
-        }
-    }
-}
-
-/// How a code was verified (protocol §13, docs/profiles.md §2.1).
+/// How a code was verified (profiles §2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Method {
@@ -66,8 +29,7 @@ pub enum Method {
     Jumper,
     /// The official app's requests captured with usbmon.
     Usbmon,
-    /// Another writer (BiD) wrote it on the owner's card and the owner heard
-    /// the result.
+    /// Another program wrote it on the card and the result was heard.
     Listening,
     /// Proof from the code, no card test: the request's path read in the
     /// firmware listing from the USB handler to the sample, with every range
@@ -79,6 +41,7 @@ pub enum Method {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct Verified {
     pub date: String,
     pub method: Method,
@@ -104,7 +67,6 @@ pub enum Enc {
     Bool8,
     I16,
     Bytes4,
-    U32,
     Db256 { min: f32, max: f32 },
     U8Max { max: u8 },
 }
@@ -114,14 +76,7 @@ impl Enc {
         match self {
             Enc::U8 | Enc::Bool8 | Enc::U8Max { .. } => 1,
             Enc::I16 | Enc::Db256 { .. } => 2,
-            Enc::Bytes4 | Enc::U32 => 4,
-        }
-    }
-
-    pub fn db_range(&self) -> Option<(f32, f32)> {
-        match self {
-            Enc::Db256 { min, max } => Some((*min, *max)),
-            _ => None,
+            Enc::Bytes4 => 4,
         }
     }
 }
@@ -136,9 +91,12 @@ pub enum Readable {
     Shadow,
     /// Reading it can stop the card: never sent.
     Forbidden,
-    Unknown,
 }
 
+/// A register as the file gives it. `source` here, and `source`, `means`
+/// and `verified` on codes, events and meters, are parsed and not read:
+/// the file is the record of where each fact comes from, and a field
+/// that is required cannot be left out of it.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RegDef {
@@ -173,7 +131,6 @@ fn de_enc<'de, D: Deserializer<'de>>(d: D) -> Result<Enc, D::Error> {
             "bool8" => Enc::Bool8,
             "i16" => Enc::I16,
             "bytes4" => Enc::Bytes4,
-            "u32" => Enc::U32,
             other => return Err(serde::de::Error::custom(format!("unknown encoding {other}"))),
         },
         Raw::Tagged(Tagged::Db256 { min, max }) => Enc::Db256 { min, max },
@@ -189,7 +146,6 @@ pub struct Reg {
     pub cn: u8,
     pub enc: Enc,
     pub read: Readable,
-    pub writable: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -200,8 +156,7 @@ pub struct DeviceInfo {
     pub app_name: String,
     pub usb: UsbId,
     pub tested_firmware: Vec<String>,
-    pub sample_rates: Vec<u32>,
-    pub control_interface: Known<u8>,
+    pub control_interface: u8,
     /// The card's name in PipeWire, without the `alsa_card.` prefix.
     #[serde(default)]
     pub pipewire_card: Option<String>,
@@ -211,6 +166,7 @@ pub struct DeviceInfo {
 }
 
 #[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct UsbId {
     pub vendor: u16,
     pub product: u16,
@@ -229,7 +185,7 @@ pub enum EntityKind {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Entity {
-    pub id: Known<u8>,
+    pub id: u8,
     pub kind: EntityKind,
     #[serde(default)]
     pub channels: Option<u8>,
@@ -240,8 +196,9 @@ pub struct Entity {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ClockSource {
-    pub id: Known<u8>,
+    pub id: u8,
     pub name: String,
 }
 
@@ -260,7 +217,6 @@ pub enum Cap {
     None,
     Hardware,
     Software,
-    Unknown,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -268,20 +224,10 @@ pub enum Cap {
 pub struct Caps {
     #[serde(default)]
     pub boost: bool,
-    #[serde(default = "known_false")]
-    pub polarity: Known<bool>,
     #[serde(default)]
-    pub pad: Cap,
+    pub polarity: bool,
     #[serde(default)]
     pub phantom: Cap,
-    #[serde(default)]
-    pub hpf: Cap,
-    #[serde(default)]
-    pub di: bool,
-}
-
-fn known_false() -> Known<bool> {
-    Known::Value(false)
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -292,7 +238,7 @@ pub struct Input {
     pub hw_name: String,
     pub kind: InputKind,
     pub row: u8,
-    pub source_code: Known<u8>,
+    pub source_code: u8,
     #[serde(default)]
     pub pair: Option<String>,
     #[serde(default)]
@@ -366,19 +312,10 @@ pub struct Output {
     pub label: String,
     pub hw_name: String,
     pub kind: OutKind,
-    pub routing_cn: Known<Vec<u8>>,
+    pub routing_cn: Vec<u8>,
     pub monitor_role: MonitorRole,
     #[serde(default)]
     pub phones_index: Option<u8>,
-}
-
-impl Output {
-    pub fn channels(&self) -> &[u8] {
-        match &self.routing_cn {
-            Known::Value(v) => v,
-            Known::Unknown => &[],
-        }
-    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -403,7 +340,6 @@ pub struct MainCodes {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OutRouting {
-    pub daw_thru: bool,
     #[serde(default)]
     pub main: MainCodes,
     #[serde(default)]
@@ -508,8 +444,6 @@ pub struct FunctionKeys {
     #[serde(default)]
     pub reg: Option<RegDef>,
     #[serde(default)]
-    pub defaults: Vec<i16>,
-    #[serde(default)]
     pub forbidden: Vec<i16>,
     #[serde(default)]
     pub codes: BTreeMap<String, i16>,
@@ -527,6 +461,7 @@ pub struct EventsDef {
 }
 
 #[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MeterBlock {
     pub block: u8,
     pub len: u16,
@@ -591,8 +526,8 @@ pub struct Profile {
 pub enum ProfileError {
     #[error("profile {0}: {1}")]
     Parse(String, toml::de::Error),
-    #[error("profile {model}: {msg}")]
-    Invalid { model: String, msg: String },
+    #[error("profile {0}: {1}")]
+    Invalid(String, Invalid),
 }
 
 const SOURCES: &[(&str, &str)] = &[("id14mk2", include_str!("id14mk2.toml"))];
@@ -621,10 +556,11 @@ pub const AUDIENT_VENDOR: u16 = 0x2708;
 impl Profile {
     pub fn parse(name: &str, text: &str) -> Result<Self, ProfileError> {
         let file: ProfileFile = toml::from_str(text).map_err(|e| ProfileError::Parse(name.to_string(), e))?;
-        let safe = SafeList::build(&file).map_err(|msg| ProfileError::Invalid { model: name.to_string(), msg })?;
+        let invalid = |e| ProfileError::Invalid(name.to_string(), e);
+        let safe = SafeList::build(&file).map_err(invalid)?;
         let targets = targets::build(&file);
         let p = Profile { file, safe, targets };
-        p.validate().map_err(|msg| ProfileError::Invalid { model: name.to_string(), msg })?;
+        p.validate().map_err(invalid)?;
         Ok(p)
     }
 
@@ -632,28 +568,17 @@ impl Profile {
         &self.file.device.model
     }
 
-    pub fn name(&self) -> &str {
-        &self.file.device.name
-    }
-
     pub fn unit(&self, role: &str) -> Option<u8> {
-        self.file.entities.get(role)?.id.get()
+        self.file.entities.get(role).map(|e| e.id)
     }
 
-    pub fn interface(&self) -> Option<u8> {
-        self.file.device.control_interface.get()
+    pub fn interface(&self) -> u8 {
+        self.file.device.control_interface
     }
 
-    /// Resolve a register definition; `None` when its unit is unknown.
+    /// Resolve a register definition; `None` when the file has no such unit.
     pub fn reg(&self, def: &RegDef) -> Option<Reg> {
-        Some(Reg {
-            unit: self.unit(&def.unit)?,
-            cs: def.cs,
-            cn: def.cn.unwrap_or(0),
-            enc: def.enc,
-            read: def.read,
-            writable: writable(&def.verified),
-        })
+        Some(Reg { unit: self.unit(&def.unit)?, cs: def.cs, cn: def.cn.unwrap_or(0), enc: def.enc, read: def.read })
     }
 
     pub fn reg_opt(&self, def: &Option<RegDef>) -> Option<Reg> {
@@ -689,81 +614,8 @@ impl Profile {
         self.file.device.tested_firmware.iter().any(|v| v == version)
     }
 
-    fn validate(&self) -> Result<(), String> {
-        let f = &self.file;
-        if f.schema != 1 {
-            return Err(format!("schema {} is not supported", f.schema));
-        }
-        for def in self.reg_defs() {
-            if !f.entities.contains_key(&def.unit) {
-                return Err(format!("register names unknown role {}", def.unit));
-            }
-        }
-        let mut rows: Vec<u8> = f.inputs.iter().map(|i| i.row).collect();
-        rows.sort_unstable();
-        if rows != (0..f.inputs.len() as u8).collect::<Vec<_>>() {
-            return Err("input rows must be 0..n without gaps".into());
-        }
-        let mut cols: Vec<u8> = f.buses.iter().flat_map(|b| b.columns).collect();
-        cols.sort_unstable();
-        if cols != (0..(f.buses.len() * 2) as u8).collect::<Vec<_>>() {
-            return Err("bus columns must be 0..2n without gaps".into());
-        }
-        if let Some(m) = f.entities.get("mixer") {
-            if m.inputs.is_some_and(|n| usize::from(n) != f.inputs.len()) {
-                return Err("mixer inputs do not match the input list".into());
-            }
-            if m.outputs.is_some_and(|n| usize::from(n) != f.buses.len() * 2) {
-                return Err("mixer outputs do not match the bus list".into());
-            }
-        }
-        for p in &f.pairs {
-            for k in &p.inputs {
-                if self.input(k).is_none() {
-                    return Err(format!("pair {} names unknown input {k}", p.key));
-                }
-            }
-        }
-        for i in &f.inputs {
-            if let Some(p) = &i.pair
-                && !f.pairs.iter().any(|x| &x.key == p && x.inputs.contains(&i.key))
-            {
-                return Err(format!("input {} names pair {p} that does not list it", i.key));
-            }
-        }
-        // Every code a routing table uses must be in the code list, so its
-        // verification status is known.
-        let r = &f.routing;
-        if !r.codes.is_empty() {
-            let mut used: Vec<u8> = Vec::new();
-            used.extend(r.out.main.line.iter().flatten());
-            used.extend(r.out.main.phones.iter().flatten());
-            used.extend(r.out.alt.iter().flatten());
-            used.extend(r.out.cue.values().flatten());
-            used.extend(r.out.mono_sum.values());
-            used.extend(r.rec.main.iter().flatten());
-            used.extend(r.rec.cue.values().flatten());
-            used.extend(r.rec.mono_sum.values());
-            used.extend(f.inputs.iter().filter_map(|i| i.source_code.get()));
-            for c in used {
-                if self.code(c).is_none() {
-                    return Err(format!("routing code 0x{c:02x} is not in routing.codes"));
-                }
-            }
-        }
-        // A verified register must be reachable through the safe list,
-        // otherwise the transport refuses what the profile allows.
-        for def in self.reg_defs() {
-            if let (Some(reg), true) = (self.reg(def), writable(&def.verified))
-                && !self.safe.has_set(reg.unit, reg.cs)
-            {
-                return Err(format!("verified register unit 0x{:02x} CS 0x{:02x} has no SET in the safe list", reg.unit, reg.cs));
-            }
-        }
-        Ok(())
-    }
-
     /// Every register definition in the profile.
+    #[cfg(test)]
     pub fn reg_defs(&self) -> Vec<&RegDef> {
         targets::reg_defs(&self.file)
     }
@@ -793,7 +645,7 @@ mod tests {
         assert_eq!(p.file.inputs.len(), 16);
         assert_eq!(p.file.buses.len(), 3);
         assert_eq!(p.unit("monitor"), Some(0x36));
-        assert_eq!(p.interface(), Some(4));
+        assert_eq!(p.interface(), 4);
     }
 
     #[test]
@@ -833,16 +685,5 @@ mod tests {
         }
         assert_eq!(m.talkback_src.as_ref().unwrap().read, Readable::Forbidden);
         assert_eq!(f.function_keys.reg.as_ref().unwrap().read, Readable::Forbidden);
-    }
-
-    #[test]
-    fn unknown_parses_only_from_the_word() {
-        #[derive(Deserialize)]
-        struct T {
-            v: Known<u8>,
-        }
-        assert_eq!(toml::from_str::<T>("v = 3").unwrap().v, Known::Value(3));
-        assert_eq!(toml::from_str::<T>("v = \"unknown\"").unwrap().v, Known::Unknown);
-        assert!(toml::from_str::<T>("v = \"3\"").is_err());
     }
 }

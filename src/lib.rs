@@ -13,6 +13,7 @@ pub mod runtime;
 pub mod sim;
 pub mod store;
 pub mod systemd;
+pub mod toml_file;
 pub mod transport;
 pub mod tray;
 pub mod ui;

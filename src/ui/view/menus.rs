@@ -11,7 +11,7 @@ use crate::profile::InputKind;
 use crate::ui::theme::LINE2;
 
 /// One row of a menu.
-struct Item<'a> {
+struct Item {
     label: String,
     note: String,
     checked: bool,
@@ -19,21 +19,11 @@ struct Item<'a> {
     more: bool,
     small: bool,
     msg: Option<Message>,
-    _p: std::marker::PhantomData<&'a ()>,
 }
 
-impl<'a> Item<'a> {
+impl Item {
     fn new(label: impl Into<String>, msg: Option<Message>) -> Self {
-        Item {
-            label: label.into(),
-            note: String::new(),
-            checked: false,
-            badge: None,
-            more: false,
-            small: false,
-            msg,
-            _p: Default::default(),
-        }
+        Item { label: label.into(), note: String::new(), checked: false, badge: None, more: false, small: false, msg }
     }
     fn note(mut self, n: impl Into<String>) -> Self {
         self.note = n.into();
@@ -56,7 +46,7 @@ impl<'a> Item<'a> {
         self
     }
 
-    fn view(self) -> Element<'a, Message> {
+    fn view<'a>(self) -> Element<'a, Message> {
         let enabled = self.msg.is_some();
         let mut r = row![container(if self.checked { theme::icon(Icon::Check, TX, 14.0) } else { Space::new().into() }).width(16)]
             .spacing(8)

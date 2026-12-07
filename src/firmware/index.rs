@@ -55,6 +55,24 @@ struct Binary {
     url: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum IndexError {
+    #[error("the firmware index is unreadable: {0}")]
+    Unreadable(String),
+    #[error("{path}: {why}")]
+    File { path: String, why: String },
+    #[error("fetching the firmware index: {0}")]
+    Fetch(String),
+    #[error("downloading firmware {version}: {why}")]
+    Download { version: String, why: String },
+    #[error("firmware {version}: {url} is not an https address")]
+    NotHttps { version: String, url: String },
+    #[error("firmware {0}: the index gives no checksum for it")]
+    NoChecksum(String),
+    #[error("firmware {version}: the download is damaged (checksum {got}, the index says {want})")]
+    Damaged { version: String, got: String, want: String },
+}
+
 /// "v1.1.2" → (1, 1, 2).
 pub fn parse_version(v: &str) -> Option<(u8, u8, u8)> {
     let mut it = v.trim().trim_start_matches(['v', 'V']).split('.').map(|p| p.parse::<u8>().ok());
@@ -65,8 +83,8 @@ pub fn parse_version(v: &str) -> Option<(u8, u8, u8)> {
 /// Every firmware release of the product `slug`, newest first. Both
 /// component kinds count: `firmware` (`.bin`, 1.0.x) and `firmware-img`
 /// (`.img`, 1.1.x).
-pub fn releases(json: &str, slug: &str) -> Result<Vec<Release>, String> {
-    let index: Index = serde_json::from_str(json).map_err(|e| format!("the firmware index is unreadable: {e}"))?;
+pub fn releases(json: &str, slug: &str) -> Result<Vec<Release>, IndexError> {
+    let index: Index = serde_json::from_str(json).map_err(|e| IndexError::Unreadable(e.to_string()))?;
     let mut out: Vec<Release> = index
         .products
         .into_iter()
@@ -102,49 +120,46 @@ fn agent(total: Duration) -> ureq::Agent {
 
 /// A local firmware or index file, refused if it is not a plain file of
 /// reasonable size (a FIFO or a device would block the daemon).
-pub fn read_file(path: &str) -> Result<Vec<u8>, String> {
-    let m = std::fs::metadata(path).map_err(|e| format!("{path}: {e}"))?;
+pub fn read_file(path: &str) -> Result<Vec<u8>, IndexError> {
+    let file = |why: String| IndexError::File { path: path.to_string(), why };
+    let m = std::fs::metadata(path).map_err(|e| file(e.to_string()))?;
     if !m.is_file() || m.len() > MAX_FILE {
-        return Err(format!("{path}: not a firmware file"));
+        return Err(file("not a firmware file".into()));
     }
-    std::fs::read(path).map_err(|e| format!("{path}: {e}"))
+    std::fs::read(path).map_err(|e| file(e.to_string()))
 }
 
 /// The index text from a URL, or from a file for tests and offline use.
-pub fn fetch(source: &str) -> Result<String, String> {
+pub fn fetch(source: &str) -> Result<String, IndexError> {
     if let Some(path) = local(source) {
-        return String::from_utf8(read_file(path)?).map_err(|e| format!("{source}: {e}"));
+        return String::from_utf8(read_file(path)?).map_err(|e| IndexError::Unreadable(e.to_string()));
     }
-    agent(Duration::from_secs(8))
-        .get(source)
-        .call()
-        .map_err(|e| format!("fetching the firmware index: {e}"))?
-        .body_mut()
-        .read_to_string()
-        .map_err(|e| format!("fetching the firmware index: {e}"))
+    let fetch = |e: ureq::Error| IndexError::Fetch(e.to_string());
+    agent(Duration::from_secs(8)).get(source).call().map_err(fetch)?.body_mut().read_to_string().map_err(fetch)
 }
 
-/// The bytes of a release file, checked against the index's MD5.
-pub fn download(r: &Release) -> Result<Vec<u8>, String> {
+/// The bytes of a release file, checked against the index's MD5. `index`
+/// is where the index came from: only an index that is a local file may
+/// name local files, so an index from the network cannot make the daemon
+/// read a file of the user's; from the network a file comes over https.
+pub fn download(r: &Release, index: &str) -> Result<Vec<u8>, IndexError> {
+    let version = || r.version.clone();
     let bytes = match local(&r.url) {
-        Some(path) => read_file(path)?,
-        None => agent(Duration::from_secs(60))
-            .get(&r.url)
-            .call()
-            .map_err(|e| format!("downloading firmware {}: {e}", r.version))?
-            .body_mut()
-            .with_config()
-            .limit(MAX_FILE)
-            .read_to_vec()
-            .map_err(|e| format!("downloading firmware {}: {e}", r.version))?,
+        Some(path) if local(index).is_some() => read_file(path)?,
+        _ if r.url.starts_with("https://") => {
+            let failed = |e: ureq::Error| IndexError::Download { version: version(), why: e.to_string() };
+            let mut answer = agent(Duration::from_secs(60)).get(&r.url).call().map_err(failed)?;
+            answer.body_mut().with_config().limit(MAX_FILE).read_to_vec().map_err(failed)?
+        }
+        _ => return Err(IndexError::NotHttps { version: version(), url: r.url.clone() }),
     };
     // A `.bin` has no check of its own but the tag: without the index's
     // checksum a cut download would pass.
-    let want = r.md5.as_ref().ok_or_else(|| format!("firmware {}: the index gives no checksum for it", r.version))?;
+    let want = r.md5.as_ref().ok_or_else(|| IndexError::NoChecksum(version()))?;
     use md5::Digest;
     let got: String = md5::Md5::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
     if !got.eq_ignore_ascii_case(want) {
-        return Err(format!("firmware {}: the download is damaged (checksum {got}, the index says {want})", r.version));
+        return Err(IndexError::Damaged { version: version(), got, want: want.clone() });
     }
     Ok(bytes)
 }
@@ -177,13 +192,12 @@ mod tests {
         assert_eq!(r[2].changelog, "Fixed volume");
     }
 
-    /// The index as the vendor serves it, where the local copy exists.
+    /// The index as the vendor serves it.
     #[test]
+    #[ignore = "needs a copy of the vendor's index, in the folder AUDIENT_DESK_VENDOR_FILES names"]
     fn the_vendor_index_has_the_id14_mkii() {
-        let Ok(dir) = std::env::var("AUDIENT_DESK_VENDOR_FILES") else { return };
-        let path = std::path::Path::new(&dir).join("products.json");
-        let Ok(json) = std::fs::read_to_string(path) else { return };
-        let r = releases(&json, "id14-mkii").unwrap();
+        let path = std::path::Path::new(&std::env::var("AUDIENT_DESK_VENDOR_FILES").unwrap()).join("products.json");
+        let r = releases(&std::fs::read_to_string(path).unwrap(), "id14-mkii").unwrap();
         assert_eq!(r[0].version, "1.1.2");
         assert_eq!(r[0].bcd, Some(0x0112));
         assert!(r[0].url.ends_with("id14mk2_UPGRADE_firmware_v1_1_2.img?disposition=attachment"));
@@ -202,9 +216,16 @@ mod tests {
             md5: Some("900150983cd24fb0d6963f7d28e17f72".into()),
             changelog: String::new(),
         };
-        assert_eq!(download(&r).unwrap(), b"abc");
+        let index = dir.join("products.json").display().to_string();
+        assert_eq!(download(&r, &index).unwrap(), b"abc");
+        // An index from the network names no file of this machine, and
+        // nothing is fetched without https.
+        assert!(matches!(download(&r, URL), Err(IndexError::NotHttps { .. })));
+        r.url = "http://update.audient.com/f.img".into();
+        assert!(matches!(download(&r, URL), Err(IndexError::NotHttps { .. })));
+        r.url = path.display().to_string();
         r.md5 = Some("00000000000000000000000000000000".into());
-        assert!(download(&r).unwrap_err().contains("damaged"));
+        assert!(matches!(download(&r, &index), Err(IndexError::Damaged { .. })));
         let _ = std::fs::remove_dir_all(dir);
     }
 }

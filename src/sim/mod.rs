@@ -1,11 +1,12 @@
 //! A simulated iD14 MKII behind [`RawTransport`]. It follows the firmware as
-//! the protocol describes it: shadows that read back the last host write
-//! and differ from what plays after power-on (§4, §12); a state storage
-//! that the host, the knob and the buttons write and a 40 ms apply task
-//! takes to tile 1, raising the event flags (§11, §15); the monitor section,
-//! talkback and the function key (§9); meters that clear on read (§10); the
-//! clock and the optical receiver (§6); a permanent hang on the requests
-//! that stop the real card (§3); and the DFU automaton (§16).
+//! `docs/protocol-id14mk2.md` describes it: shadows that read back the last
+//! host write and differ from what plays after power-on (protocol §4, §12);
+//! a state storage that the host, the knob and the buttons write and a
+//! 40 ms apply task takes to tile 1, raising the event flags (protocol
+//! §11); the monitor section, talkback and the function key (protocol §9);
+//! meters that clear on read (protocol §10); the clock and the optical
+//! receiver (protocol §6); a permanent hang on the requests that stop the
+//! real card (protocol §3); and the DFU automaton (protocol §14).
 
 pub mod dfu;
 #[cfg(test)]
@@ -17,14 +18,16 @@ use std::time::{Duration, Instant};
 
 use crate::protocol::{REQ_CUR, REQ_MEM, RT_GET, RT_SET, Setup, bytes_i16, bytes_u32};
 use crate::transport::usb::{CardInfo, IfaceInfo};
-use crate::transport::{RawTransport, UsbError};
+use crate::transport::{RawTransport, Simulated, UsbError};
 
-pub const DESCRIPTORS: &[u8] = include_bytes!("../../tests/fixtures/id14mk2-fw1.1.2-descriptors.bin");
+pub const DESCRIPTORS: &[u8] = include_bytes!("id14mk2-fw1.1.2-descriptors.bin");
 
 const I16_FLOOR: i16 = i16::MIN;
 
-/// The firmware applies what changed in storage once per tick (protocol §15).
+/// The firmware applies what changed in storage once per tick (protocol §11).
 pub const TICK: Duration = Duration::from_millis(40);
+/// The DFU interface, which the host addresses every request to (protocol §1).
+const DFU_INTERFACE: u8 = 4;
 
 /// Role of the panel knob (protocol §9).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,7 +37,7 @@ pub enum KnobRole {
     Phones,
 }
 
-/// Storage keys (category, index, parameter), protocol §15.
+/// Storage keys (category, index, parameter), protocol §11.
 pub type Key = (u8, u8, u8);
 
 pub const CAT_OUT: u8 = 1;
@@ -156,12 +159,12 @@ impl State {
         let mut matrix = [i16::MIN + 1; 96];
         matrix[0] = 0;
         matrix[7] = 0;
-        // Tile 1: DAW 1 → Main L and DAW 2 → Main R.
+        // Tile 1: DAW 1 → Main L and DAW 2 → Main R (firmware code).
         let mut matrix_live = [i16::MIN; 96];
         matrix_live[60] = 0;
         matrix_live[67] = 0;
         let mut rec = [0u8; 13];
-        // Factory table 06..0f, 12, 13 shifted by one.
+        // Factory table 06..0f, 12, 13 shifted by one (firmware code).
         let table = [0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x12, 0x13];
         rec[..12].copy_from_slice(&table);
         rec[12] = 0x12;
@@ -173,7 +176,7 @@ impl State {
         for (i, m) in mixsel.iter_mut().enumerate() {
             *m = i as u8;
         }
-        // Storage's factory values, written as applied.
+        // Storage's factory values (firmware code), written as applied.
         let mut store = BTreeMap::new();
         for i in 0..6 {
             store.insert((CAT_OUT, i, 0), i32::from(I16_FLOOR));
@@ -282,17 +285,13 @@ impl State {
         self.store.insert(key, v);
     }
 
-    pub fn pending_events(&self) -> usize {
-        self.flags.len()
-    }
-
     fn maybe_tick(&mut self) {
         if !self.manual && self.last_tick.elapsed() >= TICK {
             self.tick();
         }
     }
 
-    /// The 40 ms apply task: what changed in storage raises
+    /// The 40 ms apply task (protocol §11): what changed in storage raises
     /// its flag and goes to tile 1, in parameter order.
     pub fn tick(&mut self) {
         self.last_tick = Instant::now();
@@ -313,8 +312,8 @@ impl State {
             copy_back |= self.apply(key, v);
         }
         if copy_back {
-            // Tile 0 reads DIM and mono back from tile 1 into storage;
-            // talkback and polarity raise their flags.
+            // Tile 0 reads DIM and mono back from tile 1 into storage
+            // (protocol §9): talkback and polarity raise their flags.
             for (key, v) in [(mon_key(0x05), self.m.dim), (mon_key(0x00), self.m.mono)] {
                 let v = i32::from(v);
                 if self.stored(key) != v {
@@ -324,7 +323,7 @@ impl State {
                 }
             }
         }
-        // The key's state follows its target's.
+        // The key's state follows its target's (firmware code).
         if let Some(want) = self.fkey_target().map(|x| self.target_state(x)) {
             let want = i32::from(want);
             if self.stored(FKEY_STATE) != want {
@@ -510,7 +509,7 @@ impl SimCard {
         // bcdDevice sits at offset 12 of the device descriptor.
         descriptors[12..14].copy_from_slice(&s.bcd.to_le_bytes());
         CardInfo {
-            vendor: 0x2708,
+            vendor: crate::profile::AUDIENT_VENDOR,
             product: 0x0008,
             bcd: s.bcd,
             serial: None,
@@ -525,10 +524,9 @@ impl SimCard {
 
     pub fn transport(&self) -> SimTransport {
         let generation = self.state().generation;
-        SimTransport { card: self.clone(), generation }
+        SimTransport { card: self.clone(), generation, timeout: crate::transport::usb::TIMEOUT }
     }
 
-    /// Cut the power: everything back to the power-on values.
     /// Power lost and back while the host kept the address, as after a
     /// suspend with reset-resume: only the power-on pattern tells.
     pub fn lose_power_keep_address(&self) {
@@ -540,6 +538,8 @@ impl SimCard {
         s.manual = manual;
     }
 
+    /// Cut the power: everything back to the power-on values, and the
+    /// card enumerates again.
     pub fn power_cycle(&self) {
         let mut s = self.state();
         let bcd = s.bcd;
@@ -642,7 +642,7 @@ impl SimCard {
         }
     }
 
-    /// Press the function key: scroll mode turns the knob
+    /// Press the function key (firmware code): scroll mode turns the knob
     /// into a wheel; any other mode toggles the key's state and writes it
     /// into the target's storage.
     pub fn press_fkey(&self) {
@@ -703,8 +703,8 @@ fn bus_gain(s: &State, col: usize, row: usize) -> f32 {
     lin(s.matrix_live[row * 6 + col]) * master(s, col)
 }
 
-/// The monitor section's two sides from a row, before the level:
-/// cue solo, polarity, mono.
+/// The monitor section's two sides from a row, before the level
+/// (firmware code): cue solo, polarity, mono.
 fn monitor_sides(s: &State, row: usize) -> (f32, f32) {
     let base = 2 * usize::from(s.m.cue_solo.min(2));
     let (mut l, r) = (bus_gain(s, base, row), bus_gain(s, base + 1, row));
@@ -762,11 +762,15 @@ fn gain(s: &State, ch: usize, row: usize) -> f32 {
 pub struct SimTransport {
     card: SimCard,
     generation: u32,
+    /// How long the host waits for a request.
+    timeout: Duration,
 }
 
 impl SimTransport {
-    pub fn card(&self) -> &SimCard {
-        &self.card
+    /// DFU requests are given longer than the others.
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
     }
 
     fn enter(&self) -> Result<MutexGuard<'_, State>, UsbError> {
@@ -789,24 +793,34 @@ impl SimTransport {
 
 enum Answer {
     Data(Vec<u8>),
-    /// The firmware did not recognise the request: STALL, no harm.
+    /// An empty data stage that the thread survives: how the DFU machine
+    /// answers a request it takes for a DNLOAD (protocol §3).
+    Empty,
+    /// No handler recognised the request. Where it goes from here depends
+    /// on the interface alone: see [`unrecognised_in`].
     Stall,
     /// The control thread stops for good.
     Hang(&'static str),
 }
 
+impl Simulated for SimTransport {}
+
 impl RawTransport for SimTransport {
     fn control_in(&mut self, setup: Setup) -> Result<Vec<u8>, UsbError> {
         let mut s = self.enter()?;
         s.received.push(setup);
-        let answer = if setup.request_type == RT_GET && setup.unit() == 0 && setup.interface() == 4 || s.mode == dfu::Mode::Dfu {
+        let answer = if setup.request_type == RT_GET && setup.unit() == 0 && setup.interface() == DFU_INTERFACE || s.mode == dfu::Mode::Dfu
+        {
             match s.dfu.control_in(setup) {
                 Ok(d) if d.len() > usize::from(setup.length) => return Err(UsbError::Other("overflow".into())),
                 Ok(d) => Answer::Data(d),
                 Err(dfu::DfuError::Stall) => Answer::Stall,
             }
         } else {
-            get(&mut s, setup)
+            match get(&mut s, setup) {
+                Answer::Stall => unrecognised_in(&mut s, setup),
+                a => a,
+            }
         };
         match answer {
             Answer::Data(d) => {
@@ -821,6 +835,7 @@ impl RawTransport for SimTransport {
                 s.buffer[..n.min(64)].copy_from_slice(&d[..n.min(64)]);
                 Ok(d[..n].to_vec())
             }
+            Answer::Empty => Ok(Vec::new()),
             Answer::Stall => Err(UsbError::Stall),
             Answer::Hang(why) => {
                 s.hung = Some(format!("{why}: {setup}"));
@@ -832,7 +847,20 @@ impl RawTransport for SimTransport {
     fn control_out(&mut self, setup: Setup, data: &[u8]) -> Result<(), UsbError> {
         let mut s = self.enter()?;
         s.received.push(setup);
-        if setup.request_type == RT_SET && setup.unit() == 0 && setup.interface() == 4 || s.mode == dfu::Mode::Dfu {
+        let to_dfu = setup.request_type == RT_SET && setup.interface() == DFU_INTERFACE;
+        let mut answer = Answer::Stall;
+        if !(to_dfu && setup.unit() == 0 || s.mode == dfu::Mode::Dfu) {
+            answer = set(&mut s, setup, data);
+        }
+        // A request no unit handler recognised is a DFU request on the DFU
+        // interface, in normal mode too, and a stall anywhere else
+        // (protocol §3).
+        if matches!(answer, Answer::Stall) && (to_dfu || s.mode == dfu::Mode::Dfu) {
+            if s.dfu.takes(setup, data) > self.timeout {
+                // The host gives up on a request the card is still busy
+                // with, and takes that for a hang.
+                return Err(UsbError::Timeout);
+            }
             let effect = s.dfu.control_out(setup, data);
             return match effect {
                 Ok(dfu::Effect::None) => Ok(()),
@@ -844,8 +872,8 @@ impl RawTransport for SimTransport {
                 Err(dfu::DfuError::Stall) => Err(UsbError::Stall),
             };
         }
-        match set(&mut s, setup, data) {
-            Answer::Data(_) => Ok(()),
+        match answer {
+            Answer::Data(_) | Answer::Empty => Ok(()),
             Answer::Stall => Err(UsbError::Stall),
             Answer::Hang(why) => {
                 s.hung = Some(format!("{why}: {setup}"));
@@ -871,6 +899,26 @@ impl SimCard {
         s.generation = generation;
         s.mode = mode;
         s.dfu = dfu;
+    }
+}
+
+/// A GET no unit handler recognised (protocol §3). Endpoint 0 looks at the
+/// interface alone: on the DFU interface the request is read as a DFU
+/// request, in normal mode too; anywhere else both directions stall and
+/// the card keeps working.
+fn unrecognised_in(s: &mut State, setup: Setup) -> Answer {
+    if setup.request_type != RT_GET || setup.interface() != DFU_INTERFACE {
+        return Answer::Stall;
+    }
+    if setup.request == dfu::DNLOAD {
+        // CUR is DNLOAD: an error state, or a begun write when the machine
+        // was idle, and an empty data stage either way.
+        s.dfu.download_without_data();
+        return Answer::Empty;
+    }
+    match s.dfu.control_in(setup) {
+        Ok(d) => Answer::Data(d),
+        Err(dfu::DfuError::Stall) => Answer::Stall,
     }
 }
 
@@ -1031,8 +1079,8 @@ fn set(s: &mut State, setup: Setup, data: &[u8]) -> Answer {
                     let Some(v) = v16 else { return Answer::Stall };
                     s.out_vol_shadow[cn] = v;
                     if cn >= 1 {
-                        // The firmware clamps the outputs to [−128, 0] dB;
-                        // the pair is linked.
+                        // The firmware clamps the outputs to [−128, 0] dB
+                        // and links the pair (firmware code).
                         let v = i32::from(v.min(0));
                         let i = cn as u8 - 1;
                         s.put((CAT_OUT, i, 0), v);
@@ -1103,7 +1151,7 @@ fn set(s: &mut State, setup: Setup, data: &[u8]) -> Answer {
 /// Take the lowest raised flag and encode it (protocol §11).
 fn pop_event(s: &mut State) -> [u8; 4] {
     let Some(key) = s.flags.pop_first() else {
-        // As recorded on the card (protocol §17).
+        // As recorded on the card (protocol §11).
         return [0, 0, 0, 0xff];
     };
     let (cat, idx, p) = key;
@@ -1149,6 +1197,28 @@ fn meter_buses(s: &mut State) -> Vec<u8> {
         out.extend(level_word(if peak > 0.0 { 20.0 * peak.log10() } else { f32::NEG_INFINITY }));
     }
     out
+}
+
+/// The simulated bus as the updater sees it.
+pub struct SimPort(pub Arc<Mutex<Vec<SimCard>>>);
+
+impl crate::firmware::dfu::Port for SimPort {
+    fn find(&mut self, vendor: u16, product: u16, socket: &str) -> Option<CardInfo> {
+        let cards = self.0.lock().unwrap();
+        cards.iter().filter(|c| c.plugged()).map(|c| c.info()).find(|i| (i.vendor, i.product, i.port.as_str()) == (vendor, product, socket))
+    }
+
+    fn open(
+        &mut self,
+        info: &CardInfo,
+        _interface: u8,
+        timeout: Duration,
+    ) -> Result<Box<dyn RawTransport>, crate::transport::usb::OpenError> {
+        let cards = self.0.lock().unwrap();
+        let card =
+            cards.iter().find(|c| c.plugged() && c.info().instance() == info.instance()).ok_or(crate::transport::usb::OpenError::Gone)?;
+        Ok(Box::new(card.transport().with_timeout(timeout)))
+    }
 }
 
 #[cfg(test)]

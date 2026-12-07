@@ -31,16 +31,16 @@ pub(super) fn selector(p: &Profile) -> Option<((u8, u8, u8), u8, u8)> {
 pub(super) fn guard_optical(p: &Profile, clock: &mut ClockSeen, reqs: &mut Vec<Request>) {
     let Some((sel, internal, _)) = selector(p) else { return };
     let Some(o) = p.file.optical.as_ref().and_then(|o| p.reg(&o.reg)) else { return };
-    let Some(at) = reqs.iter().position(|r| (r.unit, r.cs, r.cn) == (o.unit, o.cs, o.cn)) else { return };
+    let Some(at) = reqs.iter().position(|r| (r.unit(), r.cs(), r.cn()) == (o.unit, o.cs, o.cn)) else { return };
     // The same mode written again changes nothing on the card.
-    let mode = reqs[at].data.first().copied();
+    let mode = reqs[at].data().first().copied();
     if mode.is_some() && mode == clock.optical_mode {
         return;
     }
     clock.optical_mode = mode;
     // The receiver resets: what was read of the input is stale. The rule
     // selects Optical again only on a fresh read of a valid input.
-    if let Some(id) = p.file.clock_sources.get(1).and_then(|s| s.id.get()) {
+    if let Some(id) = p.file.clock_sources.get(1).map(|s| s.id) {
         clock.valid.insert(id, false);
     }
     if clock.pin != Some(internal) {
@@ -51,12 +51,12 @@ pub(super) fn guard_optical(p: &Profile, clock: &mut ClockSeen, reqs: &mut Vec<R
 
 /// The interface's rate, as the internal clock source reads it.
 pub(super) fn interface_rate(p: &Profile, c: &ClockSeen) -> Option<u32> {
-    c.rate.get(&p.file.clock_sources.first()?.id.get()?).copied()
+    c.rate.get(&p.file.clock_sources.first()?.id).copied()
 }
 
 /// The optical clock source: valid, and its rate.
 pub(super) fn optical_seen(p: &Profile, c: &ClockSeen) -> (bool, u32) {
-    let Some(id) = p.file.clock_sources.get(1).and_then(|s| s.id.get()) else { return (false, 0) };
+    let Some(id) = p.file.clock_sources.get(1).map(|s| s.id) else { return (false, 0) };
     (c.valid.get(&id).copied().unwrap_or(false), c.rate.get(&id).copied().unwrap_or(0))
 }
 
@@ -83,7 +83,7 @@ pub(super) fn clock_status(p: &Profile, c: &ClockSeen, preferred: crate::desk::C
     use crate::desk::Clock;
     use crate::ipc::ClockMessage;
     let def = p.file.clock.as_ref()?;
-    let id = |k: usize| p.file.clock_sources.get(k).and_then(|s| s.id.get());
+    let id = |k: usize| p.file.clock_sources.get(k).map(|s| s.id);
     let (internal, optical) = (id(0)?, id(1)?);
     let rate = *c.rate.get(&internal)?;
     let optical_valid = c.valid.get(&optical).copied().unwrap_or(false);

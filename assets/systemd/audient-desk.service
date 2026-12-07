@@ -13,6 +13,11 @@ RestartSec=2
 KillMode=process
 # A stop waits for a firmware update in progress (spec §6.5).
 TimeoutStopSec=5min
+# The driver needs USB, /proc, its sockets and systemctl, and none of these.
+NoNewPrivileges=yes
+LockPersonality=yes
+RestrictRealtime=yes
+SystemCallArchitectures=native
 
 [Install]
 WantedBy=graphical-session.target

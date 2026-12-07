@@ -9,8 +9,8 @@ use clap::ValueEnum;
 
 pub use args::{Cli, Cmd};
 use args::{ClipsAction, FirmwareAction, Hear, PresetAction, Switch, Target, UdevCmd};
-pub use render::{render_firmware, render_stage, render_status, side_name};
-pub use set::{Toggle, VolumeTarget, parse_db, parse_set, parse_source, volume};
+pub use render::{render_firmware, render_stage, render_status};
+pub use set::{Toggle, VolumeTarget, parse_set, volume};
 
 use crate::desk::firstrun::{self, Connected, HearSelf};
 use crate::ipc::{self, Client, Encoding, Event, Reply, Req, Status};
@@ -241,7 +241,14 @@ fn udev_install(print: bool) -> Result<()> {
         return Ok(());
     }
     std::fs::write(path, UDEV_RULE)?;
-    let ok = std::process::Command::new("udevadm").args(["control", "--reload"]).status()?.success();
-    println!("installed {}{}; replug the interface or log in again", path.display(), if ok { "" } else { " (udevadm reload failed)" });
+    // The rule is applied to a card already plugged in by a change event
+    // for it: no replug is needed.
+    let vendor = format!("--attr-match=idVendor={:04x}", crate::profile::AUDIENT_VENDOR);
+    let udevadm = |args: &[&str]| std::process::Command::new("udevadm").args(args).status().is_ok_and(|s| s.success());
+    if udevadm(&["control", "--reload"]) && udevadm(&["trigger", "--subsystem-match=usb", &vendor]) {
+        println!("installed {}", path.display());
+    } else {
+        println!("installed {}; udevadm did not apply it: replug the interface or log in again", path.display());
+    }
     Ok(())
 }

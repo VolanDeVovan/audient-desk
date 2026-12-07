@@ -20,17 +20,17 @@ pub struct WriteTarget {
 }
 
 /// One register definition of the file and the channels it is written on.
-struct Entry<'a> {
-    def: &'a RegDef,
-    cns: Vec<u8>,
-    routing: bool,
+pub(super) struct Entry<'a> {
+    pub def: &'a RegDef,
+    pub cns: Vec<u8>,
+    pub routing: bool,
     only: Option<Vec<u8>>,
 }
 
 /// Every register definition in the file with its channels: the one table
 /// the write targets and [`Profile::reg_defs`] both come from, so a
 /// register cannot be modelled and not be a target.
-fn entries<'a>(f: &'a ProfileFile) -> Vec<Entry<'a>> {
+pub(super) fn entries<'a>(f: &'a ProfileFile) -> Vec<Entry<'a>> {
     let mut out = Vec::new();
     let mut push = |def: Option<&'a RegDef>, cns: Vec<u8>, routing: bool, only: Option<Vec<u8>>| {
         if let Some(def) = def {
@@ -50,7 +50,7 @@ fn entries<'a>(f: &'a ProfileFile) -> Vec<Entry<'a>> {
     if !held.is_empty() {
         push(f.bus_master.as_ref(), held, false, Some(db_bytes(0.0)));
     }
-    push(f.routing.out_reg.as_ref(), f.outputs.iter().flat_map(|o| o.channels().to_vec()).collect(), true, None);
+    push(f.routing.out_reg.as_ref(), f.outputs.iter().flat_map(|o| o.routing_cn.clone()).collect(), true, None);
     push(f.routing.rec_reg.as_ref(), (0..f.routing.rec.channels).collect(), true, None);
 
     let m = &f.monitor;
@@ -80,7 +80,7 @@ fn entries<'a>(f: &'a ProfileFile) -> Vec<Entry<'a>> {
     // Only the channels that have the switch: a verified register is
     // verified on those (the boost on Mic 1 and 2).
     let in_cns = |has: fn(&Caps) -> bool| f.inputs.iter().filter(|i| has(&i.caps)).filter_map(|i| i.input_fu_cn).collect();
-    push(f.input_controls.polarity.as_ref(), in_cns(|c| c.polarity.get() == Some(true)), false, None);
+    push(f.input_controls.polarity.as_ref(), in_cns(|c| c.polarity), false, None);
     push(f.input_controls.gain.as_ref(), in_cns(|c| c.boost), false, None);
     push(f.function_keys.reg.as_ref(), (0..f.function_keys.count).collect(), false, None);
     if let Some(o) = &f.optical {
@@ -93,6 +93,7 @@ fn entries<'a>(f: &'a ProfileFile) -> Vec<Entry<'a>> {
 }
 
 /// Every register definition in the file, each once.
+#[cfg(test)]
 pub(super) fn reg_defs(f: &ProfileFile) -> Vec<&RegDef> {
     let mut v: Vec<&RegDef> = entries(f).into_iter().map(|e| e.def).collect();
     // The bus masters make two targets from one definition.
@@ -100,24 +101,25 @@ pub(super) fn reg_defs(f: &ProfileFile) -> Vec<&RegDef> {
     v
 }
 
-/// The write targets of a file; a register whose unit is unknown has none.
+/// The write targets of a file.
 pub(super) fn build(f: &ProfileFile) -> Vec<WriteTarget> {
     entries(f)
         .into_iter()
         .filter_map(|e| {
-            let unit = f.entities.get(&e.def.unit)?.id.get()?;
+            let unit = f.entities.get(&e.def.unit)?.id;
             Some(WriteTarget { unit, cs: e.def.cs, cns: e.cns, writable: writable(&e.def.verified), routing: e.routing, only: e.only })
         })
         .collect()
 }
 
 impl Profile {
+    #[cfg(test)]
     pub fn write_targets(&self) -> &[WriteTarget] {
         &self.targets
     }
 
     fn target(&self, req: &Request) -> Option<&WriteTarget> {
-        self.targets.iter().find(|t| t.unit == req.unit && t.cs == req.cs && t.cns.contains(&req.cn))
+        self.targets.iter().find(|t| t.unit == req.unit() && t.cs == req.cs() && t.cns.contains(&req.cn()))
     }
 
     /// Is this SET on a register the profile models?
@@ -132,20 +134,21 @@ impl Profile {
             return false;
         }
         if target.routing {
-            return req.data.first().is_some_and(|c| self.code_writable(*c));
+            return req.data().first().is_some_and(|c| self.code_writable(*c));
         }
-        target.only.as_ref().is_none_or(|v| *v == req.data)
+        target.only.as_ref().is_none_or(|v| *v == req.data())
     }
 
-    /// Clock source, sample rate, optical mode, the mixer input selector
-    /// and the line-output and input volume shadows: a `lab` confirmation
-    /// never reaches them (AGENTS.md rule 3). The daemon writes the clock
-    /// selector and the optical mode as verified codes, under the rules of
-    /// spec §6.6.
+    /// The clock selector, the clock sources, the optical mode and the
+    /// unit of the event read, which also holds the sample rate: `lab`
+    /// writes none of them and its confirmation never reaches them
+    /// (AGENTS.md rule 3). The daemon writes the clock selector and the
+    /// optical mode as verified codes, under the rules of spec §6.6.
     pub fn lab_never(&self, req: &Request) -> bool {
-        matches!(req.unit, 0x01 | 0x28 | 0x29 | 0x2c | 0x32)
-            || (req.unit == 0x3e && req.cs != 6)
-            || (req.unit == 0x0a && req.cn <= 4)
-            || (req.unit == 0x0b && matches!(req.cs, 1 | 2))
+        let f = &self.file;
+        let roles =
+            [f.clock.as_ref().map(|c| &c.selector.unit), f.optical.as_ref().map(|o| &o.reg.unit), f.events.as_ref().map(|e| &e.unit)];
+        let units = roles.into_iter().flatten().filter_map(|role| self.unit(role));
+        units.chain(f.clock_sources.iter().map(|c| c.id)).any(|u| u == req.unit())
     }
 }

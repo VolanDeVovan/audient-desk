@@ -20,14 +20,40 @@ use crate::transport::{Link, LinkError, Policy};
 /// Raw PipeWire nodes of the card (spec §9).
 pub const RAW_SINK: &str = "alsa_output.hw_iD14_0";
 pub const RAW_SOURCE: &str = "alsa_input.hw_iD14_0";
-/// Record channel 11 (`0x34` CN 10) is switched to the code under test.
-pub const PROBE_CN: u8 = 10;
-/// What `0x34` CN 10 carries in normal use: Main L, the loopback.
-pub const PROBE_RESTORE: u8 = 0x12;
+
+/// The record channel switched to the code under test: the first
+/// loop-back channel (record channel 11 of the iD14 MKII), which carries
+/// no input of its own.
+#[derive(Debug, Clone, Copy)]
+pub struct RecordProbe {
+    unit: u8,
+    cs: u8,
+    cn: u8,
+}
+
+impl RecordProbe {
+    pub fn of(p: &Profile) -> Result<Self> {
+        let reg = p.reg_opt(&p.file.routing.rec_reg).ok_or_else(|| anyhow!("this model has no record routing"))?;
+        let [cn, _] = p.file.routing.rec.loopback_cn.ok_or_else(|| anyhow!("this model has no loop-back channel"))?;
+        Ok(RecordProbe { unit: reg.unit, cs: reg.cs, cn })
+    }
+
+    /// The record channel, 0-based.
+    pub fn channel(&self) -> usize {
+        usize::from(self.cn)
+    }
+
+    pub fn get(&self) -> Request {
+        Request::get(self.unit, self.cs, self.cn, 1)
+    }
+
+    pub fn set(&self, code: u8) -> Request {
+        Request::set(self.unit, self.cs, self.cn, vec![code])
+    }
+}
 
 pub struct Bench {
     pub link: Link,
-    pub info: CardInfo,
     _lock: Lock,
 }
 
@@ -46,25 +72,25 @@ pub fn open() -> Result<Bench> {
     if policy != Policy::Full {
         eprintln!("standing: {standing:?}; lab follows the same policy ({policy:?})");
     }
-    let iface = profile.interface().ok_or_else(|| anyhow!("profile has no control interface"))?;
-    let raw = UsbRaw::open(&info, iface).context("opening the DFU interface")?;
-    let link =
-        Link::new(Box::new(raw), profile, policy).map_err(|e| anyhow!("{e}"))?.with_halt_marker(runtime::halt_marker(&info.instance()));
+    let raw = UsbRaw::open(&info, profile.interface()).context("opening the DFU interface")?;
+    let link = Link::new(Box::new(raw), profile, policy).with_halt_marker(runtime::halt_marker(&info.instance()));
     if let Some(why) = link.halted() {
         bail!("this card stopped responding earlier ({why}); replug its USB cable");
     }
     eprintln!("If the card stops responding, the cure is to replug its USB cable.");
-    Ok(Bench { link, info, _lock: lock })
+    Ok(Bench { link, _lock: lock })
 }
 
-/// Every GET of the safe list once, except the destructive event read.
+/// Every GET of the safe list once, except the event read, which takes the
+/// flag it returns.
 pub fn probe_requests(profile: &Profile) -> Vec<Request> {
+    let events = profile.file.events.as_ref().and_then(|e| Some((profile.unit(&e.unit)?, e.cs)));
     let mut out = Vec::new();
     for row in profile.safe.rows() {
         for &cs in &row.cs {
             for cn in row.cn.0..=row.cn.1 {
                 match row.dir {
-                    Dir::Get if !(row.unit == 0x3e && cs == 6) => out.push(Request::get(row.unit, cs, cn, row.len)),
+                    Dir::Get if events != Some((row.unit, cs)) => out.push(Request::get(row.unit, cs, cn, row.len)),
                     Dir::GetMem => out.push(Request::get_mem(row.unit, cn, row.len)),
                     _ => {}
                 }
@@ -103,10 +129,13 @@ const SILENT_FLAGS: usize = 8;
 
 /// Read up to `max` event flags until the card reports none.
 pub fn drain_events(link: &mut Link, max: usize) -> Result<Vec<[u8; 4]>> {
+    let p = link.profile().clone();
+    let ev = p.file.events.as_ref().ok_or_else(|| anyhow!("this model has no event read"))?;
+    let read = Request::get(p.unit(&ev.unit).ok_or_else(|| anyhow!("no unit {}", ev.unit))?, ev.cs, 0, ev.len);
     let mut out = Vec::new();
     let mut empty = 0;
     for _ in 0..max {
-        let d = link.send(&Request::get(0x3e, 6, 0, 4))?;
+        let d = link.send(&read)?;
         let ev = [d[0], d[1], d[2], d[3]];
         if ev[3] == 0xff {
             empty += 1;
@@ -171,8 +200,8 @@ pub struct Measure {
     pub peak: f32,
 }
 
-/// Switch record channel 11 to `code`, play the tone, measure, restore.
-/// `0x34` CN 10 goes back to 0x12 also when the measurement fails.
+/// Switch the record probe to `code`, play the tone, measure, restore.
+/// The probe goes back to the code it had, also when the measurement fails.
 pub fn measure_code(link: &mut Link, code: u8, cfg: &LoopConfig, confirmed: bool) -> Result<Measure> {
     // Ctrl-C or a TERM during the capture ends the capture, not the
     // process, so the restore below still goes out.
@@ -181,19 +210,20 @@ pub fn measure_code(link: &mut Link, code: u8, cfg: &LoopConfig, confirmed: bool
         .into_iter()
         .map(|s| signal_hook::flag::register(s, stop.clone()))
         .collect::<std::io::Result<_>>()?;
-    let set = Request::set(0x34, 6, PROBE_CN, vec![code]);
-    let result = write(link, set, confirmed).and_then(|()| play_and_capture(cfg, &stop));
-    let restore = link.send(&Request::set(0x34, 6, PROBE_CN, vec![PROBE_RESTORE]));
+    let probe = RecordProbe::of(link.profile())?;
+    let before = link.send(&probe.get()).context("reading the record probe")?;
+    let result = write(link, probe.set(code), confirmed).and_then(|()| play_and_capture(cfg, &stop));
+    let restore = link.send(&probe.set(before[0]));
     for id in ids {
         signal_hook::low_level::unregister(id);
     }
     let samples = result?;
-    restore.context("restoring record channel 11 to 0x12")?;
-    let ch11: Vec<f32> = samples.iter().map(|f| f[10]).collect();
+    restore.with_context(|| format!("restoring the record probe to 0x{:02x}", before[0]))?;
+    let probed: Vec<f32> = samples.iter().filter_map(|f| f.get(probe.channel()).copied()).collect();
     Ok(Measure {
-        tone_db: goertzel_db(&ch11, cfg.freq, cfg.rate as f32),
-        rms_db: rms_db(&ch11),
-        peak: ch11.iter().fold(0.0f32, |a, b| a.max(b.abs())),
+        tone_db: goertzel_db(&probed, cfg.freq, cfg.rate as f32),
+        rms_db: rms_db(&probed),
+        peak: probed.iter().fold(0.0f32, |a, b| a.max(b.abs())),
     })
 }
 
@@ -379,7 +409,7 @@ pub fn run(cmd: LabCmd) -> Result<()> {
                 bail!("the tone level is −30 dBFS or lower");
             }
             let cfg = LoopConfig { tone_channel: channel.saturating_sub(1), level_dbfs: level, ..Default::default() };
-            let req = Request::set(0x34, 6, PROBE_CN, vec![code]);
+            let req = RecordProbe::of(link.profile())?.set(code);
             let confirmed =
                 matches!(link.check(&req), Err(profile::Refusal::NotVerified)) && confirm(&format!("Code 0x{code:02x} is not verified."));
             let m = measure_code(link, code, &cfg, confirmed)?;
@@ -407,8 +437,8 @@ mod tests {
     fn probe_skips_the_event_read() {
         let p = profile::by_model("id14mk2").unwrap();
         let reqs = probe_requests(&p);
-        assert!(!reqs.iter().any(|r| r.unit == 0x3e && r.cs == 6));
+        assert!(!reqs.iter().any(|r| r.unit() == 0x3e && r.cs() == 6), "protocol §11: the event read");
         assert!(reqs.iter().all(|r| p.safe.check(r).is_ok()));
-        assert!(reqs.iter().any(|r| r.dir == Dir::GetMem));
+        assert!(reqs.iter().any(|r| r.dir() == Dir::GetMem));
     }
 }

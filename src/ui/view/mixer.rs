@@ -94,10 +94,6 @@ pub(super) fn tally<'a>(plays: [bool; 4], color: Color, size: f32) -> Element<'a
     r.into()
 }
 
-pub(super) fn lit(on: bool, c: Color, fg: Color) -> Option<(Color, Color)> {
-    on.then_some((c, fg))
-}
-
 impl App {
     /// Keys reach the mixer: no sheet over it, no field typed in.
     pub(super) fn keys_to_mixer(&self) -> bool {
@@ -273,7 +269,7 @@ impl App {
             .width(36)
             .height(24)
             .padding(0)
-            .style(theme::key(lit(st.mute, MUTE, Color::WHITE), true))
+            .style(theme::key(st.mute.then_some((MUTE, Color::WHITE))))
             .on_press(Message::Apply(Op::Mute { input: input.clone(), on: !st.mute }));
         let mut keys = row![mute].spacing(6);
         // Solo works on Main mix only, so it is only there (spec §8.2).
@@ -283,7 +279,7 @@ impl App {
                     .width(36)
                     .height(24)
                     .padding(0)
-                    .style(theme::key(lit(st.solo, SOLO, DARK), true))
+                    .style(theme::key(st.solo.then_some((SOLO, DARK))))
                     .on_press(Message::Solo(input.clone(), st.solo)),
             );
         }
@@ -396,7 +392,7 @@ impl App {
                         .width(Length::Fill)
                         .height(24)
                         .padding(0)
-                        .style(theme::key(lit(on, SOLO, DARK), true))
+                        .style(theme::key(on.then_some((SOLO, DARK))))
                         .on_press(Message::Apply(solo_op(on))),
                 )
                 .padding([2, 7]),

@@ -8,7 +8,7 @@ mod messages;
 mod status;
 mod wire;
 
-pub use client::{Client, ClientError, REPLY_TIMEOUT, connect};
+pub use client::{Client, ClientError, connect, restart_driver};
 pub use messages::*;
 pub use status::*;
 pub use wire::*;

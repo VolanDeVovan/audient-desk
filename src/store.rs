@@ -1,15 +1,14 @@
 //! State, presets and settings on disk (spec §5.5). Every file carries a
-//! schema version, is written through a temporary file and `rename`, and an
-//! unreadable file is renamed to `.broken` and replaced by defaults.
+//! schema version and is kept as [`crate::toml_file`] keeps one.
 
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize};
 
 use crate::desk::Desk;
 use crate::desk::preset::Preset;
 use crate::profile::Profile;
+use crate::toml_file::{Error, Loaded, load, quarantine, save};
 
 pub const SCHEMA: u32 = 1;
 
@@ -20,11 +19,9 @@ pub struct DeviceFile {
     /// The first run was finished in the window: the daemon may write.
     pub first_run_done: bool,
     /// The preset last loaded or saved, for the "changed" mark.
-    #[serde(default)]
     pub preset: Option<String>,
     pub desk: Desk,
     /// The desk the first run wrote: what Reset returns to (spec §8.5).
-    #[serde(default)]
     pub first_run_desk: Option<Desk>,
 }
 
@@ -51,20 +48,6 @@ impl Default for Settings {
     }
 }
 
-#[derive(Debug, thiserror::Error)]
-pub enum StoreError {
-    #[error("{path}: {source}")]
-    Io { path: PathBuf, source: std::io::Error },
-    #[error("{path} could not be read and was renamed to {broken}")]
-    Broken { path: PathBuf, broken: PathBuf },
-}
-
-/// The result of a load: the value and, if the file was broken, why.
-pub struct Loaded<T> {
-    pub value: Option<T>,
-    pub broken: Option<PathBuf>,
-}
-
 #[derive(Debug, Clone)]
 pub struct Store {
     root: PathBuf,
@@ -77,10 +60,6 @@ impl Store {
 
     pub fn default_location() -> Self {
         Store::new(crate::runtime::config_dir())
-    }
-
-    pub fn root(&self) -> &Path {
-        &self.root
     }
 
     /// The state of the model's card: the driver serves one card, so one
@@ -109,16 +88,12 @@ impl Store {
         l
     }
 
-    pub fn save_device(&self, p: &Profile, f: &DeviceFile) -> Result<(), StoreError> {
+    pub fn save_device(&self, p: &Profile, f: &DeviceFile) -> Result<(), Error> {
         save(&self.device_path(p.model()), f)
     }
 
     pub fn load_settings(&self) -> Loaded<Settings> {
         load(&self.settings_path(), |s: &Settings| s.schema == SCHEMA)
-    }
-
-    pub fn save_settings(&self, s: &Settings) -> Result<(), StoreError> {
-        save(&self.settings_path(), s)
     }
 
     /// Saved presets of a model, by name.
@@ -133,13 +108,13 @@ impl Store {
         out
     }
 
-    pub fn save_preset(&self, preset: &Preset) -> Result<(), StoreError> {
+    pub fn save_preset(&self, preset: &Preset) -> Result<(), Error> {
         save(&self.preset_path(&preset.model, &preset.name), preset)
     }
 
-    pub fn delete_preset(&self, model: &str, name: &str) -> Result<(), StoreError> {
+    pub fn delete_preset(&self, model: &str, name: &str) -> Result<(), Error> {
         let path = self.preset_path(model, name);
-        std::fs::remove_file(&path).map_err(|source| StoreError::Io { path, source })
+        std::fs::remove_file(&path).map_err(|source| Error { path, source })
     }
 }
 
@@ -159,24 +134,7 @@ fn file_stem(name: &str) -> String {
     s
 }
 
-/// Load a TOML file. A missing file is `None`; a file that does not parse
-/// or fails `ok` is renamed to `.broken`.
-pub fn load<T: DeserializeOwned>(path: &Path, ok: impl Fn(&T) -> bool) -> Loaded<T> {
-    let text = match std::fs::read_to_string(path) {
-        Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Loaded { value: None, broken: None },
-        Err(_) => return Loaded { value: None, broken: quarantine(path) },
-    };
-    match toml::from_str::<T>(&text) {
-        Ok(v) if ok(&v) => Loaded { value: Some(v), broken: None },
-        Ok(_) | Err(_) => {
-            tracing::warn!("{} could not be read; starting with defaults", path.display());
-            Loaded { value: None, broken: quarantine(path) }
-        }
-    }
-}
-
-/// A preset file of this schema or an older one; one that does not parse is
+/// A preset file; one that does not parse is
 /// renamed to `.broken`, one of another model is left alone.
 fn load_preset(path: &Path, model: &str) -> Option<Preset> {
     let text = std::fs::read_to_string(path).ok()?;
@@ -188,35 +146,6 @@ fn load_preset(path: &Path, model: &str) -> Option<Preset> {
             None
         }
     }
-}
-
-fn quarantine(path: &Path) -> Option<PathBuf> {
-    let mut broken = path.with_extension("toml.broken");
-    let mut n = 1;
-    while broken.exists() {
-        broken = path.with_extension(format!("toml.broken.{n}"));
-        n += 1;
-    }
-    std::fs::rename(path, &broken).ok().map(|()| broken)
-}
-
-/// Write through a temporary file in the same directory and rename it over
-/// the target, so a crash leaves either the old or the new file.
-pub fn save<T: Serialize>(path: &Path, value: &T) -> Result<(), StoreError> {
-    let io = |source| StoreError::Io { path: path.to_path_buf(), source };
-    let text = toml::to_string_pretty(value).map_err(|e| io(std::io::Error::other(e)))?;
-    let dir = path.parent().unwrap_or(Path::new("."));
-    std::fs::create_dir_all(dir).map_err(io)?;
-    let tmp = dir.join(format!(".{}.tmp-{}", path.file_name().unwrap().to_string_lossy(), std::process::id()));
-    let mut f = std::fs::File::create(&tmp).map_err(io)?;
-    f.write_all(text.as_bytes()).map_err(io)?;
-    f.sync_all().map_err(io)?;
-    drop(f);
-    std::fs::rename(&tmp, path).map_err(io)?;
-    if let Ok(d) = std::fs::File::open(dir) {
-        let _ = d.sync_all();
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -260,7 +189,7 @@ mod tests {
         let l = s.load_device(&p);
         assert_eq!(l.value.unwrap(), f);
         assert!(l.broken.is_none());
-        let _ = std::fs::remove_dir_all(s.root());
+        let _ = std::fs::remove_dir_all(&s.root);
     }
 
     #[test]
@@ -278,7 +207,7 @@ mod tests {
         // A second broken file does not overwrite the first.
         std::fs::write(&path, "x").unwrap();
         assert_ne!(s.load_device(&p).broken.unwrap(), path.with_extension("toml.broken"));
-        let _ = std::fs::remove_dir_all(s.root());
+        let _ = std::fs::remove_dir_all(&s.root);
     }
 
     /// A state file as an install in use holds it; it carries a `port` key
@@ -297,7 +226,7 @@ mod tests {
         assert_eq!(f.preset.as_deref(), Some("Everyday"));
         assert_eq!(f.desk.inputs[0].sends[1].level, -8.0);
         assert_eq!(f.desk.monitor.level, -78.0);
-        let _ = std::fs::remove_dir_all(s.root());
+        let _ = std::fs::remove_dir_all(&s.root);
     }
 
     #[test]
@@ -314,7 +243,7 @@ mod tests {
         };
         s.save_device(&p, &f).unwrap();
         assert!(s.load_device(&p).value.is_none());
-        let _ = std::fs::remove_dir_all(s.root());
+        let _ = std::fs::remove_dir_all(&s.root);
     }
 
     #[test]

@@ -3,6 +3,8 @@
 //! button styles built from them.
 
 use std::borrow::Cow;
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::sync::OnceLock;
 
 use iced::widget::text::LineHeight;
@@ -107,7 +109,7 @@ pub fn mono<'a>(s: impl text::IntoFragment<'a>) -> iced::widget::Text<'a> {
 // ---- icons ------------------------------------------------------------------
 
 /// The artifact's icons: 24×24 strokes in white, recolored when drawn.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Icon {
     Chevron,
     ChevronRight,
@@ -122,7 +124,6 @@ pub enum Icon {
     Knob,
     Mute,
     Sound,
-    Link,
     Unplugged,
     Lock,
     Grid,
@@ -131,36 +132,9 @@ pub enum Icon {
     Warning,
     Usb,
     Refresh,
-    Pencil,
 }
 
 impl Icon {
-    const ALL: [Icon; 23] = [
-        Icon::Chevron,
-        Icon::ChevronRight,
-        Icon::Check,
-        Icon::Undo,
-        Icon::Redo,
-        Icon::Phones,
-        Icon::Speaker,
-        Icon::Speaker2,
-        Icon::Computer,
-        Icon::Mic,
-        Icon::Knob,
-        Icon::Mute,
-        Icon::Sound,
-        Icon::Link,
-        Icon::Unplugged,
-        Icon::Lock,
-        Icon::Grid,
-        Icon::Vm,
-        Icon::Question,
-        Icon::Warning,
-        Icon::Usb,
-        Icon::Refresh,
-        Icon::Pencil,
-    ];
-
     fn body(self) -> &'static str {
         match self {
             Icon::Chevron => r#"<path d="M7 10l5 5 5-5"/>"#,
@@ -184,9 +158,6 @@ impl Icon {
             Icon::Knob => r#"<circle cx="12" cy="12" r="8"/><path d="M12 12l3.5-3.5"/>"#,
             Icon::Mute => r#"<path d="M4 10v4h3l5 4V6L7 10z"/><path d="M16 9.5l5 5"/><path d="M21 9.5l-5 5"/>"#,
             Icon::Sound => r#"<path d="M4 10v4h3l5 4V6L7 10z"/><path d="M16 9a4 4 0 0 1 0 6"/><path d="M18.5 6.5a8 8 0 0 1 0 11"/>"#,
-            Icon::Link => {
-                r#"<path d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1"/><path d="M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1"/>"#
-            }
             Icon::Unplugged => {
                 r#"<path d="M9 3v5"/><path d="M15 3v5"/><path d="M6 8h12v3a6 6 0 0 1-12 0z"/><path d="M12 17v4"/><path d="M3 3l18 18"/>"#
             }
@@ -205,26 +176,25 @@ impl Icon {
                 r#"<path d="M12 21V5"/><path d="M9.5 7.5L12 4l2.5 3.5"/><path d="M12 15l-4-3V9"/><circle cx="8" cy="8" r="1"/><path d="M12 17l4-3v-2"/><rect x="15" y="10" width="2" height="2"/>"#
             }
             Icon::Refresh => r#"<path d="M20 12a8 8 0 1 1-2.6-5.9"/><path d="M20 4v5h-5"/>"#,
-            Icon::Pencil => r#"<path d="M4 20h4L19 9l-4-4L4 16z"/><path d="M13.5 6.5l4 4"/>"#,
         }
     }
 
-    /// Parsed once: a handle made per frame would be hashed per frame.
+    /// Parsed once each: a handle made per frame would be hashed per frame.
     fn handle(self) -> svg::Handle {
-        static HANDLES: OnceLock<Vec<svg::Handle>> = OnceLock::new();
-        let all = HANDLES.get_or_init(|| {
-            Icon::ALL
-                .iter()
-                .map(|i| {
+        thread_local! {
+            static HANDLES: RefCell<HashMap<Icon, svg::Handle>> = RefCell::default();
+        }
+        HANDLES.with_borrow_mut(|all| {
+            all.entry(self)
+                .or_insert_with(|| {
                     let src = format!(
                         r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">{}</svg>"##,
-                        i.body()
+                        self.body()
                     );
                     svg::Handle::from_memory(src.into_bytes())
                 })
-                .collect()
-        });
-        all[Icon::ALL.iter().position(|i| *i == self).unwrap_or(0)].clone()
+                .clone()
+        })
     }
 }
 
@@ -347,10 +317,9 @@ pub fn seg(on: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
 }
 
 /// A square key on a strip: mute or solo.
-pub fn key(lit: Option<(Color, Color)>, available: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+pub fn key(lit: Option<(Color, Color)>) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_, s| match lit {
         Some((bg, fg)) => plain(Some(bg), fg, 4.0),
-        None if !available => button::Style { border: Border { color: LINE, width: 1.0, radius: 4.0.into() }, ..plain(None, NA, 4.0) },
         None => plain(Some(if hovered(s) { CTL_H } else { CTL }), if hovered(s) { TX } else { TX2 }, 4.0),
     }
 }

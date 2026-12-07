@@ -1,7 +1,7 @@
-# Audient iD14 MKII. Every number comes from docs/protocol-id14mk2.md; the
-# section named in `source` holds the evidence. `verified` is set for what was
-# tested on the owner's card and for what the firmware and app code prove
-# (`method = "firmware"`, protocol §13, docs/profiles.md §2.1).
+# Audient iD14 MKII. Every number comes from docs/protocol-id14mk2.md, in the
+# section `source` names. `verified` is set for what was tested on the card
+# and for what the firmware and app code prove (`method = "firmware"`); the
+# methods are in profiles §2.
 
 schema = 1
 
@@ -11,7 +11,6 @@ name = "iD14 MKII"
 app_name = "iD14-MkII"
 usb = { vendor = 0x2708, product = 0x0008 }
 tested_firmware = ["1.1.2"]
-sample_rates = [44100, 48000, 88200, 96000]
 control_interface = 4
 pipewire_card = "usb-Audient_Audient_iD14-00"
 update_slug = "id14-mkii"
@@ -45,7 +44,7 @@ row = 0
 source_code = 0x06
 pair = "mics"
 input_fu_cn = 1
-caps = { boost = true, polarity = true, pad = "none", phantom = "hardware", hpf = "none", di = false }
+caps = { boost = true, polarity = true, phantom = "hardware" }
 
 [[inputs]]
 key = "mic2"
@@ -56,7 +55,7 @@ row = 1
 source_code = 0x07
 pair = "mics"
 input_fu_cn = 2
-caps = { boost = true, polarity = true, pad = "none", phantom = "hardware", hpf = "none", di = false }
+caps = { boost = true, polarity = true, phantom = "hardware" }
 
 [[inputs]]
 key = "digi1"
@@ -314,7 +313,7 @@ unit = "mixer"
 cs = 0x01
 enc = { db256 = { min = -128.0, max = 6.0 } }
 read = "shadow"
-source = "protocol §7; app code; firmware code"
+source = "protocol §7; the vendor app; firmware code"
 verified = { date = "2026-12-06", method = "loopback" }
 
 [bus_master]
@@ -322,7 +321,7 @@ unit = "bus_fu"
 cs = 0x02
 enc = { db256 = { min = -128.0, max = 0.0 } }
 read = "shadow"
-source = "protocol §9; app code; firmware code"
+source = "protocol §9; the vendor app; firmware code"
 verified = { date = "2026-12-06", method = "loopback" }
 
 [routing.out_reg]
@@ -330,10 +329,10 @@ unit = "out_routing"
 cs = 0x06
 enc = "u8"
 read = "shadow"
-source = "protocol §8; app code; firmware code"
-# Never written by our tests: the owner listens through it. BiD wrote it on
-# this card for two days and the owner heard the result (protocol §13); the
-# codes themselves are verified through 0x34, which has the same input pins.
+source = "protocol §8; the vendor app; firmware code"
+# No test writes it: someone may be listening through it. Another program
+# wrote it on the card and the result was heard (protocol §13); the codes
+# themselves are verified through 0x34, which has the same input pins.
 verified = { date = "2026-12-06", method = "listening" }
 
 [routing.rec_reg]
@@ -513,12 +512,11 @@ verified = { date = "2026-12-06", method = "loopback" }
 [[routing.codes]]
 value = 0xff
 means = "none"
-# Loop 2026-12-06: not silence but a constant 0.25 (−12 dBFS DC) on the
-# record channel. The product never writes it.
-source = "protocol §8; app"
+# Not silence: a constant 0.25 (−12 dBFS DC) on the record channel
+# (protocol §8). The product never writes it.
+source = "protocol §8; the vendor app"
 
 [routing.out]
-daw_thru = true
 main = { line = [0x1b, 0x1c], phones = [0x1f, 0x20] }
 alt = [0x1d, 0x1e]
 cue = { a = [0x14, 0x15], b = [0x16, 0x17] }
@@ -542,32 +540,32 @@ alt_trim = { unit = "monitor", cs = 0x17, cn = 1, enc = { db256 = { min = -12.0,
 mono = { unit = "monitor", cs = 0x00, cn = 0, enc = "bool8", read = "truth", source = "protocol §9", verified = { date = "2026-12-06", method = "loopback" } }
 mono_mode = { unit = "monitor", cs = 0x01, cn = 0, enc = { u8 = { max = 2 } }, read = "truth", source = "protocol §9", verified = { date = "2026-12-06", method = "loopback" } }
 polarity = { unit = "monitor", cs = 0x03, cn = 0, enc = "bool8", read = "truth", source = "protocol §9", verified = { date = "2026-12-06", method = "loopback", note = "(L-R)/2 on both speakers; turns mono on with it" } }
-talkback = { unit = "monitor", cs = 0x07, cn = 0, enc = "bool8", read = "truth", source = "protocol §9; app code; firmware code", verified = { date = "2026-12-06", method = "firmware" } }
-talkback_src = { unit = "monitor", cs = 0x08, cn = 0, enc = "u8", read = "forbidden", source = "protocol §9; app code; firmware code", verified = { date = "2026-12-06", method = "firmware" } }
+talkback = { unit = "monitor", cs = 0x07, cn = 0, enc = "bool8", read = "truth", source = "protocol §9; the vendor app; firmware code", verified = { date = "2026-12-06", method = "firmware" } }
+talkback_src = { unit = "monitor", cs = 0x08, cn = 0, enc = "u8", read = "forbidden", source = "protocol §9; the vendor app; firmware code", verified = { date = "2026-12-06", method = "firmware" } }
 cue_solo = { unit = "monitor", cs = 0x15, cn = 0, enc = { u8 = { max = 2 } }, read = "truth", source = "protocol §9", verified = { date = "2026-12-06", method = "loopback", note = "speakers and the phones feed play Cue A or B" } }
 phones_level = { unit = "output_fu", cs = 0x02, cn = 5, enc = { db256 = { min = -128.0, max = 0.0 } }, read = "shadow", source = "protocol §9; FU 0x0a CN 5 + 2k, the pair repeats on CN + 1", verified = { date = "2026-12-06", method = "loopback", note = "write and read back on the card; the effect on the DAC is firmware code (protocol §9)" } }
 phones_mute = { unit = "output_fu", cs = 0x01, cn = 5, enc = "bool8", read = "truth", source = "protocol §9", verified = { date = "2026-12-06", method = "loopback", note = "write and read back on the card; the effect on the DAC is firmware code (protocol §9)" } }
 
 [input_controls]
-polarity = { unit = "input_fu", cs = 0x0d, enc = "bool8", read = "shadow", source = "protocol §5; app code; firmware code", verified = { date = "2026-12-06", method = "firmware" } }
-gain = { unit = "input_fu", cs = 0x0b, enc = { db256 = { min = -10.0, max = 10.0 } }, read = "shadow", source = "protocol §5; app code", verified = { date = "2026-12-06", method = "loopback", note = "+10 dB on Mic 1 and Mic 2 raises the noise floor by 10 dB" } }
+polarity = { unit = "input_fu", cs = 0x0d, enc = "bool8", read = "shadow", source = "protocol §5; the vendor app; firmware code", verified = { date = "2026-12-06", method = "firmware" } }
+# The boost is off or on: 0 or 2560, 0 dB or +10 dB in 1/256 dB.
+gain = { unit = "input_fu", cs = 0x0b, enc = "i16", read = "shadow", source = "protocol §5; the vendor app", verified = { date = "2026-12-06", method = "loopback", note = "+10 dB on Mic 1 and Mic 2 raises the noise floor by 10 dB" } }
 
 [optical]
-reg = { unit = "optical_in", cs = 0x00, cn = 0, enc = "bytes4", read = "truth", source = "protocol §6; app code; firmware code; written only while the clock selector is Internal", verified = { date = "2026-12-06", method = "firmware" } }
+reg = { unit = "optical_in", cs = 0x00, cn = 0, enc = "bytes4", read = "truth", source = "protocol §6; the vendor app; firmware code; written only while the clock selector is Internal", verified = { date = "2026-12-06", method = "firmware" } }
 adat = 0
 spdif = 1
 
 # The clock selector: the last value written, not the clock in use (protocol
 # §6). Written only under the preconditions of protocol §6.
 [clock]
-selector = { unit = "clock_select", cs = 0x01, cn = 0, enc = { u8 = { max = 2 } }, read = "shadow", source = "protocol §6; app code; firmware code", verified = { date = "2026-12-06", method = "firmware" } }
+selector = { unit = "clock_select", cs = 0x01, cn = 0, enc = "u8", read = "shadow", source = "protocol §6; the vendor app; firmware code", verified = { date = "2026-12-06", method = "firmware" } }
 internal = 1
 optical = 2
 
 [function_keys]
 count = 1
-reg = { unit = "monitor", cs = 0x10, cn = 0, enc = "i16", read = "forbidden", source = "protocol §9; app code; firmware code", verified = { date = "2026-12-06", method = "firmware" } }
-defaults = [-1]
+reg = { unit = "monitor", cs = 0x10, cn = 0, enc = "i16", read = "forbidden", source = "protocol §9; the vendor app; firmware code", verified = { date = "2026-12-06", method = "firmware" } }
 forbidden = []
 codes = { scroll = -1, mono = 0x00, difference = 0x03, quieter = 0x05, talkback = 0x07, second_speakers = 0x0c }
 
@@ -760,13 +758,13 @@ unit = 0x33
 cs = [6]
 cn = [0, 5]
 len = 1
-values = { codes = true }
+values = "codes"
 [[safe.set]]
 unit = 0x34
 cs = [6]
 cn = [0, 11]
 len = 1
-values = { codes = true }
+values = "codes"
 [[safe.set]]
 unit = 0x36
 cs = [0, 3, 4, 5, 7, 0x0c]

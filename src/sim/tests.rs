@@ -6,7 +6,7 @@ fn get(t: &mut SimTransport, r: Request) -> Vec<u8> {
 }
 
 fn set(t: &mut SimTransport, r: Request) {
-    t.control_out(r.setup(4), &r.data).unwrap()
+    t.control_out(r.setup(4), r.data()).unwrap()
 }
 
 fn ev(t: &mut SimTransport) -> [u8; 4] {
@@ -382,11 +382,34 @@ fn zero_length_answer_hangs() {
     assert!(card.is_hung());
 }
 
+/// Protocol §3: no handler knows `0x36` CS `0x19`, so Endpoint 0 goes by
+/// the interface. On the DFU interface the GET CUR is a DNLOAD to the DFU
+/// machine: an empty data stage and an error state, and the card works on.
 #[test]
-fn unknown_request_stalls_without_harm() {
+fn an_unknown_request_on_the_dfu_interface_reaches_the_dfu_machine() {
     let card = SimCard::manual();
     let mut t = card.transport();
-    assert_eq!(t.control_in(Request::get(0x36, 0x19, 0, 1).setup(4)), Err(UsbError::Stall));
+    assert_eq!(t.control_in(Request::get(0x36, 0x19, 0, 1).setup(4)), Ok(vec![]));
+    assert!(!card.is_hung());
+    assert_eq!(card.state().dfu.state, dfu::ERROR);
+    assert_eq!(get(&mut t, Request::get(0x36, 0x04, 0, 1)), [0]);
+}
+
+/// MEM on a unit without memory is GETSTATUS there: six bytes, harmless.
+#[test]
+fn an_unknown_mem_read_on_the_dfu_interface_is_a_status_read() {
+    let card = SimCard::manual();
+    let mut t = card.transport();
+    assert_eq!(t.control_in(Request::get_mem(0x36, 0, 6).setup(4)), Ok(vec![0, 0, 0, 0, dfu::APP_IDLE, 0]));
+    assert!(!card.is_hung());
+}
+
+#[test]
+fn an_unknown_request_on_another_interface_stalls_without_harm() {
+    let card = SimCard::manual();
+    let mut t = card.transport();
+    assert_eq!(t.control_in(Request::get(0x36, 0x19, 0, 1).setup(0)), Err(UsbError::Stall));
+    assert_eq!(t.control_out(Request::set(0x36, 0x19, 0, vec![1]).setup(0), &[1]), Err(UsbError::Stall));
     assert!(!card.is_hung());
 }
 

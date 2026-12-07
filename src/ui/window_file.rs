@@ -23,7 +23,7 @@ pub(super) fn load_width() -> f32 {
 
 pub(super) fn save_width(w: f32) {
     let f = WindowFile { side_width: Some(w.round()) };
-    if let Err(e) = crate::store::save(&window_path(), &f) {
+    if let Err(e) = crate::toml_file::save(&window_path(), &f) {
         tracing::warn!("{e}");
     }
 }

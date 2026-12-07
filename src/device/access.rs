@@ -16,12 +16,6 @@ pub enum Standing {
     FirmwareUntested { version: String },
 }
 
-impl Standing {
-    pub fn writes(&self) -> bool {
-        *self == Standing::Ok
-    }
-}
-
 /// Decide the standing and the transport policy. Read-only modes send the
 /// meter read only, and only when the safe list was derived from this very
 /// firmware; otherwise nothing at all.
@@ -33,7 +27,7 @@ pub fn decide(p: &Profile, card: &CardInfo) -> (Standing, Policy) {
     let mixer_there = p
         .unit(&p.file.meters.unit)
         .is_some_and(|u| descriptor::units(&card.descriptors).get(&u).is_some_and(|x| x.kind == crate::profile::EntityKind::Mixer));
-    let iface_ok = p.interface().is_some_and(|i| card.dfu_interface() == Some(i));
+    let iface_ok = card.dfu_interface() == Some(p.interface());
     let list_known = !p.safe.is_empty() && p.safe.covers_firmware(&version) && mixer_there && iface_ok;
     let read_only = if list_known { Policy::MetersOnly } else { Policy::Nothing };
     if !p.tested_firmware(&version) {
@@ -43,7 +37,7 @@ pub fn decide(p: &Profile, card: &CardInfo) -> (Standing, Policy) {
     if !problems.is_empty() {
         return (Standing::ProfileMismatch { problems }, read_only);
     }
-    if p.interface().is_none_or(|i| card.dfu_interface() != Some(i)) {
+    if !iface_ok {
         return (Standing::ProfileMismatch { problems: vec!["the control interface is not a DFU interface".into()] }, Policy::Nothing);
     }
     (Standing::Ok, Policy::Full)

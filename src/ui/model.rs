@@ -117,7 +117,7 @@ pub fn players(p: &Profile, d: &Desk, k: usize) -> Vec<(OutIcon, String)> {
 pub struct MixTab {
     pub letter: char,
     pub name: String,
-    /// Where the mix goes: «Headphones», «Speakers +2», «not played», «empty».
+    /// Where the mix goes: "Headphones", "Speakers +2", "not played", "empty".
     pub note: String,
     /// The note says nothing reaches anyone: drawn fainter.
     pub quiet: bool,
@@ -178,7 +178,7 @@ fn side_words(p: &Profile, d: &Desk, s: &Side) -> String {
     }
 }
 
-/// An output's source in words: «Mix A», «Computer 3–4», «Mix A / Computer 3».
+/// An output's source in words: "Mix A", "Computer 3–4", "Mix A / Computer 3".
 pub fn source_words(p: &Profile, d: &Desk, src: &OutSource) -> String {
     match src {
         OutSource::Mix(m) => d.mix_name(m),
@@ -221,7 +221,7 @@ fn source_taps(p: &Profile, d: &Desk, src: &OutSource) -> Vec<Tap> {
     }
 }
 
-/// The outputs Speakers play acts on now: those that play Main mix and
+/// The outputs Main mix check acts on now: those that play Main mix and
 /// are not switched away by Second speakers (spec §8.3).
 pub fn listen_outputs(p: &Profile, d: &Desk) -> Vec<String> {
     let m = &d.monitor;
@@ -290,7 +290,7 @@ pub fn output_rows(p: &Profile, d: &Desk, editing: usize) -> Vec<OutputRow> {
             } else if !phones && m.dim_applied() {
                 marks.push("quieter".into());
             }
-            // Speakers play acts on every output that plays Main mix
+            // Main mix check acts on every output that plays Main mix
             // (spec §8.3), the soloed cue in its place included.
             let main = matches!(&o.source, OutSource::Mix(k) if p.bus(k).is_some_and(|b| b.kind == BusKind::Main));
             if main && let Some(mark) = m.listen.mark() {
@@ -413,7 +413,7 @@ pub struct Strip {
     /// The input whose sends the strip edits: the left one of a stereo pair.
     pub input: String,
     pub name: String,
-    /// Under the name: the hardware name, or «Talkback».
+    /// Under the name: the hardware name, or "Talkback".
     pub sub: String,
     pub stereo: bool,
     /// Matrix rows the meter shows.
@@ -493,7 +493,7 @@ pub fn groups(p: &Profile, d: &Desk, rate: Option<u32>, short: bool) -> Vec<Grou
 #[derive(Debug, Clone, PartialEq)]
 pub struct Master {
     pub name: String,
-    /// «master», or «knob» for Main mix.
+    /// "master", or "knob" for Main mix.
     pub sub: &'static str,
     /// The level, when the mix has a master the window sets.
     pub db: Option<f32>,
@@ -554,7 +554,7 @@ pub fn talk_sources(p: &Profile, d: &Desk, rate: Option<u32>) -> Vec<(GroupKind,
     p.file
         .inputs
         .iter()
-        .filter(|i| i.source_code.get().is_some() && present(p, d, rate, &i.key))
+        .filter(|i| present(p, d, rate, &i.key))
         .filter(|i| i.kind != InputKind::Analogue || d.input_idx(&i.key).is_some_and(|k| d.inputs[k].visible))
         .map(|i| {
             let g = match i.kind {
@@ -658,7 +658,7 @@ pub fn input_groups(p: &Profile, d: &Desk, rate: Option<u32>, optical_signal: Op
                     rows: pd.inputs.iter().filter_map(|k| p.input(k)).map(|i| usize::from(i.row)).collect(),
                     pair: Some((pd.key.clone(), true)),
                     sum: Some(ps.sum_to_mono),
-                    polarity: def.caps.polarity.get().unwrap_or(false).then(|| (def.key.clone(), st.polarity)),
+                    polarity: def.caps.polarity.then(|| (def.key.clone(), st.polarity)),
                     boost: def.caps.boost.then(|| (def.key.clone(), st.boost)),
                     kind,
                 }
@@ -671,7 +671,7 @@ pub fn input_groups(p: &Profile, d: &Desk, rate: Option<u32>, optical_signal: Op
                     rows: vec![usize::from(def.row)],
                     pair: pd.map(|x| (x.key.clone(), false)),
                     sum: None,
-                    polarity: def.caps.polarity.get().unwrap_or(false).then(|| (def.key.clone(), st.polarity)),
+                    polarity: def.caps.polarity.then(|| (def.key.clone(), st.polarity)),
                     boost: def.caps.boost.then(|| (def.key.clone(), st.boost)),
                     kind,
                 }
@@ -704,8 +704,8 @@ pub fn apps(pw: Option<&crate::ipc::PipeWireStatus>, key: &str) -> Option<String
 
 // ---- clock ------------------------------------------------------------------
 
-/// The clock part of the status line: «48 kHz · Internal clock», or the
-/// rate alone when a message of §6.6 takes the clock's place.
+/// The clock part of the status line: "48 kHz · Internal clock", or the
+/// rate alone when a message of spec §6.6 takes the clock's place.
 pub fn clock_line(c: &crate::ipc::ClockStatus) -> String {
     if c.message.is_some() { fmt::khz(c.rate) } else { format!("{} · {} clock", fmt::khz(c.rate), c.in_use.label()) }
 }
@@ -798,7 +798,7 @@ pub struct Route {
     pub icon: OutIcon,
     pub name: String,
     pub mix: Option<usize>,
-    /// «Computer + MV7»; for To the computer «MV7 + Main mix as “Mix recording”».
+    /// "Computer + MV7"; for To the computer "MV7 + Main mix as “Mix recording”".
     pub what: String,
 }
 

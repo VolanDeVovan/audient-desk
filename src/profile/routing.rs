@@ -34,7 +34,7 @@ impl Profile {
 
     /// The code of one computer channel, by input key.
     pub fn computer_channel_code(&self, input: &str) -> Option<u8> {
-        self.input(input).filter(|i| i.kind == InputKind::Daw)?.source_code.get()
+        self.input(input).filter(|i| i.kind == InputKind::Daw).map(|i| i.source_code)
     }
 
     /// The cue solo value that plays this mix (protocol §9): 1 for the
@@ -50,7 +50,7 @@ impl Profile {
         let r = &self.file.routing.rec;
         let mut codes = vec![None; usize::from(r.channels)];
         // Channels in front of the loopback carry the hardware inputs in order.
-        let hw: Vec<u8> = self.file.inputs.iter().filter(|i| i.kind != InputKind::Daw).filter_map(|i| i.source_code.get()).collect();
+        let hw: Vec<u8> = self.file.inputs.iter().filter(|i| i.kind != InputKind::Daw).map(|i| i.source_code).collect();
         let lb = r.loopback_cn.map(|c| [usize::from(c[0]), usize::from(c[1])]);
         let mut k = 0;
         for (ch, slot) in codes.iter_mut().enumerate() {

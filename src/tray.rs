@@ -68,7 +68,7 @@ struct DeskTray {
     /// Scroll short of a whole notch, from hosts that send fine deltas.
     wheel: i32,
     device: Option<DeviceStatus>,
-    /// A firmware update in progress, shown as a line of the menu (§6.5).
+    /// A firmware update in progress, shown as a line of the menu (spec §6.5).
     job: Option<crate::ipc::FirmwareJob>,
     presets: Vec<PresetInfo>,
     tx: Sender<Cmd>,
@@ -392,7 +392,7 @@ pub fn run(socket: PathBuf) {
     let (tx, rx) = channel();
     let tray = DeskTray { wheel: 0, device: None, job: None, presets: Vec::new(), tx };
     // The unit starts with the session, often before the bar: register
-    // anyway, and ksni registers again when a tray host appears (§6.4).
+    // anyway, and ksni registers again when a tray host appears (spec §6.4).
     let handle = match tray.assume_sni_available(true).spawn() {
         Ok(h) => h,
         Err(e) => {
@@ -542,6 +542,13 @@ fn open_mixer() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The bar plugin is released with the program: one version for both.
+    #[test]
+    fn the_bar_plugin_carries_the_programs_version() {
+        let plugin: serde_json::Value = serde_json::from_str(include_str!("../assets/dms/audient-desk/plugin.json")).unwrap();
+        assert_eq!(plugin["version"], env!("CARGO_PKG_VERSION"));
+    }
 
     #[test]
     fn the_icon_follows_mute_then_quieter_or_mono() {

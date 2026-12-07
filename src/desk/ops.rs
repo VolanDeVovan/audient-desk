@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::{ALT_TRIM, Clock, Desk, FKey, Listen, OFF_DB, Optical, Origin, OutSource, SEND_MAX_DB, Send, Side, fmt};
-use crate::profile::{BusKind, InputKind, OutKind, Profile};
+use crate::profile::{BusKind, InputKind, Profile};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -169,7 +169,6 @@ impl Op {
         self.is_volume() || matches!(self, Op::Talkback { .. } | Op::MixSolo { .. })
     }
 
-    /// Text for the history list.
     /// Ops a drag sends many of: the control they move. Consecutive ones on
     /// the same control make one undo record (spec §5.5).
     pub fn gesture(&self) -> Option<String> {
@@ -183,6 +182,7 @@ impl Op {
         }
     }
 
+    /// Text for the history list.
     pub fn describe(&self) -> String {
         match self {
             Op::SendLevel { input, mix, db } => format!("{input} in {mix}: {}", fmt::db(*db)),
@@ -208,7 +208,7 @@ impl Op {
             Op::Cut { on } => format!("Mute speakers: {}", on_off(*on)),
             Op::Alt { on } => format!("Second speakers: {}", on_off(*on)),
             Op::AltTrim { db } => format!("Second speakers trim: {}", fmt::db(*db)),
-            Op::Listen { mode } => format!("Speakers play {}", mode.label()),
+            Op::Listen { mode } => format!("Main mix check: {}", mode.label()),
             Op::Talkback { on } => format!("Talkback: {}", on_off(*on)),
             Op::TalkbackSource { input } => format!("Talkback source: {}", input.as_deref().unwrap_or("none")),
             Op::Polarity { input, on } => format!("{input} polarity: {}", on_off(*on)),
@@ -359,8 +359,8 @@ fn apply_inner(p: &Profile, d: &mut Desk, op: &Op) -> Result<(), OpError> {
             d.mixes[m].master = level(*db, 0.0);
         }
         Op::OutputSource { output, source, confirmed } => {
-            let def = p.output(output).ok_or_else(|| unknown("output", output))?;
-            validate_source(p, def.kind, source)?;
+            p.output(output).ok_or_else(|| unknown("output", output))?;
+            validate_source(p, source)?;
             if source.codes(p, output).is_none() {
                 return Err(OpError::Invalid(format!("{output} cannot play this source on this model")));
             }
@@ -442,7 +442,7 @@ fn apply_inner(p: &Profile, d: &mut Desk, op: &Op) -> Result<(), OpError> {
         Op::TalkbackSource { input } => {
             if let Some(k) = input {
                 let i = p.input(k).ok_or_else(|| unknown("input", k))?;
-                if i.source_code.get().is_none_or(|c| !p.code_known(c)) {
+                if !p.code_known(i.source_code) {
                     return Err(OpError::Invalid(format!("{k} cannot be the talkback source")));
                 }
             }
@@ -450,7 +450,7 @@ fn apply_inner(p: &Profile, d: &mut Desk, op: &Op) -> Result<(), OpError> {
         }
         Op::Polarity { input, on } => {
             let def = p.input(input).ok_or_else(|| unknown("input", input))?;
-            if def.caps.polarity.get() != Some(true) {
+            if !def.caps.polarity {
                 return Err(OpError::Invalid(format!("{input} has no polarity switch")));
             }
             let i = d.input_idx(input).unwrap();
@@ -519,8 +519,6 @@ fn apply_inner(p: &Profile, d: &mut Desk, op: &Op) -> Result<(), OpError> {
     Ok(())
 }
 
-/// Every name of a desk that came whole from a client (the first run):
-/// the same rule as a rename, since names reach the PipeWire config.
 /// A first-run desk comes from a client: its values pass the limits of a
 /// change made by hand, its outputs play what the model can, and none goes
 /// past the knob, which a first run never chooses (spec §8.8).
@@ -535,8 +533,8 @@ pub fn check_first_run(p: &Profile, d: &mut Desk) -> Result<(), OpError> {
         m.master = level(m.master, 0.0);
     }
     for o in &d.outputs {
-        let def = p.output(&o.key).ok_or_else(|| unknown("output", &o.key))?;
-        validate_source(p, def.kind, &o.source)?;
+        p.output(&o.key).ok_or_else(|| unknown("output", &o.key))?;
+        validate_source(p, &o.source)?;
         if o.source.codes(p, &o.key).is_none() {
             return Err(OpError::Invalid(format!("{} cannot play this source on this model", o.key)));
         }
@@ -547,6 +545,8 @@ pub fn check_first_run(p: &Profile, d: &mut Desk) -> Result<(), OpError> {
     Ok(())
 }
 
+/// Every name of a desk that came whole from a client (the first run):
+/// the same rule as a rename, since names reach the PipeWire config.
 pub fn clean_names(d: &mut Desk) -> Result<(), OpError> {
     for n in d
         .inputs
@@ -568,7 +568,7 @@ fn clean_name(name: &str) -> Result<String, OpError> {
     Ok(n.to_string())
 }
 
-fn validate_source(p: &Profile, _kind: OutKind, source: &OutSource) -> Result<(), OpError> {
+fn validate_source(p: &Profile, source: &OutSource) -> Result<(), OpError> {
     let cue = |m: &str| -> Result<(), OpError> { p.bus(m).map(|_| ()).ok_or_else(|| unknown("mix", m)) };
     match source {
         OutSource::Mix(m) => cue(m)?,

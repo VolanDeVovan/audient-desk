@@ -1,5 +1,5 @@
 //! What covers the mixer: the error states of spec §8.9, confirmations,
-//! Save as, the log; the Changed outside bar; and the first run (§8.8),
+//! Save as, the log; the Changed outside bar; and the first run (spec §8.8),
 //! which takes the whole window.
 
 use super::*;

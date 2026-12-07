@@ -35,9 +35,8 @@ impl Bus for UsbBus {
     }
 
     fn open(&mut self, info: &CardInfo, profile: Arc<Profile>, policy: Policy) -> Result<Link, OpenError> {
-        let iface = profile.interface().ok_or(OpenError::NotDfu(0))?;
-        let raw = UsbRaw::open(info, iface)?;
-        let link = Link::new(Box::new(raw), profile, policy).map_err(|e| OpenError::Other(e.to_string()))?;
+        let raw = UsbRaw::open(info, profile.interface())?;
+        let link = Link::new(Box::new(raw), profile, policy);
         Ok(link.with_halt_marker(crate::runtime::halt_marker(&info.instance())))
     }
 
@@ -54,6 +53,8 @@ impl Bus for UsbBus {
 #[derive(Clone, Default)]
 pub struct SimBus {
     pub cards: Arc<Mutex<Vec<SimCard>>>,
+    /// Links get the gate of a real card: only verified codes are written.
+    verified_only: bool,
 }
 
 impl SimBus {
@@ -61,6 +62,12 @@ impl SimBus {
         let b = SimBus::default();
         b.cards.lock().unwrap().push(card);
         b
+    }
+
+    /// A simulated card behind the gate a real one has, to find off the
+    /// card what the daemon would be refused on it.
+    pub fn verified_only(card: SimCard) -> Self {
+        SimBus { verified_only: true, ..SimBus::with(card) }
     }
 }
 
@@ -72,7 +79,10 @@ impl Bus for SimBus {
     fn open(&mut self, info: &CardInfo, profile: Arc<Profile>, policy: Policy) -> Result<Link, OpenError> {
         let cards = self.cards.lock().unwrap();
         let card = cards.iter().find(|c| c.plugged() && c.info().instance() == info.instance()).ok_or(OpenError::Gone)?;
-        Link::simulated(card.transport(), profile, policy).map_err(|e| OpenError::Other(e.to_string()))
+        if self.verified_only {
+            return Ok(Link::new(Box::new(card.transport()), profile, policy));
+        }
+        Ok(Link::simulated(card.transport(), profile, policy))
     }
 
     fn real(&self) -> bool {
@@ -80,6 +90,6 @@ impl Bus for SimBus {
     }
 
     fn firmware_port(&self) -> Box<dyn crate::firmware::dfu::Port> {
-        Box::new(crate::firmware::dfu::SimPort(self.cards.clone()))
+        Box::new(crate::sim::SimPort(self.cards.clone()))
     }
 }

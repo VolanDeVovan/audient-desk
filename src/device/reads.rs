@@ -1,22 +1,13 @@
 //! What is read from the card and how an answer becomes a reading.
 
+use super::family::{CLOCK_RATE_CS, CLOCK_VALID_CS, flag_index, reg_key};
 use super::{Control, Flag, Meters, Reading};
 use crate::profile::{Profile, Readable};
 use crate::protocol::{Request, bytes_i16, i16_to_db};
-use crate::transport::{Link, LinkError};
 
-/// A read and how to decode its answer.
-pub(super) type Read = (Request, fn(&[u8]) -> Reading);
-
-/// Registers whose reads mean something, from the profile.
-/// Monitor registers to read. `unknown` adds the ones whose read-back is
-/// not known to be the truth (protocol §4): only a panel flag justifies
-/// trusting them, never a periodic read or our own write.
-/// The index a write raises its flag with (protocol §11): an output's
-/// number, 0-based, for the output feature unit; 0 for the monitor section.
-pub(super) fn flag_index(p: &Profile, unit: u8, cn: u8) -> u8 {
-    if p.unit("output_fu") == Some(unit) { cn.saturating_sub(1) } else { 0 }
-}
+/// A read and how to decode its answer; the request names the channel
+/// or the unit a reading is of.
+pub(super) type Read = (Request, fn(&Request, &[u8]) -> Reading);
 
 /// The control a flag names. An output's flag names it by its number; the
 /// monitor section's carry no number that matters.
@@ -54,43 +45,44 @@ pub fn phones_mute_flag(p: &Profile) -> Option<Flag> {
     Some(Flag { unit: r.unit, cs: r.cs, index: flag_index(p, r.unit, r.cn) })
 }
 
-pub(super) fn monitor_reads(p: &Profile, unknown: bool) -> Vec<Read> {
+/// The monitor registers that read the truth (protocol §4), and with them
+/// the clock and the optical mode, for the clock rule (spec §6.6).
+pub(super) fn monitor_reads(p: &Profile) -> Vec<Read> {
     let m = &p.file.monitor;
     let mut v: Vec<Read> = Vec::new();
-    let mut add = |def: &Option<crate::profile::RegDef>, f: fn(&[u8]) -> Reading| {
+    let mut add = |def: &Option<crate::profile::RegDef>, f: fn(&Request, &[u8]) -> Reading| {
         if let Some(r) = p.reg_opt(def)
-            && (r.read == Readable::Truth || (unknown && r.read == Readable::Unknown))
+            && r.read == Readable::Truth
         {
             v.push((Request::get(r.unit, r.cs, r.cn, r.enc.wire_len()), f));
         }
     };
-    add(&m.level, |b| Reading::MonitorLevel(i16_to_db(bytes_i16(b).unwrap_or(i16::MIN))));
-    add(&m.dim_depth, |b| Reading::DimDepth(i16_to_db(bytes_i16(b).unwrap_or(i16::MIN))));
-    add(&m.alt_trim, |b| Reading::AltTrim(i16_to_db(bytes_i16(b).unwrap_or(0))));
-    add(&m.cut, |b| Reading::Cut(b[0] != 0));
-    add(&m.dim, |b| Reading::Dim(b[0] != 0));
-    add(&m.alt, |b| Reading::Alt(b[0] != 0));
-    add(&m.mono, |b| Reading::Mono(b[0] != 0));
-    add(&m.mono_mode, |b| Reading::MonoMode(b[0]));
-    add(&m.talkback, |b| Reading::Talkback(b[0] != 0));
-    add(&m.polarity, |b| Reading::Polarity(b[0] != 0));
-    add(&m.cue_solo, |b| Reading::CueSolo(b[0]));
+    add(&m.level, |_, b| Reading::MonitorLevel(i16_to_db(bytes_i16(b).unwrap_or(i16::MIN))));
+    add(&m.dim_depth, |_, b| Reading::DimDepth(i16_to_db(bytes_i16(b).unwrap_or(i16::MIN))));
+    add(&m.alt_trim, |_, b| Reading::AltTrim(i16_to_db(bytes_i16(b).unwrap_or(0))));
+    add(&m.cut, |_, b| Reading::Cut(b[0] != 0));
+    add(&m.dim, |_, b| Reading::Dim(b[0] != 0));
+    add(&m.alt, |_, b| Reading::Alt(b[0] != 0));
+    add(&m.mono, |_, b| Reading::Mono(b[0] != 0));
+    add(&m.mono_mode, |_, b| Reading::MonoMode(b[0]));
+    add(&m.talkback, |_, b| Reading::Talkback(b[0] != 0));
+    add(&m.polarity, |_, b| Reading::Polarity(b[0] != 0));
+    add(&m.cue_solo, |_, b| Reading::CueSolo(b[0]));
     if let Some(r) = p.reg_opt(&m.phones_mute) {
-        v.push((Request::get(r.unit, r.cs, r.cn, 1), |b| Reading::PhonesMute(b[0] != 0)));
+        v.push((Request::get(r.unit, r.cs, r.cn, 1), |_, b| Reading::PhonesMute(b[0] != 0)));
     }
-    // The clock and the optical mode, for the clock rule (spec §6.6).
-    if let Some(sel) = p.file.entities.get("clock_select").and_then(|e| e.id.get()) {
-        v.push((Request::get(sel, 1, 0, 1), |b| Reading::ClockSource(b[0])));
+    if let Some(r) = p.file.clock.as_ref().and_then(|c| p.reg(&c.selector)) {
+        v.push((Request::get(r.unit, r.cs, r.cn, r.enc.wire_len()), |_, b| Reading::ClockSource(b[0])));
     }
     if let Some(r) = p.file.optical.as_ref().and_then(|o| p.reg(&o.reg)) {
-        v.push((Request::get(r.unit, r.cs, r.cn, 4), |b| Reading::OpticalMode(b[0])));
+        v.push((Request::get(r.unit, r.cs, r.cn, 4), |_, b| Reading::OpticalMode(b[0])));
     }
-    for src in p.file.clock_sources.iter().filter_map(|c| c.id.get()) {
-        v.push((Request::get(src, 1, 0, 4), |b| Reading::SourceRate {
-            unit: 0,
+    for src in p.file.clock_sources.iter().map(|c| c.id) {
+        v.push((Request::get(src, CLOCK_RATE_CS, 0, 4), |r, b| Reading::SourceRate {
+            unit: r.unit(),
             hz: u32::from_le_bytes(b[..4].try_into().unwrap_or([0; 4])),
         }));
-        v.push((Request::get(src, 2, 0, 1), |b| Reading::SourceValid { unit: 0, ok: b[0] != 0 }));
+        v.push((Request::get(src, CLOCK_VALID_CS, 0, 1), |r, b| Reading::SourceValid { unit: r.unit(), ok: b[0] != 0 }));
     }
     v
 }
@@ -102,7 +94,7 @@ pub fn outside_reads(p: &Profile) -> Vec<Read> {
     if let Some(m) = p.reg_opt(&p.file.bus_master) {
         for cn in p.file.buses.iter().filter_map(|b| b.master.as_ref()).flat_map(|m| m.cn) {
             let r = Request::get(m.unit, m.cs, cn, 2);
-            v.push((r, |b| Reading::BusMaster { cn: 0, db: i16_to_db(bytes_i16(b).unwrap_or(i16::MIN)) }));
+            v.push((r, |r, b| Reading::BusMaster { cn: r.cn(), db: i16_to_db(bytes_i16(b).unwrap_or(i16::MIN)) }));
         }
     }
     let ic = &p.file.input_controls;
@@ -113,9 +105,9 @@ pub fn outside_reads(p: &Profile) -> Vec<Read> {
                 v.push((
                     r,
                     if boost {
-                        |b| Reading::InputBoost { cn: 0, on: bytes_i16(b).unwrap_or(0) > 0 }
+                        |r, b| Reading::InputBoost { cn: r.cn(), on: bytes_i16(b).unwrap_or(0) > 0 }
                     } else {
-                        |b| Reading::InputPolarity { cn: 0, on: b[0] != 0 }
+                        |r, b| Reading::InputPolarity { cn: r.cn(), on: b[0] != 0 }
                     },
                 ));
             }
@@ -130,11 +122,11 @@ pub fn outside_reads(p: &Profile) -> Vec<Read> {
 /// either reads both, so the pair is never taken half applied.
 pub(super) fn reread_for(p: &Profile, flag: Flag) -> Vec<Read> {
     let m = &p.file.monitor;
-    let key = |def: &Option<crate::profile::RegDef>| p.reg_opt(def).map(|r| (r.unit, r.cs));
+    let key = |def: &Option<crate::profile::RegDef>| reg_key(p, def).map(|(unit, cs, _)| (unit, cs));
     let groups = [vec![key(&m.dim), key(&m.talkback)], vec![key(&m.mono), key(&m.polarity), key(&m.mono_mode)]];
     let this = Some((flag.unit, flag.cs));
     let group: Vec<Option<(u8, u8)>> = groups.into_iter().find(|g| g.contains(&this)).unwrap_or_else(|| vec![this]);
-    monitor_reads(p, true).into_iter().filter(|(r, _)| group.contains(&Some((r.unit, r.cs)))).collect()
+    monitor_reads(p).into_iter().filter(|(r, _)| group.contains(&Some((r.unit(), r.cs())))).collect()
 }
 
 pub fn decode_meters(blocks: [&[u8]; 4]) -> Meters {
@@ -152,46 +144,6 @@ pub fn decode_meters(blocks: [&[u8]; 4]) -> Meters {
         in_clip: blocks[2].iter().map(|b| *b != 0).collect(),
         bus_clip: blocks[3].iter().map(|b| *b != 0).collect(),
     }
-}
-
-/// The routing half alone: for a card nothing of ours has touched since it
-/// opened. The official app leaves the masters at 0x8000 after a power-up
-/// (it never writes Main's) and the kernel's mixer may move them, but the
-/// app always writes the routing, never in this order (protocol §12).
-pub(super) fn power_on_routing(link: &mut Link) -> Result<bool, LinkError> {
-    let p = link.profile().clone();
-    let Some(out) = p.reg_opt(&p.file.routing.out_reg) else { return Ok(false) };
-    let n = p.file.outputs.iter().map(|o| o.channels().len()).sum::<usize>() as u8;
-    for cn in 0..n {
-        if link.send(&Request::get(out.unit, out.cs, cn, 1))?[0] != cn + 1 {
-            return Ok(false);
-        }
-    }
-    Ok(n > 0)
-}
-
-/// Has the card been through a power-on since our last write (protocol
-/// §12)? Either half of the power-on shadow pattern is enough, because a
-/// write of ours between the loss and this check may have broken the
-/// other half. Our writes produce neither: no source plays output e from
-/// code e + 1, and Main's master is held at 0 dB, never at 0x8000.
-pub fn power_on_pattern(link: &mut Link) -> Result<bool, LinkError> {
-    if power_on_routing(link)? {
-        return Ok(true);
-    }
-    let p = link.profile().clone();
-    if let Some(m) = p.reg_opt(&p.file.bus_master) {
-        let cns: Vec<u8> = p.file.buses.iter().filter_map(|b| b.master.as_ref()).flat_map(|m| m.cn).collect();
-        let mut all = !cns.is_empty();
-        for cn in cns {
-            if link.send(&Request::get(m.unit, m.cs, cn, 2))? != [0x00, 0x80] {
-                all = false;
-                break;
-            }
-        }
-        return Ok(all);
-    }
-    Ok(false)
 }
 
 #[cfg(test)]

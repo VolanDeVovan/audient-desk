@@ -5,12 +5,14 @@ edition = "2024"
 publish = false
 license = "MIT"
 description = "Driver daemon and mixer for Audient iD USB audio interfaces"
+readme = "README.md"
+rust-version = "1.95"
 
 [dependencies]
 alsa = "0.12"
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
-iced = { version = "0.14", features = ["canvas", "tokio", "advanced", "svg"] }
+iced = { version = "0.14", features = ["canvas", "tokio", "svg"] }
 iced_aw = { version = "0.14.1", default-features = false, features = ["drop_down"] }
 ksni = { version = "0.3", features = ["blocking"] }
 md-5 = "0.10"
@@ -29,8 +31,8 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 ureq = "3"
 
-[profile.release]
-lto = "thin"
-
 [dev-dependencies]
 iced_test = "0.14"
+
+[profile.release]
+lto = "thin"

@@ -14,7 +14,6 @@ mod window_file;
 
 use iced::futures::SinkExt;
 
-pub use message::Message;
 pub use state::App;
 
 /// The window's listener, taken by its subscription.
@@ -45,8 +44,6 @@ pub fn run() -> iced::Result {
         .title("audient-desk")
         .theme(|_: &App| theme::theme())
         .subscription(App::subscription)
-        .default_font(s.default_font)
-        .font(theme::fonts()[0].clone())
         .settings(s)
         // `window` replaces all window settings, so the size comes after.
         .window(iced::window::Settings {

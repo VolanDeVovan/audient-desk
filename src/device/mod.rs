@@ -3,8 +3,10 @@
 
 pub mod access;
 pub mod descriptor;
+mod family;
 mod reads;
 mod worker;
+mod write;
 
 use std::time::Duration;
 
@@ -17,11 +19,6 @@ pub const EVENTS_ACTIVE: Duration = Duration::from_millis(10);
 pub const EVENTS_IDLE: Duration = Duration::from_millis(100);
 pub const METERS: Duration = Duration::from_millis(50);
 pub const MONITOR_REREAD: Duration = Duration::from_secs(5);
-/// How long after a write the card has applied it and raised its flag:
-/// one 40 ms apply tick (protocol §11) and a margin.
-pub const SETTLE: Duration = Duration::from_millis(50);
-/// Most flags read in one tick; repeats collapse, so a burst is short.
-const EVENTS_PER_TICK: usize = 16;
 
 #[derive(Debug)]
 pub enum Cmd {
@@ -35,10 +32,9 @@ pub enum Cmd {
     Reread,
     /// Read the registers that are otherwise read only after a panel flag
     /// (Mute speakers, Quieter, …): those of these flags, whose reading came
-    /// in behind our writes, or all of them (`None`) before anything of ours
-    /// is on the card.
+    /// in behind our writes.
     ReadPanel {
-        flags: Option<Vec<Flag>>,
+        flags: Vec<Flag>,
     },
     /// Read the registers the kernel's controls also write (spec §7).
     ReadOutside,
@@ -185,5 +181,6 @@ pub enum Report {
     Halted(String),
 }
 
-pub use reads::{control_of, decode_meters, outside_reads, phones_mute_flag, power_on_pattern};
+pub use family::SETTLE;
+pub use reads::{control_of, outside_reads, phones_mute_flag};
 pub use worker::Worker;

@@ -78,7 +78,7 @@ impl App {
                     .width(cell_w)
                     .height(24)
                     .padding(0)
-                    .style(theme::key(lit(on, SOLO, DARK), true))
+                    .style(theme::key(on.then_some((SOLO, DARK))))
                     .on_press(Message::Apply(Op::MixSolo { mix: (!on).then(|| desk.mixes[k].key.clone()) }))
                     .into(),
                 None => Space::new().width(cell_w).into(),
@@ -144,13 +144,13 @@ impl App {
             .width(28)
             .height(24)
             .padding(0)
-            .style(theme::key(lit(st.mute, MUTE, Color::WHITE), true))
+            .style(theme::key(st.mute.then_some((MUTE, Color::WHITE))))
             .on_press(Message::Apply(Op::Mute { input: input.clone(), on: !st.mute }));
         let solo = button(container(theme::t("S").font(UI7)).center(Length::Fill))
             .width(28)
             .height(24)
             .padding(0)
-            .style(theme::key(lit(st.solo, SOLO, DARK), true))
+            .style(theme::key(st.solo.then_some((SOLO, DARK))))
             .on_press_maybe(
                 self.offers(p, desk, &Op::Solo { input: input.clone(), on: !st.solo }).then(|| Message::Solo(input.clone(), st.solo)),
             );

@@ -1,5 +1,13 @@
 //! One card as the daemon holds it: its model, what has been written to it
 //! and what is on its way.
+//!
+//! Three rules decide what a reading does to the model (spec §6.3). A
+//! reading taken while a write is queued or held is stale: it is not
+//! adopted, and the registers behind its flags are read again once the
+//! writes are out. Quieter wins: a mute or a lower volume it shows is taken
+//! and written at once, ahead of the queue. And nothing is written before
+//! the read at connect is in and the kernel's ALSA card is there (`Start`),
+//! because the full write would lift a mute the read is about to keep.
 
 use std::collections::{BTreeSet, VecDeque};
 use std::sync::Arc;
@@ -74,7 +82,7 @@ pub(super) struct Session {
 /// model to the card. Until `Live`, no change is written.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(super) enum Start {
-    /// The first run is not done: the card keeps what it has (§6.2).
+    /// The first run is not done: the card keeps what it has (spec §6.2).
     BeforeFirstRun {
         /// The panel registers read at connect have not come in: a first
         /// run now would write over a Mute speakers it has not seen.
@@ -84,7 +92,7 @@ pub(super) enum Start {
     /// shows on was set while another program had the card, and is kept.
     Handover(Wait),
     /// That read is in; the full write waits for the kernel's ALSA card
-    /// (§6.4).
+    /// (spec §6.4).
     AwaitingAlsa(Wait),
     /// Nothing is waited for: the model was written, or this card is not
     /// written to at all.
@@ -287,10 +295,9 @@ impl Session {
         // speakers, Quieter and the rest read is the panel's or the last
         // program's, which the first run keeps (spec §8.8).
         if self.policy == Policy::Full && !self.file.first_run_done {
-            let _ = cmd.send(Cmd::ReadPanel { flags: None });
             self.start = Start::BeforeFirstRun { reading: true };
         }
-        // After it, the state is written again (§6.2), but a mute set on the
+        // After it, the state is written again (spec §6.2), but a mute set on the
         // panel or by another program meanwhile is kept: quieter wins. Only
         // what reads on is taken, since the read of these registers is not
         // known to be truthful.
@@ -362,7 +369,7 @@ impl Session {
 
     pub(super) fn write_full(&mut self, ctx: &Ctx) {
         let neighbours = ctx.neighbours && ctx.real;
-        // The card keeps its factory state until the first run (§6.2).
+        // The card keeps its factory state until the first run (spec §6.2).
         if matches!(self.start, Start::BeforeFirstRun { .. }) {
             return;
         }
@@ -427,7 +434,7 @@ impl Session {
         fx.dirty = true;
         // Nothing reaches the card before the first run, nor before the
         // deferred full write that waits for the connect read and the
-        // kernel's controls (§6.4).
+        // kernel's controls (spec §6.4).
         if self.start != Start::Live {
             return;
         }
@@ -581,7 +588,7 @@ impl Session {
         // A refused write left the register as it was: its flag
         // still waits.
         for (r, _) in &refused {
-            regs.remove(&(r.unit, r.cs));
+            regs.remove(&(r.unit(), r.cs()));
         }
         if let Some(due) = self.sync.reread_due.as_mut() {
             due.retain(|f| !regs.contains(&(f.unit, f.cs)));
@@ -593,7 +600,7 @@ impl Session {
         {
             let _ = c.send(Cmd::Reread);
             if !flags.is_empty() {
-                let _ = c.send(Cmd::ReadPanel { flags: Some(flags) });
+                let _ = c.send(Cmd::ReadPanel { flags });
             }
         }
         for (r, why) in refused {
@@ -673,7 +680,7 @@ impl Session {
         } else {
             // The card already holds what was read. Before the first
             // write there is no image, and reading must not make one:
-            // it would arm the power check and its rewrite (§6.2).
+            // it would arm the power check and its rewrite (spec §6.2).
             if self.sync.written.is_some() {
                 self.sync.written = Some(image::build_over(&self.profile, &self.file.desk, self.sync.written.as_ref()));
             }
@@ -765,8 +772,8 @@ impl Session {
         self.changed_outside = None;
         // The card holds the kernel's values, not our last write:
         // forget those registers so the diff writes all of them,
-        // Main's master back to 0 dB included (§7).
-        let outside: Vec<_> = crate::device::outside_reads(&self.profile).into_iter().map(|(r, _)| (r.unit, r.cs, r.cn)).collect();
+        // Main's master back to 0 dB included (spec §7).
+        let outside: Vec<_> = crate::device::outside_reads(&self.profile).into_iter().map(|(r, _)| (r.unit(), r.cs(), r.cn())).collect();
         if let Some(w) = &mut self.sync.written {
             w.regs.retain(|k, _| !outside.contains(&(k.unit, k.cs, k.cn)));
         }
@@ -806,9 +813,9 @@ impl Session {
     fn track_unapplied(&mut self, reqs: &[Request], real: bool) {
         for r in reqs {
             if real && !self.profile.write_verified(r) {
-                self.sync.unapplied.insert((r.unit, r.cs, r.cn));
+                self.sync.unapplied.insert((r.unit(), r.cs(), r.cn()));
             } else {
-                self.sync.unapplied.remove(&(r.unit, r.cs, r.cn));
+                self.sync.unapplied.remove(&(r.unit(), r.cs(), r.cn()));
             }
         }
     }
@@ -842,7 +849,7 @@ impl Session {
 
 /// The registers a batch of writes sets.
 fn registers(reqs: &[Request]) -> BTreeSet<(u8, u8)> {
-    reqs.iter().map(|r| (r.unit, r.cs)).collect()
+    reqs.iter().map(|r| (r.unit(), r.cs())).collect()
 }
 
 pub(super) fn write_names(p: &Profile, d: &Desk) -> bool {

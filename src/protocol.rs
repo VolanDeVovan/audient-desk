@@ -20,65 +20,118 @@ pub enum Dir {
     GetMem,
 }
 
-/// One class request to a unit of the card.
-///
-/// `cs` and `cn` form wValue; for `GetMem` the block number is wValue and
-/// travels in `cn` with `cs` = 0.
+/// One class request to a unit of the card. A GET has a length and no
+/// data, a SET data and no length of its own, a memory read a block in
+/// place of a control: no other shape can be built.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Request {
-    pub dir: Dir,
-    pub unit: u8,
-    pub cs: u8,
-    pub cn: u8,
-    /// wLength of a GET; ignored for SET, whose length is `data.len()`.
-    pub len: u16,
-    pub data: Vec<u8>,
+pub enum Request {
+    Get {
+        unit: u8,
+        cs: u8,
+        cn: u8,
+        len: u16,
+    },
+    Set {
+        unit: u8,
+        cs: u8,
+        cn: u8,
+        data: Vec<u8>,
+    },
+    /// The meter blocks: the block number is wValue.
+    GetMem {
+        unit: u8,
+        block: u8,
+        len: u16,
+    },
 }
 
 impl Request {
     pub fn get(unit: u8, cs: u8, cn: u8, len: u16) -> Self {
-        Self { dir: Dir::Get, unit, cs, cn, len, data: Vec::new() }
+        Request::Get { unit, cs, cn, len }
     }
 
     pub fn set(unit: u8, cs: u8, cn: u8, data: Vec<u8>) -> Self {
-        let len = data.len() as u16;
-        Self { dir: Dir::Set, unit, cs, cn, len, data }
+        Request::Set { unit, cs, cn, data }
     }
 
     pub fn get_mem(unit: u8, block: u8, len: u16) -> Self {
-        Self { dir: Dir::GetMem, unit, cs: 0, cn: block, len, data: Vec::new() }
+        Request::GetMem { unit, block, len }
+    }
+
+    pub fn dir(&self) -> Dir {
+        match self {
+            Request::Get { .. } => Dir::Get,
+            Request::Set { .. } => Dir::Set,
+            Request::GetMem { .. } => Dir::GetMem,
+        }
+    }
+
+    pub fn unit(&self) -> u8 {
+        match self {
+            Request::Get { unit, .. } | Request::Set { unit, .. } | Request::GetMem { unit, .. } => *unit,
+        }
+    }
+
+    /// The control selector; 0 for a memory read, which has none.
+    pub fn cs(&self) -> u8 {
+        match self {
+            Request::Get { cs, .. } | Request::Set { cs, .. } => *cs,
+            Request::GetMem { .. } => 0,
+        }
+    }
+
+    /// The channel, or the block of a memory read: the low byte of wValue.
+    pub fn cn(&self) -> u8 {
+        match self {
+            Request::Get { cn, .. } | Request::Set { cn, .. } => *cn,
+            Request::GetMem { block, .. } => *block,
+        }
+    }
+
+    /// wLength. Data too long for it counts as the longest: no row of a
+    /// safe list is that long, so the request is refused.
+    pub fn w_length(&self) -> u16 {
+        match self {
+            Request::Get { len, .. } | Request::GetMem { len, .. } => *len,
+            Request::Set { data, .. } => u16::try_from(data.len()).unwrap_or(u16::MAX),
+        }
+    }
+
+    /// What a SET carries; empty for a read.
+    pub fn data(&self) -> &[u8] {
+        match self {
+            Request::Set { data, .. } => data,
+            _ => &[],
+        }
     }
 
     pub fn w_value(&self) -> u16 {
-        u16::from(self.cs) << 8 | u16::from(self.cn)
+        u16::from(self.cs()) << 8 | u16::from(self.cn())
     }
 
     /// The interface byte is the card's free DFU interface: the firmware
-    /// routes by the unit in the high byte and ignores the low one (§1).
+    /// routes by the unit in the high byte and ignores the low one
+    /// (protocol §1).
     pub fn w_index(&self, interface: u8) -> u16 {
-        u16::from(self.unit) << 8 | u16::from(interface)
+        u16::from(self.unit()) << 8 | u16::from(interface)
     }
 
     pub fn setup(&self, interface: u8) -> Setup {
-        let (request_type, request) = match self.dir {
+        let (request_type, request) = match self.dir() {
             Dir::Get => (RT_GET, REQ_CUR),
             Dir::GetMem => (RT_GET, REQ_MEM),
             Dir::Set => (RT_SET, REQ_CUR),
         };
-        let length = match self.dir {
-            Dir::Set => self.data.len() as u16,
-            _ => self.len,
-        };
-        Setup { request_type, request, value: self.w_value(), index: self.w_index(interface), length }
+        Setup { request_type, request, value: self.w_value(), index: self.w_index(interface), length: self.w_length() }
     }
 }
 
 impl fmt::Display for Request {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.dir {
-            Dir::Get => write!(f, "GET unit 0x{:02x} CS 0x{:02x} CN {} len {}", self.unit, self.cs, self.cn, self.len),
-            Dir::GetMem => write!(f, "GET MEM unit 0x{:02x} block {} len {}", self.unit, self.cn, self.len),
-            Dir::Set => write!(f, "SET unit 0x{:02x} CS 0x{:02x} CN {} data {}", self.unit, self.cs, self.cn, hex(&self.data)),
+        match self {
+            Request::Get { unit, cs, cn, len } => write!(f, "GET unit 0x{unit:02x} CS 0x{cs:02x} CN {cn} len {len}"),
+            Request::GetMem { unit, block, len } => write!(f, "GET MEM unit 0x{unit:02x} block {block} len {len}"),
+            Request::Set { unit, cs, cn, data } => write!(f, "SET unit 0x{unit:02x} CS 0x{cs:02x} CN {cn} data {}", hex(data)),
         }
     }
 }
@@ -94,9 +147,6 @@ pub struct Setup {
 }
 
 impl Setup {
-    pub fn is_in(&self) -> bool {
-        self.request_type & 0x80 != 0
-    }
     pub fn unit(&self) -> u8 {
         (self.index >> 8) as u8
     }
@@ -124,9 +174,6 @@ impl fmt::Display for Setup {
 pub fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" ")
 }
-
-/// Lowest level the card represents: int16 −32768 is −128 dB.
-pub const DB_FLOOR: f32 = -128.0;
 
 /// dB → UAC int16 in 1/256 dB, rounded and saturated.
 pub fn db_to_i16(db: f32) -> i16 {

@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use super::{Hub, Msg};
 use crate::firmware::dfu::{DfuError, Stage, Updater};
-use crate::firmware::index::{self, Release, parse_version};
+use crate::firmware::index::{self, IndexError, Release, parse_version};
 use crate::firmware::{container, dfu};
 use crate::ipc::{DaemonError, FirmwareJob, FirmwareOffer, FirmwareStatus, FirmwareTask, Reply};
 use crate::profile::{self, Profile};
@@ -20,8 +20,8 @@ const ON_CONNECT: Duration = Duration::from_secs(10 * 60);
 
 /// The index location: `AUDIENT_DESK_FIRMWARE_INDEX` (a URL or a file) or
 /// the vendor's.
-pub fn index_source() -> Option<String> {
-    Some(std::env::var("AUDIENT_DESK_FIRMWARE_INDEX").unwrap_or_else(|_| index::URL.into()))
+pub fn index_source() -> String {
+    std::env::var("AUDIENT_DESK_FIRMWARE_INDEX").unwrap_or_else(|_| index::URL.into())
 }
 
 #[derive(Default)]
@@ -131,7 +131,7 @@ impl Hub {
         }
     }
 
-    pub(super) fn index_in(&mut self, slug: String, r: Result<Vec<Release>, String>) {
+    pub(super) fn index_in(&mut self, slug: String, r: Result<Vec<Release>, IndexError>) {
         let ix = self.fw.indexes.entry(slug.clone()).or_default();
         ix.fetching = false;
         ix.fetched = Some(Instant::now());
@@ -142,7 +142,7 @@ impl Hub {
             }
             Err(e) => {
                 tracing::warn!("{e}");
-                ix.error = Some(e);
+                ix.error = Some(e.to_string());
             }
         }
         let waiting = std::mem::take(&mut ix.waiting);
@@ -213,7 +213,7 @@ impl Hub {
             // A file is read and checked now, so a wrong one is refused
             // before the card is touched.
             Some(path) => {
-                let bytes = index::read_file(&path).map_err(DaemonError::Firmware)?;
+                let bytes = index::read_file(&path).map_err(|e| DaemonError::Firmware(e.to_string()))?;
                 let fw = container::parse(&bytes).map_err(|e| DaemonError::Firmware(format!("{path}: {e}")))?;
                 fw.check_device(usb.0, usb.1).map_err(|e| DaemonError::Firmware(e.to_string()))?;
                 Source::File(fw)
@@ -275,10 +275,11 @@ impl Hub {
                 let status = FirmwareJob { stage: Some(Stage::Downloading), ..status };
                 self.fw.job = Some(Job { vendor: usb.0, product: usb.1, status, fetching: true });
                 let tx = self.tx.clone();
+                let index = self.cfg.firmware_index.clone().unwrap_or_default();
                 std::thread::Builder::new()
                     .name("audient-download".into())
                     .spawn(move || {
-                        let _ = tx.send(Msg::Image(fetch_image(&release, usb)));
+                        let _ = tx.send(Msg::Image(fetch_image(&release, &index, usb)));
                     })
                     .map(|_| ())
                     .map_err(|e| DaemonError::Firmware(e.to_string()))
@@ -332,10 +333,9 @@ impl Hub {
         if halted || (self.bus.real() && crate::runtime::halt_marker(&t.info.instance()).exists()) {
             return Err(stopped);
         }
-        // The updater finds the card by model, also across its restarts
-        // into and out of update mode: with two on the bus it could take
-        // the other one.
-        // A failed listing proves nothing about a second card: refuse.
+        // One card is served: a second of the model on the bus is not
+        // something an update starts beside. A failed listing proves
+        // nothing about a second card: refuse.
         let listed = self.bus.scan().ok_or_else(|| DaemonError::Firmware("the USB devices could not be listed".into()))?;
         let same = listed.iter().filter(|i| (i.vendor, i.product) == usb).count();
         if same > 1 {
@@ -358,6 +358,7 @@ impl Hub {
         let worker = self.close();
         let mut port = self.bus.firmware_port();
         let marker = self.bus.real().then(|| crate::runtime::halt_marker(&t.info.instance()));
+        let socket = t.info.port.clone();
         let tx = self.tx.clone();
         let thread = std::thread::Builder::new().name("audient-firmware".into()).spawn(move || {
             if let Some(w) = worker {
@@ -369,11 +370,11 @@ impl Hub {
             // A mixer request in flight at the check above may have timed
             // out since: then nothing goes to the card.
             if marker.is_some_and(|m| m.exists()) {
-                send(Progress::Done { outcome: Err("the interface stopped responding: replug its USB cable".into()), hung: true });
+                send(Progress::Done { outcome: Err(DfuError::Hung.to_string()), hung: true });
                 return;
             }
             let mut progress = |s: Stage| send(Progress::Stage(s));
-            let r = run(&mut *port, usb, &task, payload, &mut progress);
+            let r = run(&mut *port, (usb, socket), &task, payload, &mut progress);
             let hung = matches!(r, Err(Failure::Dfu(DfuError::Hung)));
             let outcome = r.map(profile::firmware_from_bcd).map_err(|e| e.to_string());
             send(Progress::Done { outcome, hung });
@@ -462,8 +463,8 @@ impl From<DfuError> for Failure {
 
 /// A release's file from the index, checked as far as it can be without
 /// the card: the checksum, the device it is for and its version.
-fn fetch_image(r: &Release, usb: (u16, u16)) -> Result<container::Firmware, String> {
-    let bytes = index::download(r)?;
+fn fetch_image(r: &Release, index: &str, usb: (u16, u16)) -> Result<container::Firmware, String> {
+    let bytes = index::download(r, index).map_err(|e| e.to_string())?;
     let fw = container::parse(&bytes).map_err(|e| format!("firmware {}: {e}", r.version))?;
     fw.check_device(usb.0, usb.1).map_err(|e| e.to_string())?;
     // The tested-version gate was passed on the index's label: the file
@@ -479,12 +480,12 @@ fn fetch_image(r: &Release, usb: (u16, u16)) -> Result<container::Firmware, Stri
 /// The update itself, on its own thread. Returns the bcdDevice after it.
 fn run(
     port: &mut dyn dfu::Port,
-    usb: (u16, u16),
+    ((vendor, product), socket): ((u16, u16), String),
     task: &FirmwareTask,
     payload: Option<Vec<u8>>,
     progress: &mut dyn FnMut(Stage),
 ) -> Result<u16, Failure> {
-    let mut u = Updater { port, vendor: usb.0, product: usb.1, progress, poll: Duration::from_millis(200) };
+    let mut u = Updater { port, vendor, product, socket, progress, poll: Duration::from_millis(200) };
     let bcd = match (task, payload) {
         (FirmwareTask::Update { .. }, Some(p)) => u.install(&p)?,
         (FirmwareTask::Revert, _) => u.revert()?,
