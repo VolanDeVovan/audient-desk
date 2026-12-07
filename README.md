@@ -5,6 +5,22 @@ routing, monitor control and metering that the vendor ships only for Windows
 and macOS. One binary holds a background driver, a mixer window, a tray icon,
 a bar widget for DankMaterialShell and a command line.
 
+![The mixer: input strips for Mix A, the outputs and the monitor section](docs/screenshots/mixer.png)
+
+<table>
+  <tr>
+    <td><img src="docs/screenshots/matrix.png" alt="The matrix: every input against every mix"></td>
+    <td><img src="docs/screenshots/inputs.png" alt="Inputs: names in PipeWire, stereo pairs, polarity and boost"></td>
+  </tr>
+  <tr>
+    <td align="center">Matrix: every input in every mix</td>
+    <td align="center">Inputs: names apps see, pairs, boost</td>
+  </tr>
+</table>
+
+The screenshots are rendered from the simulated card
+(`cargo run --example shot`).
+
 The project is unofficial and not affiliated with Audient. "Audient" and
 "iD14" are trademarks of their owner.
 
