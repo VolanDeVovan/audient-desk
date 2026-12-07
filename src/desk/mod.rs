@@ -1,6 +1,7 @@
 //! The desk: the model of the mixer that UI and CLI work with (spec §5.3).
 //! It knows nothing about registers; [`image`] maps it onto the card.
 
+pub mod explain;
 pub mod firstrun;
 pub mod fmt;
 pub mod history;

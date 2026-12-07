@@ -10,7 +10,7 @@ use super::session::{POWER_CHECK, Start, Wait};
 use super::{Config, Handle, spawn};
 use crate::desk::OutSource;
 use crate::desk::firstrun::{self, Connected, HearSelf};
-use crate::desk::ops::Op;
+use crate::desk::ops::{Level, Op};
 use crate::desk::{Origin, ops};
 use crate::device::{Cmd, Control, Flag, Reading, Report};
 use crate::ipc::{self, CardState, DaemonError, DeviceStatus, Event, Hello, Problem, Reply, Req, Status, Welcome};
@@ -1078,7 +1078,7 @@ fn a_step_is_resolved_from_what_the_daemon_knows_when_it_applies_it() {
     let mut b = Bench::new("step");
     // A client's status said -20; the knob was at -60 when the step came.
     b.report(Report::Read { readings: vec![Reading::MonitorLevel(-60.0)], flags: vec![] });
-    ask(&mut b.hub, Req::Apply { op: crate::cli::volume(crate::cli::VolumeTarget::Speakers, "-1").unwrap() }).unwrap();
+    ask(&mut b.hub, Req::Apply { op: Op::Step { level: Level::Speakers, by: -1.0 } }).unwrap();
     assert_eq!(b.hub.session.as_ref().unwrap().file.desk.monitor.level, -61.0);
 }
 
@@ -1095,7 +1095,7 @@ fn a_first_run_again_waits_for_the_deferred_write() {
 fn a_knob_turn_down_behind_a_step_is_written_back() {
     let mut b = Bench::new("knob-behind-step");
     b.report(Report::Read { readings: vec![Reading::MonitorLevel(-20.0)], flags: vec![] });
-    ask(&mut b.hub, Req::Apply { op: Op::MonitorStep { by: -1.0 } }).unwrap();
+    ask(&mut b.hub, Req::Apply { op: Op::Step { level: Level::Speakers, by: -1.0 } }).unwrap();
     // The worker's poll before that write read the knob at -60.
     const LEVEL: Flag = Flag { unit: 0x36, cs: 0x12, index: 0 };
     b.report(Report::Read { readings: vec![Reading::MonitorLevel(-60.0)], flags: vec![LEVEL] });
@@ -1299,9 +1299,9 @@ fn every_function_reaches_the_card() {
     assert!(dev(&mut c).desk.outputs.iter().find(|o| o.key == "speakers").unwrap().visible);
 
     // Volume steps, resolved by the daemon.
-    ap(&mut c, Op::MonitorStep { by: 2.0 });
+    ap(&mut c, Op::Step { level: Level::Speakers, by: 2.0 });
     wait(|| near(card.gain(0, comp1), -18.0));
-    ap(&mut c, Op::PhonesStep { by: -2.0 });
+    ap(&mut c, Op::Step { level: Level::Phones, by: -2.0 });
     wait(|| card.state().stored((1, 4, 0)) == -12 * 256);
 
     // Undo and redo reach the card.

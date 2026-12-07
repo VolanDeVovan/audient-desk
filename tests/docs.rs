@@ -112,6 +112,26 @@ fn every_profile_key_is_documented() {
     assert!(missing.is_empty(), "profiles.md does not name {missing:?}");
 }
 
+/// The `set` paths in spec §8.10 are the paths the CLI has, no more and
+/// no fewer.
+#[test]
+fn the_cli_paths_are_the_spec_table() {
+    let spec = read("docs/spec.md");
+    let section = &spec[spec.find("**Paths.**").expect("spec §8.10 has its paths")..];
+    let section = &section[..section.find("\n## ").unwrap_or(section.len())];
+    let mut documented = BTreeSet::new();
+    for row in section.lines().filter(|l| l.starts_with("| `")) {
+        let cell = row.split(" | ").next().unwrap();
+        for span in cell.split('`').skip(1).step_by(2) {
+            documented.insert(span.to_string());
+        }
+    }
+    let p = audient_desk::profile::by_model("id14mk2").unwrap();
+    let d = audient_desk::desk::Desk::factory(&p);
+    let code: BTreeSet<String> = audient_desk::cli::paths::entries(&p, &d).into_iter().map(|e| e.pattern).collect();
+    assert_eq!(documented, code);
+}
+
 const DOCS: [(&str, &str); 3] = [("spec", "docs/spec.md"), ("protocol", "docs/protocol-id14mk2.md"), ("profiles", "docs/profiles.md")];
 
 /// The numbered headings of a doc: `## 5. Name` is 5, `### 5.1 Name` 5.1.

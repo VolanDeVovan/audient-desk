@@ -23,7 +23,12 @@ impl App {
                 )
                 .chain(fetch_unit());
             }
-            DriverMsg::RestartPipeWire => return self.send(Req::RestartPipeWire),
+            DriverMsg::RestartPipeWire => {
+                return Task::perform(
+                    async { tokio::task::spawn_blocking(systemd::restart_pipewire).await.unwrap_or_else(|e| Err(e.to_string())) },
+                    done,
+                );
+            }
             DriverMsg::ShowLog => {
                 let u = self.unit.clone().unwrap_or_default();
                 return Task::perform(

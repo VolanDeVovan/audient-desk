@@ -10,7 +10,7 @@ use ksni::menu::{CheckmarkItem, RadioGroup, RadioItem, StandardItem, SubMenu};
 use ksni::{MenuItem, Orientation, ToolTip};
 
 use crate::desk::fmt;
-use crate::desk::ops::Op;
+use crate::desk::ops::{Level, Op};
 use crate::desk::{Desk, Knob, Listen, Origin, OutSource};
 use crate::ipc::{Client, DeviceStatus, Encoding, Event, PresetInfo, Reply, Req};
 use crate::profile::{self, OutKind};
@@ -475,8 +475,10 @@ fn commands(socket: &std::path::Path, rx: Receiver<Cmd>, handle: &ksni::blocking
                 match d {
                     Some(d) => {
                         let by = n as f32;
-                        let op =
-                            if d.desk.monitor.knob_last == Some(Knob::Phones) { Op::PhonesStep { by } } else { Op::MonitorStep { by } };
+                        let op = Op::Step {
+                            level: if d.desk.monitor.knob_last == Some(Knob::Phones) { Level::Phones } else { Level::Speakers },
+                            by,
+                        };
                         c.request(Req::Apply { op }).map(drop)
                     }
                     None => Ok(()),

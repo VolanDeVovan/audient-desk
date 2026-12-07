@@ -77,16 +77,18 @@ the mixer; so does `audient-desk mixer` or the desktop entry. The first run
 asks what is connected and writes nothing to the card until you confirm.
 
 ```sh
-audient-desk status                 # the interface, its outputs and mixes
-audient-desk volume speakers -3     # a step in dB; -30dB sets a level
-audient-desk dim toggle             # also cut, alt, talkback
+audient-desk                              # what plays where, and why not
+audient-desk get output.speakers          # settings as `path value`
+audient-desk set output.speakers.volume -3     # a step; -30dB sets a level
+audient-desk set output.speakers.dim toggle
 audient-desk set output.phones.source a
 audient-desk preset load Everyday
-audient-desk watch --json           # every change, one line each
+audient-desk watch                        # every change, one line each
 ```
 
-`audient-desk --help` lists the rest; every command and `set` path is in
-[`docs/spec.md`](docs/spec.md) §8.10.
+`audient-desk get` lists every setting with its value; `set` takes the same
+text. `audient-desk --help` lists the commands; all of them and every path
+are in [`docs/spec.md`](docs/spec.md) §8.10.
 
 Speaker and headphone volume belong to the knob on the unit: audient-desk
 never restores them. Settings and presets are in `~/.config/audient-desk/`.

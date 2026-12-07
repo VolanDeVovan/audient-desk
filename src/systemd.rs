@@ -1,7 +1,8 @@
-//! The driver as systemd sees it (spec §5.1, §8.5). Clients run these
-//! themselves: they are about the daemon's unit, which the daemon cannot
-//! restart from inside, and a client asks whether the unit is installed
-//! before it starts a driver of its own.
+//! The user's systemd units: the driver's (spec §5.1, §8.5) and PipeWire's
+//! (spec §7). Clients run these themselves: the daemon cannot restart its
+//! own unit from inside, a client asks whether the unit is installed before
+//! it starts a driver of its own, and PipeWire belongs to the session, not
+//! to the card.
 
 use std::process::{Command, Stdio};
 
@@ -55,6 +56,29 @@ pub fn set_enabled(on: bool) -> Result<(), String> {
 pub fn restart_unit() -> Result<(), String> {
     let st = Command::new("systemctl").args(["--user", "restart", UNIT]).status().map_err(|e| e.to_string())?;
     if st.success() { Ok(()) } else { Err(format!("systemctl restart {UNIT} failed")) }
+}
+
+/// Restart the user's PipeWire, so it creates the nodes with the names in
+/// the config. Every stream is interrupted: only on the user's request.
+/// The window runs it, like the unit's restart: it is about the user's
+/// session, not the card. The error says what systemctl said.
+pub fn restart_pipewire() -> Result<(), String> {
+    // The simulator's driver writes no node config: nothing to rename.
+    if crate::runtime::simulated() {
+        return Err("the simulator does not manage PipeWire".into());
+    }
+    let out = Command::new("systemctl")
+        .args(["--user", "restart", "pipewire.service", "pipewire-pulse.service", "wireplumber.service"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .output()
+        .map_err(|e| format!("Restarting PipeWire: systemctl: {e}"))?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let why = String::from_utf8_lossy(&out.stderr);
+    let why = why.trim();
+    Err(if why.is_empty() { "Restarting PipeWire failed".into() } else { format!("Restarting PipeWire failed: {why}") })
 }
 
 /// The driver's last log lines: the journal when it runs as a unit, the

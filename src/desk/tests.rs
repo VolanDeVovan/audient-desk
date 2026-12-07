@@ -1,5 +1,5 @@
 use super::image::{self, Phase, pan_law, send_cells};
-use super::ops::{Op, OpError, apply};
+use super::ops::{Level, Op, OpError, apply};
 use super::preset::{self, Preset, builtin};
 use super::*;
 use crate::profile::by_model;
@@ -639,4 +639,28 @@ fn main_master_is_only_ever_written_at_zero() {
             assert_eq!(r.data(), db_bytes(0.0));
         }
     }
+}
+
+#[test]
+fn a_step_moves_any_level_within_its_limits() {
+    let p = p();
+    let mut d = Desk::factory(&p);
+    let step = |d: &mut Desk, level: Level, by: f32| apply(&p, d, &Op::Step { level, by }).unwrap();
+    let send = || Level::Send { input: "mic1".into(), mix: "a".into() };
+    // A closed send opens from silence, at −60 dB, not at the level it keeps.
+    step(&mut d, send(), 3.0);
+    assert_eq!(d.inputs[0].sends[1], Send::open(-60.0, 0.0));
+    op(&p, &mut d, Op::SendLevel { input: "mic1".into(), mix: "a".into(), db: 4.0 });
+    step(&mut d, send(), 5.0);
+    assert_eq!(d.inputs[0].sends[1].level, SEND_MAX_DB, "a step stops at the top, it is not refused");
+    step(&mut d, Level::Master { mix: "a".into() }, -10.0);
+    assert_eq!(d.mixes[1].master, -10.0);
+    assert!(apply(&p, &mut d, &Op::Step { level: Level::Master { mix: "main".into() }, by: -1.0 }).is_err());
+    step(&mut d, Level::AltTrim, 20.0);
+    assert_eq!(d.monitor.alt_trim, ALT_TRIM.1);
+    // The history names a step by the level it reached.
+    let r = Op::Step { level: Level::DimDepth, by: -3.0 }.resolve(&p, &d).unwrap();
+    assert_eq!(r, Op::DimDepth { db: d.monitor.dim_depth - 3.0 });
+    assert!(Op::Step { level: Level::Phones, by: 1.0 }.is_momentary());
+    assert!(!Op::Step { level: send(), by: 1.0 }.is_momentary());
 }

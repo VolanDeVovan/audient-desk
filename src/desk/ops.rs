@@ -132,14 +132,25 @@ pub enum Op {
         output: String,
         on: bool,
     },
-    /// A step of the speaker level from what the daemon knows when it
-    /// applies it, not from a client's copy, which may be behind the knob.
-    MonitorStep {
+    /// A step of a level from what the daemon knows when it applies it,
+    /// not from a client's copy, which may be behind the knob or another
+    /// client. [`Op::resolve`] turns it into the absolute change.
+    Step {
+        level: Level,
         by: f32,
     },
-    PhonesStep {
-        by: f32,
-    },
+}
+
+/// A level a step moves.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Level {
+    Speakers,
+    Phones,
+    Send { input: String, mix: String },
+    Master { mix: String },
+    DimDepth,
+    AltTrim,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, thiserror::Error)]
@@ -160,7 +171,7 @@ fn unknown(what: &str, key: &str) -> OpError {
 impl Op {
     /// Volume belongs to the knob: such changes are not undo records.
     pub fn is_volume(&self) -> bool {
-        matches!(self, Op::MonitorLevel { .. } | Op::PhonesLevel { .. } | Op::MonitorStep { .. } | Op::PhonesStep { .. })
+        matches!(self, Op::MonitorLevel { .. } | Op::PhonesLevel { .. } | Op::Step { level: Level::Speakers | Level::Phones, .. })
     }
 
     /// Not an undo record either: Talk and a mix solo last until switched
@@ -200,8 +211,7 @@ impl Op {
             Op::Loopback { mix } => format!("Apps record: {}", mix.as_deref().map_or("mics only".into(), |m| format!("mics + {m}"))),
             Op::MonitorLevel { db } => format!("Speakers: {}", fmt::db(*db)),
             Op::PhonesLevel { db } => format!("Headphones: {}", fmt::db(*db)),
-            Op::MonitorStep { .. } => "Speakers volume".into(),
-            Op::PhonesStep { .. } => "Headphones volume".into(),
+            Op::Step { level, by } => format!("{} {by:+} dB", level.describe()),
             Op::PhonesMute { on } => format!("Headphones mute: {}", on_off(*on)),
             Op::Dim { on } => format!("Quieter: {}", on_off(*on)),
             Op::DimDepth { db } => format!("Quieter by {}", fmt::db(*db)),
@@ -219,6 +229,61 @@ impl Op {
             Op::CopyMix { from, to } => format!("Copy {from} into {to}"),
             Op::Visible { output, on } => format!("{output}: {}", if *on { "shown" } else { "hidden" }),
         }
+    }
+}
+
+impl Level {
+    fn describe(&self) -> String {
+        match self {
+            Level::Speakers => "Speakers volume".into(),
+            Level::Phones => "Headphones volume".into(),
+            Level::Send { input, mix } => format!("{input} in {mix}"),
+            Level::Master { mix } => format!("{mix} master"),
+            Level::DimDepth => "Quieter depth".into(),
+            Level::AltTrim => "Second speakers trim".into(),
+        }
+    }
+}
+
+impl Op {
+    /// A step as the absolute change it makes on this desk; any other
+    /// change as it is.
+    pub fn resolve(&self, p: &Profile, d: &Desk) -> Result<Op, OpError> {
+        let Op::Step { level, by } = self else { return Ok(self.clone()) };
+        if !by.is_finite() {
+            return Err(OpError::Invalid("step".into()));
+        }
+        let m = &d.monitor;
+        Ok(match level {
+            // Not read since the card opened: the saved level may not be
+            // what plays.
+            Level::Speakers => {
+                Op::MonitorLevel { db: step_from(if m.level_origin == Origin::Unknown { OFF_DB } else { m.level }, *by, 0.0) }
+            }
+            // The card does not report the headphone knob: after a turn the
+            // model's value is stale, and a step from it could jump by tens
+            // of dB.
+            Level::Phones => Op::PhonesLevel {
+                db: step_from(if matches!(m.phones_origin, Origin::Knob | Origin::Unknown) { OFF_DB } else { m.phones }, *by, 0.0),
+            },
+            Level::Send { input, mix } => {
+                let lead = d.leader(p, input);
+                let i = d.input_idx(lead).ok_or_else(|| unknown("input", input))?;
+                let k = d.mix_idx(mix).ok_or_else(|| unknown("mix", mix))?;
+                let s = d.inputs[i].sends[k];
+                Op::SendLevel {
+                    input: input.clone(),
+                    mix: mix.clone(),
+                    db: step_from(if s.on { s.level } else { OFF_DB }, *by, SEND_MAX_DB),
+                }
+            }
+            Level::Master { mix } => {
+                let k = d.mix_idx(mix).ok_or_else(|| unknown("mix", mix))?;
+                Op::Master { mix: mix.clone(), db: step_from(d.mixes[k].master, *by, 0.0) }
+            }
+            Level::DimDepth => Op::DimDepth { db: (m.dim_depth + by).clamp(OFF_DB, 0.0) },
+            Level::AltTrim => Op::AltTrim { db: (m.alt_trim + by).clamp(ALT_TRIM.0, ALT_TRIM.1) },
+        })
     }
 }
 
@@ -401,21 +466,7 @@ fn apply_inner(p: &Profile, d: &mut Desk, op: &Op) -> Result<(), OpError> {
             d.monitor.phones = level(*db, 0.0);
             d.monitor.phones_origin = Origin::App;
         }
-        Op::MonitorStep { by } => {
-            // Not read since the card opened: the saved level may not be
-            // what plays.
-            let now = if d.monitor.level_origin == Origin::Unknown { OFF_DB } else { d.monitor.level };
-            d.monitor.level = level(step_from(now, *by), 0.0);
-            d.monitor.level_origin = Origin::App;
-        }
-        Op::PhonesStep { by } => {
-            // The card does not report the headphone knob: after a turn the
-            // model's value is stale, and a step from it could jump by tens
-            // of dB.
-            let now = if matches!(d.monitor.phones_origin, Origin::Knob | Origin::Unknown) { OFF_DB } else { d.monitor.phones };
-            d.monitor.phones = level(step_from(now, *by), 0.0);
-            d.monitor.phones_origin = Origin::App;
-        }
+        Op::Step { .. } => apply_inner(p, d, &op.resolve(p, d)?)?,
         Op::PhonesMute { on } => d.monitor.phones_mute = *on,
         Op::Dim { on } => d.monitor.dim = *on,
         Op::DimDepth { db } => {
@@ -600,8 +651,8 @@ fn validate_source(p: &Profile, source: &OutSource) -> Result<(), OpError> {
     Ok(())
 }
 
-/// A volume step; from below −60 dB a step up starts at −60 dB.
-pub fn step_from(now: f32, by: f32) -> f32 {
-    // Below −60 dB (−126 after a power-on reads so) a step up starts there.
-    if now < -60.0 && by > 0.0 { -60.0 } else { (now + by).clamp(OFF_DB, 0.0) }
+/// A level step up to `max`; from below −60 dB (−126 after a power-on
+/// reads so) a step up starts at −60 dB, not in the inaudible range.
+pub fn step_from(now: f32, by: f32, max: f32) -> f32 {
+    if now < -60.0 && by > 0.0 { -60.0 } else { (now + by).clamp(OFF_DB, max) }
 }

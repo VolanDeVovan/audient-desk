@@ -58,7 +58,7 @@ impl Link {
     /// Send a request; the answer comes when the driver gives it.
     pub(super) fn send(&self, req: Req) -> impl Future<Output = Result<Reply, ClientError>> + Send + 'static {
         let (back, answer) = oneshot::channel();
-        let queue = if matches!(req, Req::FirmwareCheck | Req::RestartPipeWire) { &self.slow } else { &self.edits };
+        let queue = if matches!(req, Req::FirmwareCheck) { &self.slow } else { &self.edits };
         let _ = queue.send((req, back));
         async move { answer.await.unwrap_or_else(|_| Err(ClientError::Io(std::io::Error::other("the request thread stopped")))) }
     }

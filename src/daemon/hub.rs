@@ -42,8 +42,6 @@ pub(super) enum Msg {
     /// The Mix recording node of this card is muted: the writes held for
     /// that mute request (by its number) may go.
     Muted(String, u64),
-    /// The answer to a client's request, worked out off the loop.
-    Replied(u64, u64, Result<Reply, DaemonError>),
     Stop,
 }
 
@@ -139,7 +137,6 @@ impl Hub {
                 Ok(Msg::Index(slug, r)) => self.index_in(slug, r),
                 Ok(Msg::Firmware(p)) => self.firmware_progress(p),
                 Ok(Msg::Image(r)) => self.firmware_image(r),
-                Ok(Msg::Replied(client, id, result)) => self.reply(client, id, result),
                 Ok(Msg::Muted(inst, n)) => {
                     if let Some(s) = self.session.as_mut().filter(|s| s.inst == inst)
                         && s.sync.held.as_ref().is_some_and(|(_, g, _)| *g == n)
@@ -189,26 +186,6 @@ impl Hub {
         }
         let _ = std::fs::remove_file(&self.cfg.socket);
         Ok(())
-    }
-
-    /// Restart PipeWire and answer once systemctl has: it takes a second
-    /// or two, on a thread of its own, so the window can say why a restart
-    /// failed while the card is served meanwhile. The PipeWire thread
-    /// reconnects and mutes the node it brings back, if "Mics only" wants it.
-    pub(super) fn restart_pipewire(&mut self, client: u64, id: u64) -> Answer {
-        if self.pipewire.is_none() {
-            return Answer::Now(Err(DaemonError::Other("PipeWire is not managed here".into())));
-        }
-        let tx = self.tx.clone();
-        std::thread::spawn(move || {
-            let result = neighbours::restart_pipewire().map(|()| Reply::Done).map_err(DaemonError::Other);
-            match &result {
-                Ok(_) => tracing::info!("restarted PipeWire"),
-                Err(e) => tracing::warn!("{e}"),
-            }
-            let _ = tx.send(Msg::Replied(client, id, result));
-        });
-        Answer::Later
     }
 
     pub(super) fn reply(&mut self, client: u64, id: u64, result: Result<Reply, DaemonError>) {

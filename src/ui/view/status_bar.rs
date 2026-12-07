@@ -38,6 +38,11 @@ impl App {
             theme::t(e.clone()).color(theme::CLIP)
         } else if let Some((p, _)) = &self.panel {
             theme::t(p.clone()).color(TX2)
+        } else if let Some(b) = self.device().and_then(|d| d.broken_state.as_ref())
+            && self.lost.is_none()
+        {
+            // The first run alone does not say why it came back (spec §5.5).
+            theme::t(format!("Saved settings were unreadable, kept as {}", file_name(b))).color(WARN)
         } else if let (Some(d), Some(p)) = (self.device(), &self.profile)
             && self.lost.is_none()
         {
@@ -70,4 +75,9 @@ fn config_dir() -> String {
         Some(rest) => format!("~/{}", rest.display()),
         None => dir.display().to_string(),
     }
+}
+
+/// The file's own name: the folder is in the Device page's hint.
+fn file_name(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
 }

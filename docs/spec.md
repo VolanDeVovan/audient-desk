@@ -148,7 +148,8 @@ src/
   main.rs       the command line → daemon, mixer, lab or a client command
   protocol.rs   one request on the wire
   profile/      the card as data: schema, safe list, write targets, routing codes
-  desk/         the model: Desk, Op, history, presets, first run, the desk as registers
+  desk/         the model: Desk, Op, history, presets, first run, the desk in
+                words and as registers
   transport/    Link, the one gate to a card; USB
   device/       one card: the worker thread, readings, access, the descriptor check
   firmware/     the vendor's index, the file container, the DFU updater
@@ -159,7 +160,7 @@ src/
                 firmware jobs, PipeWire, the neighbors
   lab.rs        `lab`: checks on the real card
   cli/ ui/ tray.rs   the frontends
-  runtime.rs systemd.rs toml_file.rs   paths and the lock, the unit, a TOML file on disk
+  runtime.rs systemd.rs toml_file.rs   paths and the lock, the user's units, a TOML file on disk
 ```
 
 The dependency rule: a module uses only what stands above it here.
@@ -225,8 +226,8 @@ Files in `~/.config/audient-desk/` (`$XDG_CONFIG_HOME`):
 
 Every file has a schema number and is written through a temporary file and
 a rename. A file that cannot be read is renamed to `.broken` and replaced by
-defaults; for the card's state that means the first run, and the status
-names the kept file.
+defaults; for the card's state that means the first run, and the window's
+status line and `audient-desk status` name the kept file.
 
 Files in `$XDG_RUNTIME_DIR`:
 
@@ -704,65 +705,83 @@ One reason and one action. A sheet covers the mixer, except the last two.
 
 ### 8.10 CLI
 
+The CLI has two parts: settings, which are paths, and actions, which are
+commands. `get` prints settings as `path value`, and `set` takes the same
+text back. A command without `--yes` that needs confirmation asks in a
+terminal; in a script it exits with status 3. `audient-desk` alone is
+`status`.
+
 | Command | What |
 |---|---|
-| `daemon` | run the driver |
-| `mixer` | open the window |
-| `status [--json]` | the interface, its outputs and mixes |
-| `watch [--json]` | the status now, then every change, one line each |
-| `set <path> <value> [--yes]` | one setting, below |
-| `volume [speakers\|phones] <change>` | `+N` or `-N` is a step in dB; a level is written with `dB` (`-30dB`) and is 0 dB at most |
-| `cut\|dim\|alt\|talkback toggle\|on\|off` | Mute speakers, Quieter, Second speakers, Talk |
-| `clips clear` | put out every clip LED |
+| `status [--json]` | the interface, what each output plays or why it is silent, the mixes, and what needs the user, with the command to run |
+| `get [PATH…] [--json]` | settings as `path value`: all of them, or those under each PATH (`get mix.a`). One whole path prints its value alone |
+| `set PATH VALUE [--yes]` | one setting; `--yes` confirms a knob bypass (§6.2) |
+| `watch [--json]` | the headline, then one `path value` line for each setting that changes; `--json` prints the whole status, now and on every change |
+| `undo`, `redo` | and say what was undone or redone |
+| `copy-mix FROM TO` | every send of one mix into another |
 | `preset list [--json]` | the presets |
-| `preset load <name> [--yes] [--keep-muted]` | `--yes` confirms a knob bypass and an un-mute (§6.2); `--keep-muted` loads and keeps the speakers muted |
-| `preset save\|delete\|export <name>`, `preset import <file>` | `export` prints the preset as TOML |
-| `undo`, `redo` | |
+| `preset load NAME [--yes \| --keep-muted]` | asks about a knob bypass and about Mute speakers going off (§6.2); `--yes` loads and un-mutes, `--keep-muted` loads and keeps them muted |
+| `preset save\|delete\|export NAME`, `preset revert`, `preset import FILE` | `export` prints the preset as TOML; `revert` loads the current preset again |
 | `setup [--speakers] [--second-speakers] [--headphones] [--mic mic1=Name]… [--hear own-mix\|mic-everywhere\|only-computer]` | the first run without the window |
-| `reset` | the state after the first run; volume is left alone |
-| `restore`, `accept` | the two answers to "Changed outside audient-desk" |
+| `reset [--yes]` | the state after the first run; volume and the monitor section are left alone |
+| `outside restore\|accept` | the two answers to "Changed outside audient-desk" |
 | `firmware check` | what the index offers |
-| `firmware update [--version V \| --file PATH] [--untested] --yes` | install the newest tested version, a named one or a file |
-| `firmware revert --yes`, `firmware restart --yes` | back to the factory firmware; take a card out of update mode |
-| `quit` | stop the driver |
-| `udev install [--print]` | install the udev rule as root, or print it |
-| `lab probe\|read\|write\|events\|loop` | checks on the real card (§9) |
+| `firmware update [--version V \| --file PATH] [--untested] [--yes]` | install the newest tested version, a named one or a file |
+| `firmware revert [--yes]`, `firmware restart [--yes]` | back to the factory firmware; take a card out of update mode |
+| `driver stop\|restart\|scan\|log` | the driver with or without the unit: stop it, restart it, look for the card again and read `settings.toml`, its last log lines |
+| `udev install\|print` | install the udev rule as root and apply it, or print it |
+| `mixer` | open the window |
 
-A `firmware` command without `--yes` only says what it would do.
+`daemon` and `lab` (§9) are left out of `--help`. Start at login and a
+restart of PipeWire are not commands: they are `systemctl --user` on the
+units, and `status` names the PipeWire one when a renamed node waits for it.
 
-`volume`: a bare number is rejected, since a forgotten minus would be full
-volume. A step is computed by the daemon from its own model when it
-applies, not from the client's copy. From an unknown volume (§6.3), and from
-any level below −60 dB, a step up lands on −60 dB.
+Exit status: 0 done, 1 failed, 2 a wrong command line, 3 needs confirmation.
 
-`set` paths. `<m>` is a mix, `<i>` an input, `<p>` a pair, `<o>` an output
-(§3). A level is a number in dB, with or without `dB`, or `-inf`; a switch
-is `on` or `off`.
+**Values.** One form for each kind, on every path:
+
+- a level: `-6dB`, `0dB` or `-inf`; a step: `+2` or `-2`, resolved by the
+  daemon from its own model when it applies. A bare number is rejected:
+  with its minus forgotten it would be a loud level. A volume is `0dB` at
+  most. From an unknown volume (§6.3), and from any level below −60 dB, a
+  step up lands on −60 dB;
+- a switch: `on`, `off` or `toggle`;
+- a pan: `L100`…`C`…`R100`;
+- a name: any text of 1 to 32 characters.
+
+**Paths.** `<m>` is a mix, `<i>` an input, `<p>` a pair, `<o>` an output
+(§3). A linked pair is set through its left input.
 
 | Path | Value |
 |---|---|
-| `mix.<m>.<i>.level` | level, +6 dB at most; `-inf` on a send that is off leaves it off |
-| `mix.<m>.<i>.pan` | `L100`…`C`…`R100` |
-| `mix.<m>.<i>.on` | switch |
-| `mix.<m>.master` | level, 0 dB at most |
-| `mix.<m>.solo` | switch |
-| `mix.<m>.name` | text |
-| `mix.<m>.copy_from` | the mix to copy the sends from |
-| `input.<i>.mute`, `.polarity`, `.boost` | switch |
+| `mix.<m>.name` | name |
+| `mix.<m>.master` | level; the mixes with a master |
+| `mix.<m>.solo` | switch; Mix A and Mix B |
+| `mix.<m>.<i>.send` | switch: the send is open |
+| `mix.<m>.<i>.level` | level, +6 dB at most; a level opens a closed send |
+| `mix.<m>.<i>.pan` | pan |
+| `input.<i>.name` | name |
+| `input.<i>.mute` | switch |
 | `input.<i>.solo` | switch, or `only` |
-| `input.<i>.name`, `pair.<p>.name` | text |
-| `pair.<p>.stereo`, `pair.<p>.mono` | switch: Stereo pair, Sum to mono |
-| `output.<o>.source` | a mix (`a`), a Computer pair (`computer34`), or `left+right` with a side each: `main`, a mix summed to mono, a Computer channel (`a+computer3`). `--yes` confirms a knob bypass |
+| `input.<i>.polarity`, `input.<i>.boost` | switch; the inputs that have one |
+| `pair.<p>.name` | name |
+| `pair.<p>.stereo`, `pair.<p>.sum` | switch: Stereo pair, Sum to mono |
+| `output.<o>.source` | a mix (`a`), a Computer pair (`computer34`), or a side each, left`+`right: `main`, a mix summed to mono, a Computer channel (`a+computer3`) |
 | `output.<o>.visible` | switch |
-| `record.source` | a mix, a Computer pair, or `mics` |
-| `monitor.quieter`, `.mute_speakers`, `.second_speakers`, `.phones_mute`, `.talkback` | switch |
-| `monitor.quieter_depth` | level, 0 dB at most |
-| `monitor.second_trim` | level, −12 to +6 dB |
-| `monitor.listen` | `stereo`, `mono`, `left`, `right`, `difference` |
-| `monitor.talkback_source` | an input, or `none` |
-| `device.function_key` | `scroll`, `mono`, `difference`, `quieter`, `talkback`, `second_speakers` |
-| `device.optical` | `adat`, `spdif` |
+| `output.speakers.volume` | level |
+| `output.speakers.cut`, `output.speakers.dim` | switch: Mute speakers, Quieter |
+| `output.speakers.dim_depth` | level |
+| `output.alt.on` | switch: Second speakers |
+| `output.alt.trim` | level, −12 to +6 dB |
+| `output.phones.volume` | level; `get` prints `unknown` after a turn of the knob |
+| `output.phones.mute` | switch |
+| `output.record.source` | a mix, a Computer pair, or `mics` |
+| `talkback.talk` | switch |
+| `talkback.source` | an input, or `none` |
+| `listen` | `stereo`, `mono`, `left`, `right`, `difference` |
 | `clock.preferred` | `internal`, `optical` |
+| `device.optical` | `adat`, `spdif` |
+| `device.function_key` | `scroll`, `mono`, `difference`, `quieter`, `talkback`, `second_speakers` |
 
 ## 9. Verification on the card
 

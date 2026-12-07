@@ -1,3 +1,4 @@
+use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -11,7 +12,7 @@ use audient_desk::daemon::{self, Config};
 use audient_desk::store::Store;
 use audient_desk::{lab, runtime, sim, tray};
 
-fn main() -> Result<()> {
+fn main() -> ExitCode {
     // Colors only for a terminal; under systemd the journal stamps the time
     // itself, so a second stamp only pushes the message right.
     use std::io::IsTerminal;
@@ -25,11 +26,19 @@ fn main() -> Result<()> {
         log.init()
     }
     let cli = Cli::parse();
-    match cli.cmd {
-        Cmd::Lab(cmd) => lab::run(cmd),
-        Cmd::Daemon => run_daemon(),
-        Cmd::Mixer => audient_desk::ui::run().map_err(|e| anyhow!("{e}")),
+    let r = match cli.cmd {
+        Some(Cmd::Lab(cmd)) => lab::run(cmd),
+        Some(Cmd::Daemon) => run_daemon(),
+        Some(Cmd::Mixer) => audient_desk::ui::run().map_err(|e| anyhow!("{e}")),
         other => cli::run(other),
+    };
+    // 2 is clap's, for a wrong command line; 3 asks for --yes (spec §8.10).
+    match r {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("Error: {e:#}");
+            ExitCode::from(if e.is::<cli::NeedsConfirm>() { 3 } else { 1 })
+        }
     }
 }
 

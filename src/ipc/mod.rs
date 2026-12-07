@@ -8,7 +8,7 @@ mod messages;
 mod status;
 mod wire;
 
-pub use client::{Client, ClientError, connect, restart_driver};
+pub use client::{Client, ClientError, connect, restart_driver, stop_driver};
 pub use messages::*;
 pub use status::*;
 pub use wire::*;
@@ -20,4 +20,4 @@ pub use crate::device::{Control, Meters};
 pub use crate::firmware::dfu::Stage;
 
 /// Bumped on any change to the messages.
-pub const PROTOCOL: u32 = 7;
+pub const PROTOCOL: u32 = 9;

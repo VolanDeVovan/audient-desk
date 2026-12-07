@@ -74,7 +74,7 @@ PluginComponent {
         if (steps === 0)
             return;
         wheelRest -= steps * 120;
-        run(["volume", target, (steps > 0 ? "+" : "") + steps]);
+        run(["set", "output." + target + ".volume", (steps > 0 ? "+" : "") + steps]);
     }
 
     function phonesKey() {
@@ -155,8 +155,8 @@ PluginComponent {
     function run(cmd) {
         const c = ["audient-desk"].concat(cmd);
         if (runner.running) {
-            const absolute = c[1] === "volume" && /dB$/.test(c[3]);
-            const rest = absolute ? pending.filter(p => !(p[1] === "volume" && p[2] === c[2] && /dB$/.test(p[3]))) : pending;
+            const absolute = c[1] === "set" && /\.volume$/.test(c[2]) && /(dB|inf)$/.test(c[3]);
+            const rest = absolute ? pending.filter(p => !(p[1] === "set" && p[2] === c[2] && /(dB|inf)$/.test(p[3]))) : pending;
             pending = rest.concat([c]);
             return;
         }
@@ -171,7 +171,7 @@ PluginComponent {
             implicitWidth: pill.implicitWidth
             implicitHeight: pill.implicitHeight
             acceptedButtons: Qt.MiddleButton
-            onClicked: root.run(["cut", "toggle"])
+            onClicked: root.run(["set", "output.speakers.cut", "toggle"])
             onWheel: wheel => root.wheel(wheel.angleDelta.y)
 
             Row {
@@ -204,7 +204,7 @@ PluginComponent {
             implicitWidth: vpill.implicitWidth
             implicitHeight: vpill.implicitHeight
             acceptedButtons: Qt.MiddleButton
-            onClicked: root.run(["cut", "toggle"])
+            onClicked: root.run(["set", "output.speakers.cut", "toggle"])
             onWheel: wheel => root.wheel(wheel.angleDelta.y)
 
             Column {
@@ -268,7 +268,7 @@ PluginComponent {
                 value: Math.max(-61, Math.round(slider.parent.level))
             }
             // The slider's bottom notch is −∞.
-            onSliderValueChanged: v => root.run(["volume", parent.target, v <= -61 ? "-128dB" : v + "dB"])
+            onSliderValueChanged: v => root.run(["set", "output." + parent.target + ".volume", v <= -61 ? "-inf" : v + "dB"])
 
             // The wheel steps through the daemon instead of setting the
             // slider's value; clicks and drags pass through.
@@ -312,13 +312,13 @@ PluginComponent {
                     DToggle {
                         text: "Quieter"
                         checked: root.quieter()
-                        onClicked: root.run(["dim", "toggle"])
+                        onClicked: root.run(["set", "output.speakers.dim", "toggle"])
                     }
 
                     DToggle {
                         text: "Mute speakers"
                         checked: root.mon ? root.mon.cut : false
-                        onClicked: root.run(["cut", "toggle"])
+                        onClicked: root.run(["set", "output.speakers.cut", "toggle"])
                     }
                 }
 

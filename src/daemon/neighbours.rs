@@ -4,7 +4,6 @@
 //! PipeWire thread's (`daemon::pipewire`).
 
 use std::path::Path;
-use std::process::{Command, Stdio};
 use std::sync::mpsc::Sender;
 
 use crate::transport::usb::CardInfo;
@@ -81,24 +80,6 @@ pub fn watch_alsa(card: u32, tx: Sender<String>) -> Result<std::thread::JoinHand
         }
     });
     thread.map_err(|_| alsa::Error::unsupported("spawning the ALSA watch"))
-}
-
-/// Restart the user's PipeWire, so it creates the nodes with the names in
-/// the config. Every stream is interrupted: only on the user's request.
-/// The error is what the window shows, so it says what systemctl said.
-pub fn restart_pipewire() -> Result<(), String> {
-    let out = Command::new("systemctl")
-        .args(["--user", "restart", "pipewire.service", "pipewire-pulse.service", "wireplumber.service"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .output()
-        .map_err(|e| format!("Restarting PipeWire: systemctl: {e}"))?;
-    if out.status.success() {
-        return Ok(());
-    }
-    let why = String::from_utf8_lossy(&out.stderr);
-    let why = why.trim();
-    Err(if why.is_empty() { "Restarting PipeWire failed".into() } else { format!("Restarting PipeWire failed: {why}") })
 }
 
 #[cfg(test)]

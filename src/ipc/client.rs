@@ -143,14 +143,7 @@ pub fn restart_driver() -> Result<(), String> {
     if crate::systemd::unit().installed {
         return crate::systemd::restart_unit();
     }
-    match connect(Encoding::Binary) {
-        Ok(mut c) => {
-            c.request(Req::Quit).map_err(|e| e.to_string())?;
-        }
-        // An older driver refuses this client's protocol, Quit included.
-        Err(ClientError::DaemonOlder { .. }) => terminate_peer()?,
-        Err(e) => return Err(e.to_string()),
-    }
+    stop_driver()?;
     let start = Instant::now();
     loop {
         std::thread::sleep(Duration::from_millis(200));
@@ -159,6 +152,19 @@ pub fn restart_driver() -> Result<(), String> {
             Err(ClientError::DaemonOlder { .. }) if start.elapsed() < Duration::from_secs(10) => continue,
             Err(e) => return Err(e.to_string()),
         }
+    }
+}
+
+/// Stop the driver that runs; `false` when none does. Under the unit it
+/// stays stopped: it exits cleanly, and the unit restarts it only on
+/// failure.
+pub fn stop_driver() -> Result<bool, String> {
+    match Client::connect(&crate::runtime::socket_path(), Encoding::Binary) {
+        Ok(mut c) => c.request(Req::Quit).map(|_| true).map_err(|e| e.to_string()),
+        // An older driver refuses this client's protocol, Quit included.
+        Err(ClientError::DaemonOlder { .. }) => terminate_peer().map(|()| true),
+        Err(ClientError::NotRunning) => Ok(false),
+        Err(e) => Err(e.to_string()),
     }
 }
 

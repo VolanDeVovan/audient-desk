@@ -12,7 +12,7 @@ use crate::ipc::{self, CardState, DaemonError, PresetInfo, Reply, Req};
 /// How a request is answered.
 pub(super) enum Answer {
     Now(Result<Reply, DaemonError>),
-    /// By a `Msg::Replied`, or when what it waits for has come in.
+    /// When what it waits for has come in.
     Later,
     /// With `Done`, and the daemon stops.
     Quit,
@@ -39,7 +39,6 @@ impl Hub {
             // Quitting mid-write would cut the image short.
             Req::Quit if self.fw.running() => Err(DaemonError::FirmwareBusy),
             Req::Quit => return Answer::Quit,
-            Req::RestartPipeWire => return self.restart_pipewire(client, id),
             // The reply waits for the index to come in.
             Req::FirmwareCheck => match self.firmware_check(client, id) {
                 Ok(()) => return Answer::Later,
@@ -108,6 +107,8 @@ impl Hub {
         let real = self.bus.real();
         let s = self.session.as_mut().ok_or(DaemonError::NoDevice)?;
         let before = s.file.desk.clone();
+        // A step goes into the history as the level it reached.
+        let op = op.resolve(&s.profile, &before)?;
         ops::apply(&s.profile, &mut s.file.desk, &op)?;
         if s.file.desk == before {
             return Ok(Reply::Done);

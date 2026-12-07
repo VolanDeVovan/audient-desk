@@ -50,8 +50,6 @@ pub enum Req {
     Accept,
     /// Look for cards again now.
     Rescan,
-    /// Restart PipeWire so the nodes take the names in the config.
-    RestartPipeWire,
     /// Back to the state the first run wrote; volume stays (spec §8.5).
     Reset,
     /// A preset as TOML, for Export.
@@ -107,7 +105,7 @@ pub enum DaemonError {
     NoDevice,
     #[error("the interface is read-only: {0}")]
     ReadOnly(String),
-    #[error("finish the first run in the mixer window first")]
+    #[error("finish the first run first: in the mixer window or with `audient-desk setup`")]
     FirstRunPending,
     #[error("nothing to {0}")]
     Nothing(String),

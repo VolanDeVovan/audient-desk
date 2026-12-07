@@ -7,6 +7,7 @@ use iced_aw::drop_down::Alignment as Drop;
 
 use super::*;
 use crate::desk::fmt;
+use crate::desk::ops::Level;
 use crate::desk::{self, ALT_TRIM, Listen, Origin, OutSource};
 use crate::ui::controls::{Bars, Knob, NumKind, Number, Splitter};
 use crate::ui::model::OutputRow;
@@ -201,7 +202,7 @@ impl App {
             label,
             unit,
             on_change: Box::new(|db| Message::Apply(Op::MonitorLevel { db })),
-            on_step: Box::new(|by| Message::Apply(Op::MonitorStep { by })),
+            on_step: Box::new(|by| Message::Apply(Op::Step { level: Level::Speakers, by })),
         })
         .width(Knob::<Message>::size(true))
         .height(Knob::<Message>::size(true));
@@ -293,7 +294,7 @@ impl App {
             label,
             unit,
             on_change: Box::new(|db| Message::Apply(Op::PhonesLevel { db })),
-            on_step: Box::new(|by| Message::Apply(Op::PhonesStep { by })),
+            on_step: Box::new(|by| Message::Apply(Op::Step { level: Level::Phones, by })),
         })
         .width(Knob::<Message>::size(false))
         .height(Knob::<Message>::size(false));

@@ -2,10 +2,12 @@
 //! logic of the mockup (the claude.ai artifact named in `docs/spec.md` §8)
 //! without iced, so it is tested here rather than in pixels.
 
+use crate::desk::explain::{self, Heard};
+pub use crate::desk::explain::{listen_outputs, mix_letter, source_words, talk_note};
 use crate::desk::fmt;
 use crate::desk::is_off;
 use crate::desk::{Desk, Listen, OFF_DB, Optical, Origin, OutSource, Side};
-use crate::profile::{BusKind, InputKind, MonitorRole, OutKind, Profile};
+use crate::profile::{BusKind, InputKind, OutKind, Profile};
 
 pub use super::theme::Led;
 
@@ -48,13 +50,6 @@ pub fn meter_pos(db: f32) -> f32 {
     ((db + 66.0) / 66.0).clamp(0.0, 1.0)
 }
 
-pub fn mix_letter(p: &Profile, k: usize) -> char {
-    match p.file.buses[k].kind {
-        BusKind::Main => 'M',
-        _ => p.file.buses[k].key.chars().next().unwrap_or('?').to_ascii_uppercase(),
-    }
-}
-
 /// The mixes the window shows: Main and the cue mixes.
 pub fn mixes(p: &Profile) -> usize {
     p.file.buses.len()
@@ -71,25 +66,6 @@ pub enum OutIcon {
     Computer,
 }
 
-/// The cue mix that plays in place of Main mix on this output, if one is
-/// soloed (spec §8.2).
-fn soloed<'a>(p: &Profile, d: &'a Desk, output: &str) -> Option<&'a str> {
-    let o = d.output(output)?;
-    let solo = d.monitor.solo.as_deref()?;
-    match &o.source {
-        OutSource::Mix(m) if p.bus(m).is_some_and(|b| b.kind == BusKind::Main) => Some(solo),
-        _ => None,
-    }
-}
-
-/// Visible outputs in the window's order: headphones, speakers, second
-/// speakers.
-fn outputs<'a>(p: &'a Profile, d: &'a Desk) -> Vec<(&'a crate::desk::OutputState, &'a crate::profile::Output)> {
-    let mut v: Vec<_> = d.outputs.iter().filter(|o| o.visible).filter_map(|o| Some((o, p.output(&o.key)?))).collect();
-    v.sort_by_key(|(_, def)| (def.kind != OutKind::Phones, def.monitor_role == MonitorRole::Alt));
-    v
-}
-
 fn icon_of(key: &str, kind: OutKind) -> OutIcon {
     match (key, kind) {
         (_, OutKind::Phones) => OutIcon::Phones,
@@ -101,9 +77,9 @@ fn icon_of(key: &str, kind: OutKind) -> OutIcon {
 /// The outputs that play mix `k`, with To the computer last.
 pub fn players(p: &Profile, d: &Desk, k: usize) -> Vec<(OutIcon, String)> {
     let key = &d.mixes[k].key;
-    let mut v: Vec<_> = outputs(p, d)
+    let mut v: Vec<_> = explain::outputs(p, d)
         .into_iter()
-        .filter(|(o, _)| o.source.mixes().contains(&key.as_str()) || soloed(p, d, &o.key) == Some(key))
+        .filter(|(o, _)| o.source.mixes().contains(&key.as_str()) || explain::soloed(p, d, &o.key) == Some(key))
         .map(|(o, def)| (icon_of(&o.key, def.kind), def.label.clone()))
         .collect();
     if d.loopback.as_ref() == Some(key) {
@@ -168,25 +144,6 @@ pub struct OutputRow {
     pub hears_editing: bool,
 }
 
-fn side_words(p: &Profile, d: &Desk, s: &Side) -> String {
-    match s {
-        Side::Main => {
-            d.mixes.iter().zip(&p.file.buses).find(|(_, b)| b.kind == BusKind::Main).map(|(m, _)| m.name.clone()).unwrap_or_default()
-        }
-        Side::Mono(m) => d.mix_name(m),
-        Side::Channel(k) => p.input(k).map(|i| i.label.clone()).unwrap_or_else(|| k.clone()),
-    }
-}
-
-/// An output's source in words: "Mix A", "Computer 3–4", "Mix A / Computer 3".
-pub fn source_words(p: &Profile, d: &Desk, src: &OutSource) -> String {
-    match src {
-        OutSource::Mix(m) => d.mix_name(m),
-        OutSource::Direct(pk) => p.file.pairs.iter().find(|x| &x.key == pk).map(|x| x.label.clone()).unwrap_or_else(|| pk.clone()),
-        OutSource::Sides(l, r) => format!("{} / {}", side_words(p, d, l), side_words(p, d, r)),
-    }
-}
-
 fn bus_tap(d: &Desk, mix: &str) -> Vec<Tap> {
     d.mix_idx(mix).map(Tap::Bus).into_iter().collect()
 }
@@ -221,94 +178,35 @@ fn source_taps(p: &Profile, d: &Desk, src: &OutSource) -> Vec<Tap> {
     }
 }
 
-/// The outputs Main mix check acts on now: those that play Main mix and
-/// are not switched away by Second speakers (spec §8.3).
-pub fn listen_outputs(p: &Profile, d: &Desk) -> Vec<String> {
-    let m = &d.monitor;
-    outputs(p, d)
-        .into_iter()
-        .filter(|(o, _)| !((o.key == "alt" && !m.alt) || (o.key == "speakers" && m.alt)))
-        .filter(|(o, _)| {
-            let plays = match soloed(p, d, &o.key) {
-                Some(s) => OutSource::Mix(s.to_string()),
-                None => o.source.clone(),
-            };
-            matches!(&plays, OutSource::Mix(k) if p.bus(k).is_some_and(|b| b.kind == BusKind::Main))
-        })
-        .map(|(_, def)| def.label.clone())
-        .collect()
-}
-
 pub fn output_rows(p: &Profile, d: &Desk, editing: usize) -> Vec<OutputRow> {
-    let m = &d.monitor;
     let mut rows = Vec::new();
-    for (o, def) in outputs(p, d) {
-        let phones = def.kind == OutKind::Phones;
-        let bypass = Desk::bypasses_knob(p, &o.key, &o.source);
-        let solo = soloed(p, d, &o.key);
-        // A soloed cue plays where Main mix played (spec §8.2).
-        let plays = match solo {
-            Some(s) => OutSource::Mix(s.to_string()),
-            None => o.source.clone(),
-        };
+    for line in explain::output_lines(p, d) {
+        let Some(o) = d.output(&line.key) else { continue };
+        let def = p.output(&o.key).expect("an output of the desk is in the profile");
         let mix = match &o.source {
             OutSource::Mix(k) => d.mix_idx(k),
             _ => None,
         };
-        let heard_mix = match &plays {
+        let heard_mix = match &line.plays {
             OutSource::Mix(k) => d.mix_idx(k),
             _ => None,
         };
-        // Mute speakers, Quieter and Second speakers act on the monitor
-        // feed only (protocol §8): an output past the knob ignores them.
-        let unselected = !bypass && ((o.key == "alt" && !m.alt) || (o.key == "speakers" && m.alt));
-        let vol = if phones { m.phones } else { m.level };
-        let vol_known = if phones { m.phones_origin } else { m.level_origin };
-        let why = if unselected {
-            None
-        } else if (!phones && !bypass && m.cut) || (phones && m.phones_mute) {
-            Some("muted".to_string())
-        } else if !bypass && is_off(vol) && vol_known != Origin::Unknown && vol_known != Origin::Knob {
-            Some("volume −∞".to_string())
-        } else if let Some(k) = heard_mix.filter(|k| d.mix_empty(p, *k)) {
-            Some(format!("{} is empty", d.mixes[k].name))
-        } else {
-            heard_mix.filter(|k| master_off(p, d, *k)).map(|k| format!("{} master −∞", d.mixes[k].name))
+        let led = match line.heard {
+            Heard::Plays => Led::On,
+            Heard::Muted => Led::Bad,
+            Heard::Silent => Led::Warn,
+            Heard::Off => Led::Off,
         };
-        let mut words = source_words(p, d, &plays);
-        if solo.is_some() {
-            words.push_str(" (solo)");
-        }
-        let (sub, led) = if unselected {
-            ("off".to_string(), Led::Off)
-        } else if let Some(w) = &why {
-            (w.clone(), if w == "muted" { Led::Bad } else { Led::Warn })
-        } else {
-            let mut marks = vec![words];
-            if bypass {
-                marks.push("knob bypassed".into());
-            } else if !phones && m.dim_applied() {
-                marks.push("quieter".into());
-            }
-            // Main mix check acts on every output that plays Main mix
-            // (spec §8.3), the soloed cue in its place included.
-            let main = matches!(&o.source, OutSource::Mix(k) if p.bus(k).is_some_and(|b| b.kind == BusKind::Main));
-            if main && let Some(mark) = m.listen.mark() {
-                marks.push(mark.into());
-            }
-            (marks.join(" · "), Led::On)
-        };
-        let silent = unselected || why.is_some();
         rows.push(OutputRow {
             key: o.key.clone(),
-            name: def.label.clone(),
+            name: line.name,
             icon: icon_of(&o.key, def.kind),
             mix,
             custom: mix.is_none(),
-            why: why.as_deref().is_some_and(|w| w != "muted"),
-            sub,
+            why: line.heard == Heard::Silent,
+            sub: line.words,
             led,
-            taps: if silent { vec![] } else { source_taps(p, d, &plays) },
+            taps: if line.heard == Heard::Plays { source_taps(p, d, &line.plays) } else { vec![] },
             hears_editing: o.source.mixes().contains(&d.mixes[editing].key.as_str()) || heard_mix == Some(editing),
         });
     }
@@ -320,7 +218,7 @@ pub fn output_rows(p: &Profile, d: &Desk, editing: usize) -> Vec<OutputRow> {
         mix: lb,
         custom: lb.is_none(),
         // The mics always; with them a mix or a Computer pair (spec §8.2).
-        sub: d.loopback.as_ref().map(|k| format!("Mics + {}", d.source_name(k))).unwrap_or_else(|| "Mics only".into()),
+        sub: explain::record_words(d),
         led: Led::On,
         why: false,
         taps: match (lb, &d.loopback) {
@@ -331,10 +229,6 @@ pub fn output_rows(p: &Profile, d: &Desk, editing: usize) -> Vec<OutputRow> {
         hears_editing: lb == Some(editing),
     });
     rows
-}
-
-fn master_off(p: &Profile, d: &Desk, k: usize) -> bool {
-    p.file.buses[k].master.as_ref().is_some_and(|m| m.audible) && is_off(d.mixes[k].master)
 }
 
 /// The status line: where the edited mix is heard.
@@ -523,32 +417,6 @@ pub fn master(p: &Profile, d: &Desk, k: usize) -> Master {
 
 // ---- talkback ---------------------------------------------------------------
 
-/// The line under Talk (spec §8.3) and whether it explains a silence.
-pub fn talk_note(p: &Profile, d: &Desk, dropped: Option<&str>, rate: Option<u32>) -> (String, bool) {
-    let m = &d.monitor;
-    if m.talkback_source.is_none()
-        && let Some(k) = dropped
-    {
-        let name = p.input(k).map(|i| i.label.clone()).unwrap_or_else(|| k.to_string());
-        let why = if d.optical == Optical::Spdif && p.input(k).is_some_and(|i| i.kind == InputKind::Digital) {
-            "in S/PDIF".to_string()
-        } else {
-            rate.map(|r| format!("at {}", fmt::khz(r))).unwrap_or_else(|| "now".into())
-        };
-        return (format!("No {name} {why}: source set to none"), true);
-    }
-    let Some(src) = m.talkback_source.as_deref() else { return ("No source: nothing to talk into".into(), true) };
-    let lead = d.leader(p, src);
-    let Some(i) = d.input_idx(lead) else { return ("No source: nothing to talk into".into(), true) };
-    let st = &d.inputs[i];
-    let to: Vec<String> = (0..mixes(p)).filter(|&k| !st.mute && st.sends[k].sounds()).map(|k| mix_letter(p, k).to_string()).collect();
-    if to.is_empty() {
-        return ("In no mix: nobody hears it".into(), true);
-    }
-    let silent = if m.talkback { "" } else { " · silent until you talk" };
-    (format!("Heard in {}{silent}", to.join(", ")), false)
-}
-
 /// Talkback sources: every input channel of the mixer, by group.
 pub fn talk_sources(p: &Profile, d: &Desk, rate: Option<u32>) -> Vec<(GroupKind, String, String)> {
     p.file
@@ -710,38 +578,9 @@ pub fn clock_line(c: &crate::ipc::ClockStatus) -> String {
     if c.message.is_some() { fmt::khz(c.rate) } else { format!("{} · {} clock", fmt::khz(c.rate), c.in_use.label()) }
 }
 
-/// What PipeWire shows that the mixer makes go wrong (spec §7): sound into
-/// a pair no mix carries, or a program recording a mix with the mics in it.
+/// What PipeWire shows that the mixer makes go wrong (spec §7).
 pub fn pipewire_hint(p: &Profile, d: &Desk, pw: &crate::ipc::PipeWireStatus) -> Option<String> {
-    let apps = |key: &str| pw.nodes.iter().find(|n| n.key == key).map(|n| n.apps.join(", ")).filter(|a| !a.is_empty());
-    // A linked pair sounds by its left input's sends. A solo on Main does
-    // not take a pair out of the mix.
-    let open = |i: usize, m: usize| {
-        let st = &d.inputs[d.input_idx(d.leader(p, &d.inputs[i].key)).unwrap_or(i)];
-        !st.mute && st.sends[m].sounds() && !is_off(d.mixes[m].master)
-    };
-    let heard = |i: usize, m: usize| d.audible(p, &d.inputs[i].key, m) && !is_off(d.mixes[m].master);
-    for pair in &p.file.pairs {
-        let Some(who) = apps(&pair.key) else { continue };
-        let ins: Vec<usize> = pair.inputs.iter().filter_map(|k| d.input_idx(k)).collect();
-        let mixed = ins.iter().any(|&i| (0..d.mixes.len()).any(|m| open(i, m)));
-        let direct = d.outputs.iter().any(|o| o.source == OutSource::Direct(pair.key.clone()));
-        if !mixed && !direct {
-            let name = d.pair(&pair.key).map_or(pair.label.as_str(), |x| x.name.as_str());
-            return Some(format!("{who} plays into {name}, which is in no mix"));
-        }
-    }
-    let who = apps("mix_recording")?;
-    let m = d.mix_idx(d.loopback.as_ref()?)?;
-    let mics = p.file.inputs.iter().filter(|i| i.kind == InputKind::Analogue).filter_map(|i| d.input_idx(&i.key)).any(|i| heard(i, m));
-    let solo = d.is_main(p, m) && d.inputs.iter().any(|x| x.solo);
-    let what = match (solo, mics) {
-        (true, true) => "Solo and the mics",
-        (true, false) => "Solo",
-        (false, true) => "the mics",
-        (false, false) => return None,
-    };
-    Some(format!("{who} records Mix recording: {what} in {} reach them too", d.mixes[m].name))
+    explain::apps_hint(p, d, |key| pw.nodes.iter().find(|n| n.key == key).map(|n| n.apps.join(", ")).filter(|a| !a.is_empty()))
 }
 
 /// The speakers' value on the big knob: the level heard after Quieter and
@@ -825,7 +664,7 @@ fn contents(p: &Profile, d: &Desk, k: usize) -> String {
 
 /// The outputs of a first-run desk and what each will play (spec §8.8).
 pub fn routes(p: &Profile, d: &Desk) -> Vec<Route> {
-    let mut v: Vec<Route> = outputs(p, d)
+    let mut v: Vec<Route> = explain::outputs(p, d)
         .into_iter()
         .map(|(o, def)| {
             let mix = match &o.source {
