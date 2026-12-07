@@ -3,8 +3,8 @@
 
 use std::collections::BTreeMap;
 
-use super::{Desk, OFF_DB, OutSource, SEND_MAX_DB, Side};
-use crate::profile::{BusKind, InputKind, OutKind, Profile};
+use super::{Desk, OFF_DB, SEND_MAX_DB};
+use crate::profile::Profile;
 use crate::protocol::{Request, db_bytes};
 
 /// Write phases, in the order a full write sends them (spec §6.2).
@@ -67,6 +67,8 @@ pub struct Image {
     mono: Option<(Key, Key)>,
     /// Talk and Quieter: Quieter is written again after Talk.
     talk: Option<(Key, Key)>,
+    /// Mute speakers, which a full write goes on under.
+    cut: Option<Key>,
 }
 
 impl Image {
@@ -74,8 +76,19 @@ impl Image {
         self.regs.insert(Key { unit, cs, cn }, (phase, data));
     }
 
-    /// Requests for every register, in write order.
-    pub fn full(&self, cut_saved: Option<(u8, bool)>) -> Vec<Request> {
+    /// Requests for every register, in write order, under Mute speakers:
+    /// it goes on first of all and back to the desk's value last.
+    pub fn full(&self) -> Vec<Request> {
+        self.every(true)
+    }
+
+    /// The same without the Mute speakers around it.
+    #[cfg(test)]
+    pub(crate) fn full_unmuted(&self) -> Vec<Request> {
+        self.every(false)
+    }
+
+    fn every(&self, muted: bool) -> Vec<Request> {
         let mut v: Vec<(Phase, Request)> = Vec::new();
         for (k, (ph, d)) in &self.regs {
             if matches!(ph, Phase::Masters | Phase::MatrixFaded) {
@@ -85,11 +98,14 @@ impl Image {
                 v.push((*ph, Request::set(k.unit, k.cs, k.cn, d.clone())));
             }
         }
-        if let Some((unit, cut)) = cut_saved {
-            v.retain(|(_, r)| !(r.unit == unit && r.cs == CUT_CS));
+        if muted
+            && let Some(k) = self.cut
+            && let Some((_, cut)) = self.regs.get(&k)
+        {
+            v.retain(|(_, r)| (r.unit, r.cs) != (k.unit, k.cs));
             // First of all: the worker knows the lead-in by its place.
-            v.insert(0, (Phase::MuteOn, Request::set(unit, CUT_CS, 0, vec![1])));
-            v.push((Phase::MuteRestore, Request::set(unit, CUT_CS, 0, vec![u8::from(cut)])));
+            v.insert(0, (Phase::MuteOn, Request::set(k.unit, k.cs, k.cn, vec![1])));
+            v.push((Phase::MuteRestore, Request::set(k.unit, k.cs, k.cn, cut.clone())));
         }
         self.then_quieter(&mut v);
         v.sort_by_key(|(ph, _)| *ph);
@@ -142,8 +158,6 @@ impl Image {
     }
 }
 
-const CUT_CS: u8 = 0x04;
-
 /// A level register's value, for comparing louder and quieter.
 fn level(d: &[u8]) -> i16 {
     d.get(..2).map(|b| i16::from_le_bytes([b[0], b[1]])).unwrap_or(i16::MIN)
@@ -186,110 +200,6 @@ pub fn send_cells(desk: &Desk, p: &Profile, input: &str, mix: usize) -> (f32, f3
             (cell(s.level, l), cell(s.level, r))
         }
     }
-}
-
-/// Output routing codes of one output for a source; `None` when the
-/// profile has no code for it.
-pub fn out_codes(p: &Profile, output: &str, source: &OutSource) -> Option<Vec<u8>> {
-    let o = p.output(output)?;
-    let r = &p.file.routing.out;
-    let n = o.channels().len();
-    let pair = |c: [u8; 2]| -> Vec<u8> { (0..n).map(|i| c[i % 2]).collect() };
-    match source {
-        OutSource::Mix(m) => {
-            let bus = p.bus(m)?;
-            match bus.kind {
-                BusKind::Main => {
-                    let c = match (o.kind, o.monitor_role) {
-                        (OutKind::Line, crate::profile::MonitorRole::Alt) => r.alt?,
-                        (OutKind::Line, _) => r.main.line?,
-                        (OutKind::Phones, _) => r.main.phones?,
-                        (OutKind::Digital, _) => r.main.digital?,
-                    };
-                    Some(pair(c))
-                }
-                _ => Some(pair(*r.cue.get(m)?)),
-            }
-        }
-        OutSource::Direct(pk) => {
-            let pdef = p.file.pairs.iter().find(|x| &x.key == pk)?;
-            let l = p.input(&pdef.inputs[0])?;
-            let rr = p.input(&pdef.inputs[1])?;
-            if l.kind != InputKind::Daw {
-                return None;
-            }
-            Some(pair([l.source_code.get()?, rr.source_code.get()?]))
-        }
-        OutSource::Sides(l, rr) => {
-            if n != 2 {
-                return None;
-            }
-            let main = match (o.kind, o.monitor_role) {
-                (OutKind::Line, crate::profile::MonitorRole::Alt) => r.alt?,
-                (OutKind::Line, _) => r.main.line?,
-                (OutKind::Phones, _) => r.main.phones?,
-                (OutKind::Digital, _) => r.main.digital?,
-            };
-            let code = |side: &Side, k: usize| -> Option<u8> {
-                match side {
-                    Side::Main => Some(main[k]),
-                    Side::Mono(m) => r.mono_sum.get(m).copied(),
-                    Side::Channel(c) => p.input(c).filter(|i| i.kind == InputKind::Daw)?.source_code.get(),
-                }
-            };
-            Some(vec![code(l, 0)?, code(rr, 1)?])
-        }
-    }
-}
-
-/// The cue solo value that plays this mix (protocol §9): 1 for the first
-/// cue, 2 for the second.
-pub fn solo_code(p: &Profile, mix: &str) -> Option<u8> {
-    let k = p.file.buses.iter().filter(|b| b.kind == BusKind::Cue).position(|b| b.key == mix)?;
-    u8::try_from(k + 1).ok().filter(|v| *v <= 2)
-}
-
-/// Record routing codes per channel.
-pub fn rec_codes(p: &Profile, desk: &Desk) -> Vec<Option<u8>> {
-    let r = &p.file.routing.rec;
-    let mut codes = vec![None; usize::from(r.channels)];
-    // Channels in front of the loopback carry the hardware inputs in order.
-    let hw: Vec<u8> = p.file.inputs.iter().filter(|i| i.kind != InputKind::Daw).filter_map(|i| i.source_code.get()).collect();
-    let lb = r.loopback_cn.map(|c| [usize::from(c[0]), usize::from(c[1])]);
-    let mut k = 0;
-    for (ch, slot) in codes.iter_mut().enumerate() {
-        if lb.is_some_and(|l| l.contains(&ch)) {
-            continue;
-        }
-        *slot = hw.get(k).copied();
-        k += 1;
-    }
-    if let Some(l) = lb {
-        let pair = match &desk.loopback {
-            // "Mics only": the card has no silent code (0xff plays a
-            // constant −12 dBFS, protocol §8), so the channels keep Main and
-            // the PipeWire node of the pair is muted instead (spec §7).
-            None => r.main,
-            Some(m) => match p.bus(m).map(|b| b.kind) {
-                Some(BusKind::Main) => r.main,
-                Some(_) => r.cue.get(m).copied(),
-                // A Computer pair, straight from playback.
-                None => computer_pair_codes(p, m),
-            },
-        };
-        if let Some(c) = pair {
-            codes[l[0]] = Some(c[0]);
-            codes[l[1]] = Some(c[1]);
-        }
-    }
-    codes
-}
-
-/// The source codes of a Computer pair, left and right.
-pub fn computer_pair_codes(p: &Profile, pair: &str) -> Option<[u8; 2]> {
-    let x = p.file.pairs.iter().find(|x| x.key == pair)?;
-    let code = |k: &String| p.input(k).filter(|i| i.kind == InputKind::Daw).and_then(|i| i.source_code.get());
-    Some([code(x.inputs.first()?)?, code(x.inputs.get(1)?)?])
 }
 
 /// The image of a desk over what the card holds. "Mics only" mutes the
@@ -346,7 +256,7 @@ pub fn build(p: &Profile, desk: &Desk) -> Image {
     if let Some(reg) = p.reg_opt(&f.routing.out_reg) {
         for o in &desk.outputs {
             let Some(def) = p.output(&o.key) else { continue };
-            if let Some(codes) = out_codes(p, &o.key, &o.source) {
+            if let Some(codes) = o.source.codes(p, &o.key) {
                 for (cn, code) in def.channels().iter().zip(codes) {
                     img.put(Phase::Routing, reg.unit, reg.cs, *cn, vec![code]);
                 }
@@ -355,7 +265,7 @@ pub fn build(p: &Profile, desk: &Desk) -> Image {
     }
 
     if let Some(reg) = p.reg_opt(&f.routing.rec_reg) {
-        for (cn, code) in rec_codes(p, desk).into_iter().enumerate() {
+        for (cn, code) in p.rec_codes(desk.loopback.as_deref()).into_iter().enumerate() {
             if let Some(code) = code {
                 img.put(Phase::Record, reg.unit, reg.cs, cn as u8, vec![code]);
             }
@@ -385,6 +295,7 @@ pub fn build(p: &Profile, desk: &Desk) -> Image {
     put_reg(&mut img, &m.mono, bool8(mono), Phase::Monitor);
     put_reg(&mut img, &m.mono_mode, vec![mode], if mono { Phase::MonoMode } else { Phase::Monitor });
     let key = |d: crate::profile::Reg| Key { unit: d.unit, cs: d.cs, cn: d.cn };
+    img.cut = p.reg_opt(&m.cut).map(key);
     if let (Some(a), Some(b)) = (p.reg_opt(&m.mono), p.reg_opt(&m.mono_mode)) {
         img.mono = Some((key(a), key(b)));
     }
@@ -396,7 +307,7 @@ pub fn build(p: &Profile, desk: &Desk) -> Image {
     // open the gate of whatever source was last set.
     put_reg(&mut img, &m.talkback_src, vec![tb_code], Phase::Monitor);
     put_reg(&mut img, &m.talkback, bool8(mon.talkback), Phase::Talkback);
-    let solo = mon.solo.as_deref().and_then(|k| solo_code(p, k)).unwrap_or(0);
+    let solo = mon.solo.as_deref().and_then(|k| p.solo_code(k)).unwrap_or(0);
     put_reg(&mut img, &m.cue_solo, vec![solo], Phase::Monitor);
     if let Some(r) = p.reg_opt(&m.phones_mute) {
         for k in f.outputs.iter().filter_map(|o| o.phones_index) {
@@ -466,5 +377,5 @@ pub fn op_verified(p: &Profile, desk: &Desk, op: &super::ops::Op) -> bool {
         return true;
     }
     let old = build(p, desk);
-    build_over(p, &after, Some(&old)).diff(&old).iter().all(|r| crate::transport::write_verified(p, r))
+    build_over(p, &after, Some(&old)).diff(&old).iter().all(|r| p.write_verified(r))
 }

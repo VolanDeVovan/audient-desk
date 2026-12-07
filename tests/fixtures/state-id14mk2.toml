@@ -1,0 +1,982 @@
+schema = 1
+model = "id14mk2"
+first_run_done = true
+preset = "Everyday"
+port = "0000:0b:00.0-10"
+
+[desk]
+fkeys = ["talkback"]
+optical = "adat"
+clock = "internal"
+
+[[desk.inputs]]
+key = "mic1"
+name = "Mic 1"
+mute = false
+solo = false
+polarity = false
+boost = false
+visible = true
+
+[[desk.inputs.sends]]
+level = 0.0
+pan = -1.0
+on = false
+
+[[desk.inputs.sends]]
+level = -8.0
+pan = -1.0
+on = true
+
+[[desk.inputs.sends]]
+level = 0.0
+pan = -1.0
+on = false
+
+[[desk.inputs]]
+key = "mic2"
+name = "Mic 2"
+mute = false
+solo = false
+polarity = false
+boost = false
+visible = false
+
+[[desk.inputs.sends]]
+level = 0.0
+pan = 1.0
+on = false
+
+[[desk.inputs.sends]]
+level = -8.0
+pan = 1.0
+on = true
+
+[[desk.inputs.sends]]
+level = 0.0
+pan = 1.0
+on = false
+
+[[desk.inputs]]
+key = "digi1"
+name = "Digital 1"
+mute = false
+solo = false
+polarity = false
+boost = false
+visible = true
+
+[[desk.inputs.sends]]
+level = 0.0
+pan = 0.0
+on = false
+
+[[desk.inputs.sends]]
+level = 0.0
+pan = 0.0
+on = false
+
+[[desk.inputs.sends]]
+level = 0.0
+pan = 0.0
+on = false
+
+[[desk.inputs]]
+key = "digi2"
+name = "Digital 2"
+mute = false
+solo = false
+polarity = false
+boost = false
+visible = true
+
+[[desk.inputs.sends]]
+level = 0.0
+pan = 0.0
+on = false
+
+[[desk.inputs.sends]]
+level = 0.0
+pan = 0.0
+on = false
+
+[[desk.inputs.sends]]
+level = 0.0
+pan = 0.0
+on = false
+
+[[desk.inputs]]
+key = "digi3"
+name = "Digital 3"
+mute = false
+solo = false
+polarity = false
+boost = false
+visible = true
+
+[[desk.inputs.sends]]
+level = 0.0
+pan = 0.0
+on = false
+
+[[desk.inputs.sends]]
+level = 0.0
+pan = 0.0
+on = false
+
+[[desk.inputs.sends]]
+level = 0.0
+pan = 0.0
+on = false
+
+[[desk.inputs]]
+key = "digi4"
+name = "Digital 4"
+mute = false
+solo = false
+polarity = false
+boost = false
+visible = true
+
+[[desk.inputs.sends]]
+level = 0.0
+pan = 0.0
+on = false
+
+[[desk.inputs.sends]]
+level = 0.0
+pan = 0.0
+on = false
+
+[[desk.inputs.sends]]
+level = 0.0
+pan = 0.0
+on = false
+
+[[desk.inputs]]
+key = "digi5"
+name = "Digital 5"
+mute = false
+solo = false
+polarity = false
+boost = false
+visible = true
+
+[[desk.inputs.sends]]
+level = 0.0
+pan = 0.0
+on = false
+
+[[desk.inputs.sends]]
+level = 0.0
+pan = 0.0
+on = false
+
+[[desk.inputs.sends]]
+level = 0.0
+pan = 0.0
+on = false
+
+[[desk.inputs]]
+key = "digi6"
+name = "Digital 6"
+mute = false
+solo = false
+polarity = false
+boost = false
+visible = true
+
+[[desk.inputs.sends]]
+level = 0.0
+pan = 0.0
+on = false
+
+[[desk.inputs.sends]]
+level = 0.0
+pan = 0.0
+on = false
+
+[[desk.inputs.sends]]
+level = 0.0
+pan = 0.0
+on = false
+
+[[desk.inputs]]
+key = "digi7"
+name = "Digital 7"
+mute = false
+solo = false
+polarity = false
+boost = false
+visible = true
+
+[[desk.inputs.sends]]
+level = 0.0
+pan = 0.0
+on = false
+
+[[desk.inputs.sends]]
+level = 0.0
+pan = 0.0
+on = false
+
+[[desk.inputs.sends]]
+level = 0.0
+pan = 0.0
+on = false
+
+[[desk.inputs]]
+key = "digi8"
+name = "Digital 8"
+mute = false
+solo = false
+polarity = false
+boost = false
+visible = true
+
+[[desk.inputs.sends]]
+level = 0.0
+pan = 0.0
+on = false
+
+[[desk.inputs.sends]]
+level = 0.0
+pan = 0.0
+on = false
+
+[[desk.inputs.sends]]
+level = 0.0
+pan = 0.0
+on = false
+
+[[desk.inputs]]
+key = "computer1"
+name = "Computer 1"
+mute = false
+solo = false
+polarity = false
+boost = false
+visible = true
+
+[[desk.inputs.sends]]
+level = 0.0
+pan = -0.0
+on = true
+
+[[desk.inputs.sends]]
+level = 0.0
+pan = 0.0
+on = false
+
+[[desk.inputs.sends]]
+level = 0.0
+pan = 0.0
+on = false
+
+[[desk.inputs]]
+key = "computer2"
+name = "Computer 2"
+mute = false
+solo = false
+polarity = false
+boost = false
+visible = true
+
+[[desk.inputs.sends]]
+level = 0.0
+pan = 0.0
+on = true
+
+[[desk.inputs.sends]]
+level = 0.0
+pan = 0.0
+on = false
+
+[[desk.inputs.sends]]
+level = 0.0
+pan = 0.0
+on = false
+
+[[desk.inputs]]
+key = "computer3"
+name = "Computer 3"
+mute = false
+solo = false
+polarity = false
+boost = false
+visible = true
+
+[[desk.inputs.sends]]
+level = 0.3
+pan = 0.0
+on = true
+
+[[desk.inputs.sends]]
+level = -128.0
+pan = 0.0
+on = true
+
+[[desk.inputs.sends]]
+level = 0.0
+pan = 0.0
+on = false
+
+[[desk.inputs]]
+key = "computer4"
+name = "Computer 4"
+mute = false
+solo = false
+polarity = false
+boost = false
+visible = true
+
+[[desk.inputs.sends]]
+level = 0.0
+pan = 0.0
+on = true
+
+[[desk.inputs.sends]]
+level = 0.0
+pan = 0.0
+on = false
+
+[[desk.inputs.sends]]
+level = 0.0
+pan = 0.0
+on = false
+
+[[desk.inputs]]
+key = "computer5"
+name = "Computer 5"
+mute = false
+solo = false
+polarity = false
+boost = false
+visible = true
+
+[[desk.inputs.sends]]
+level = 0.0
+pan = 0.0
+on = true
+
+[[desk.inputs.sends]]
+level = 0.0
+pan = 0.0
+on = false
+
+[[desk.inputs.sends]]
+level = 0.0
+pan = 0.0
+on = false
+
+[[desk.inputs]]
+key = "computer6"
+name = "Computer 6"
+mute = false
+solo = false
+polarity = false
+boost = false
+visible = true
+
+[[desk.inputs.sends]]
+level = 0.0
+pan = 0.0
+on = true
+
+[[desk.inputs.sends]]
+level = 0.0
+pan = 0.0
+on = false
+
+[[desk.inputs.sends]]
+level = 0.0
+pan = 0.0
+on = false
+
+[[desk.pairs]]
+key = "mics"
+name = "Mics"
+stereo = false
+sum_to_mono = false
+
+[[desk.pairs]]
+key = "digi12"
+name = "Digital 1–2"
+stereo = true
+sum_to_mono = false
+
+[[desk.pairs]]
+key = "digi34"
+name = "Digital 3–4"
+stereo = true
+sum_to_mono = false
+
+[[desk.pairs]]
+key = "digi56"
+name = "Digital 5–6"
+stereo = true
+sum_to_mono = false
+
+[[desk.pairs]]
+key = "digi78"
+name = "Digital 7–8"
+stereo = true
+sum_to_mono = false
+
+[[desk.pairs]]
+key = "computer12"
+name = "Computer 1–2"
+stereo = true
+sum_to_mono = false
+
+[[desk.pairs]]
+key = "computer34"
+name = "Computer 3–4"
+stereo = true
+sum_to_mono = false
+
+[[desk.pairs]]
+key = "computer56"
+name = "Computer 5–6"
+stereo = true
+sum_to_mono = false
+
+[[desk.mixes]]
+key = "main"
+name = "Main mix"
+master = 0.0
+
+[[desk.mixes]]
+key = "a"
+name = "Mix A"
+master = 0.0
+
+[[desk.mixes]]
+key = "b"
+name = "Mix B"
+master = 0.0
+
+[[desk.outputs]]
+key = "speakers"
+visible = false
+
+[desk.outputs.source]
+mix = "main"
+
+[[desk.outputs]]
+key = "alt"
+visible = false
+
+[desk.outputs.source]
+mix = "main"
+
+[[desk.outputs]]
+key = "phones"
+visible = true
+
+[desk.outputs.source]
+mix = "main"
+
+[desk.monitor]
+level = -78.0
+level_origin = "hardware"
+phones = -1.5
+phones_origin = "knob"
+phones_mute = false
+dim = false
+dim_depth = -15.0
+cut = false
+alt = false
+alt_trim = 0.0
+listen = "stereo"
+talkback = false
+knob_last = "phones"
+
+[first_run_desk]
+loopback = "main"
+fkeys = ["scroll"]
+optical = "adat"
+clock = "internal"
+
+[[first_run_desk.inputs]]
+key = "mic1"
+name = "Mic 1"
+mute = false
+solo = false
+polarity = false
+boost = false
+visible = true
+
+[[first_run_desk.inputs.sends]]
+level = 0.0
+pan = 0.0
+on = false
+
+[[first_run_desk.inputs.sends]]
+level = 0.0
+pan = 0.0
+on = true
+
+[[first_run_desk.inputs.sends]]
+level = 0.0
+pan = 0.0
+on = false
+
+[[first_run_desk.inputs]]
+key = "mic2"
+name = "Mic 2"
+mute = false
+solo = false
+polarity = false
+boost = false
+visible = false
+
+[[first_run_desk.inputs.sends]]
+level = 0.0
+pan = 0.0
+on = false
+
+[[first_run_desk.inputs.sends]]
+level = 0.0
+pan = 0.0
+on = false
+
+[[first_run_desk.inputs.sends]]
+level = 0.0
+pan = 0.0
+on = false
+
+[[first_run_desk.inputs]]
+key = "digi1"
+name = "Digital 1"
+mute = false
+solo = false
+polarity = false
+boost = false
+visible = true
+
+[[first_run_desk.inputs.sends]]
+level = 0.0
+pan = 0.0
+on = false
+
+[[first_run_desk.inputs.sends]]
+level = 0.0
+pan = 0.0
+on = false
+
+[[first_run_desk.inputs.sends]]
+level = 0.0
+pan = 0.0
+on = false
+
+[[first_run_desk.inputs]]
+key = "digi2"
+name = "Digital 2"
+mute = false
+solo = false
+polarity = false
+boost = false
+visible = true
+
+[[first_run_desk.inputs.sends]]
+level = 0.0
+pan = 0.0
+on = false
+
+[[first_run_desk.inputs.sends]]
+level = 0.0
+pan = 0.0
+on = false
+
+[[first_run_desk.inputs.sends]]
+level = 0.0
+pan = 0.0
+on = false
+
+[[first_run_desk.inputs]]
+key = "digi3"
+name = "Digital 3"
+mute = false
+solo = false
+polarity = false
+boost = false
+visible = true
+
+[[first_run_desk.inputs.sends]]
+level = 0.0
+pan = 0.0
+on = false
+
+[[first_run_desk.inputs.sends]]
+level = 0.0
+pan = 0.0
+on = false
+
+[[first_run_desk.inputs.sends]]
+level = 0.0
+pan = 0.0
+on = false
+
+[[first_run_desk.inputs]]
+key = "digi4"
+name = "Digital 4"
+mute = false
+solo = false
+polarity = false
+boost = false
+visible = true
+
+[[first_run_desk.inputs.sends]]
+level = 0.0
+pan = 0.0
+on = false
+
+[[first_run_desk.inputs.sends]]
+level = 0.0
+pan = 0.0
+on = false
+
+[[first_run_desk.inputs.sends]]
+level = 0.0
+pan = 0.0
+on = false
+
+[[first_run_desk.inputs]]
+key = "digi5"
+name = "Digital 5"
+mute = false
+solo = false
+polarity = false
+boost = false
+visible = true
+
+[[first_run_desk.inputs.sends]]
+level = 0.0
+pan = 0.0
+on = false
+
+[[first_run_desk.inputs.sends]]
+level = 0.0
+pan = 0.0
+on = false
+
+[[first_run_desk.inputs.sends]]
+level = 0.0
+pan = 0.0
+on = false
+
+[[first_run_desk.inputs]]
+key = "digi6"
+name = "Digital 6"
+mute = false
+solo = false
+polarity = false
+boost = false
+visible = true
+
+[[first_run_desk.inputs.sends]]
+level = 0.0
+pan = 0.0
+on = false
+
+[[first_run_desk.inputs.sends]]
+level = 0.0
+pan = 0.0
+on = false
+
+[[first_run_desk.inputs.sends]]
+level = 0.0
+pan = 0.0
+on = false
+
+[[first_run_desk.inputs]]
+key = "digi7"
+name = "Digital 7"
+mute = false
+solo = false
+polarity = false
+boost = false
+visible = true
+
+[[first_run_desk.inputs.sends]]
+level = 0.0
+pan = 0.0
+on = false
+
+[[first_run_desk.inputs.sends]]
+level = 0.0
+pan = 0.0
+on = false
+
+[[first_run_desk.inputs.sends]]
+level = 0.0
+pan = 0.0
+on = false
+
+[[first_run_desk.inputs]]
+key = "digi8"
+name = "Digital 8"
+mute = false
+solo = false
+polarity = false
+boost = false
+visible = true
+
+[[first_run_desk.inputs.sends]]
+level = 0.0
+pan = 0.0
+on = false
+
+[[first_run_desk.inputs.sends]]
+level = 0.0
+pan = 0.0
+on = false
+
+[[first_run_desk.inputs.sends]]
+level = 0.0
+pan = 0.0
+on = false
+
+[[first_run_desk.inputs]]
+key = "computer1"
+name = "Computer 1"
+mute = false
+solo = false
+polarity = false
+boost = false
+visible = true
+
+[[first_run_desk.inputs.sends]]
+level = 0.0
+pan = 0.0
+on = true
+
+[[first_run_desk.inputs.sends]]
+level = 0.0
+pan = 0.0
+on = true
+
+[[first_run_desk.inputs.sends]]
+level = 0.0
+pan = 0.0
+on = false
+
+[[first_run_desk.inputs]]
+key = "computer2"
+name = "Computer 2"
+mute = false
+solo = false
+polarity = false
+boost = false
+visible = true
+
+[[first_run_desk.inputs.sends]]
+level = 0.0
+pan = 0.0
+on = true
+
+[[first_run_desk.inputs.sends]]
+level = 0.0
+pan = 0.0
+on = true
+
+[[first_run_desk.inputs.sends]]
+level = 0.0
+pan = 0.0
+on = false
+
+[[first_run_desk.inputs]]
+key = "computer3"
+name = "Computer 3"
+mute = false
+solo = false
+polarity = false
+boost = false
+visible = true
+
+[[first_run_desk.inputs.sends]]
+level = 0.0
+pan = 0.0
+on = false
+
+[[first_run_desk.inputs.sends]]
+level = 0.0
+pan = 0.0
+on = false
+
+[[first_run_desk.inputs.sends]]
+level = 0.0
+pan = 0.0
+on = false
+
+[[first_run_desk.inputs]]
+key = "computer4"
+name = "Computer 4"
+mute = false
+solo = false
+polarity = false
+boost = false
+visible = true
+
+[[first_run_desk.inputs.sends]]
+level = 0.0
+pan = 0.0
+on = false
+
+[[first_run_desk.inputs.sends]]
+level = 0.0
+pan = 0.0
+on = false
+
+[[first_run_desk.inputs.sends]]
+level = 0.0
+pan = 0.0
+on = false
+
+[[first_run_desk.inputs]]
+key = "computer5"
+name = "Computer 5"
+mute = false
+solo = false
+polarity = false
+boost = false
+visible = true
+
+[[first_run_desk.inputs.sends]]
+level = 0.0
+pan = 0.0
+on = false
+
+[[first_run_desk.inputs.sends]]
+level = 0.0
+pan = 0.0
+on = false
+
+[[first_run_desk.inputs.sends]]
+level = 0.0
+pan = 0.0
+on = false
+
+[[first_run_desk.inputs]]
+key = "computer6"
+name = "Computer 6"
+mute = false
+solo = false
+polarity = false
+boost = false
+visible = true
+
+[[first_run_desk.inputs.sends]]
+level = 0.0
+pan = 0.0
+on = false
+
+[[first_run_desk.inputs.sends]]
+level = 0.0
+pan = 0.0
+on = false
+
+[[first_run_desk.inputs.sends]]
+level = 0.0
+pan = 0.0
+on = false
+
+[[first_run_desk.pairs]]
+key = "mics"
+name = "Mics"
+stereo = false
+sum_to_mono = false
+
+[[first_run_desk.pairs]]
+key = "digi12"
+name = "Digital 1–2"
+stereo = true
+sum_to_mono = false
+
+[[first_run_desk.pairs]]
+key = "digi34"
+name = "Digital 3–4"
+stereo = true
+sum_to_mono = false
+
+[[first_run_desk.pairs]]
+key = "digi56"
+name = "Digital 5–6"
+stereo = true
+sum_to_mono = false
+
+[[first_run_desk.pairs]]
+key = "digi78"
+name = "Digital 7–8"
+stereo = true
+sum_to_mono = false
+
+[[first_run_desk.pairs]]
+key = "computer12"
+name = "Computer 1–2"
+stereo = true
+sum_to_mono = false
+
+[[first_run_desk.pairs]]
+key = "computer34"
+name = "Computer 3–4"
+stereo = true
+sum_to_mono = false
+
+[[first_run_desk.pairs]]
+key = "computer56"
+name = "Computer 5–6"
+stereo = true
+sum_to_mono = false
+
+[[first_run_desk.mixes]]
+key = "main"
+name = "Main mix"
+master = 0.0
+
+[[first_run_desk.mixes]]
+key = "a"
+name = "Mix A"
+master = 0.0
+
+[[first_run_desk.mixes]]
+key = "b"
+name = "Mix B"
+master = 0.0
+
+[[first_run_desk.outputs]]
+key = "speakers"
+visible = false
+
+[first_run_desk.outputs.source]
+mix = "main"
+
+[[first_run_desk.outputs]]
+key = "alt"
+visible = false
+
+[first_run_desk.outputs.source]
+mix = "main"
+
+[[first_run_desk.outputs]]
+key = "phones"
+visible = true
+
+[first_run_desk.outputs.source]
+mix = "a"
+
+[first_run_desk.monitor]
+level = -88.0
+level_origin = "hardware"
+phones = -128.0
+phones_origin = "knob"
+phones_mute = false
+dim = false
+dim_depth = -15.0
+cut = false
+alt = false
+alt_trim = 0.0
+listen = "stereo"
+talkback = false
+knob_last = "phones"

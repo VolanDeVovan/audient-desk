@@ -1,10 +1,23 @@
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
+use std::sync::mpsc::{Receiver, channel};
+use std::time::{Duration, Instant};
+
 use super::bus::SimBus;
-use super::*;
+use super::hub::{Hub, SCAN};
+use super::requests::Answer;
+use super::session::{POWER_CHECK, Start, Wait};
+use super::{Config, Handle, spawn};
 use crate::desk::OutSource;
 use crate::desk::firstrun::{self, Connected, HearSelf};
 use crate::desk::ops::Op;
-use crate::ipc::{Client, ClientError};
+use crate::desk::{Origin, ops};
+use crate::device::{Cmd, Control, Flag, Reading, Report};
+use crate::ipc::{self, CardState, DaemonError, DeviceStatus, Event, Hello, Problem, Reply, Req, Status, Welcome};
+use crate::ipc::{Client, ClientError, Encoding};
+use crate::profile;
 use crate::sim::SimCard;
+use crate::store::Store;
 
 struct Rig {
     dir: PathBuf,
@@ -76,21 +89,25 @@ fn status(c: &mut Client) -> Status {
     }
 }
 
+fn dev(c: &mut Client) -> DeviceStatus {
+    *status(c).device.expect("a card in use")
+}
+
 fn first_run(c: &mut Client) {
     let p = profile::by_model("id14mk2").unwrap();
     let conn = Connected { speakers: true, second_speakers: false, headphones: true, mics: vec![("mic1".into(), "Voice".into())] };
     let desk = firstrun::desk(&p, &conn, HearSelf::OwnMix);
-    first_run_desk(c, None, desk);
+    first_run_desk(c, desk);
 }
 
 /// A first run as the window sends it, again while the daemon still reads
 /// the panel registers of a card that has just appeared.
-fn first_run_desk(c: &mut Client, device: Option<String>, desk: crate::desk::Desk) {
+fn first_run_desk(c: &mut Client, desk: crate::desk::Desk) {
     let start = Instant::now();
     loop {
-        match c.request(Req::FirstRun { device: device.clone(), desk: desk.clone() }) {
+        match c.request(Req::FirstRun { desk: desk.clone() }) {
             Ok(_) => return,
-            Err(e) if start.elapsed() < Duration::from_secs(3) && e.to_string().contains("still being read") => {
+            Err(e) if start.elapsed() < Duration::from_secs(3) && matches!(e, ClientError::Daemon(DaemonError::NotReady { .. })) => {
                 std::thread::sleep(Duration::from_millis(20));
             }
             Err(e) => panic!("first run: {e}"),
@@ -115,10 +132,10 @@ fn db(g: f32) -> f32 {
 fn nothing_is_written_before_the_first_run() {
     let rig = Rig::new("first", SimCard::new());
     let mut c = rig.client(Encoding::Binary);
-    wait(|| status(&mut c).devices.len() == 1);
+    wait(|| status(&mut c).device.is_some());
     let s = status(&mut c);
-    assert!(!s.devices[0].first_run_done);
-    let e = c.request(Req::Apply { device: None, op: Op::Mute { input: "mic1".into(), on: true } });
+    assert!(!s.device.as_ref().unwrap().first_run_done);
+    let e = c.request(Req::Apply { op: Op::Mute { input: "mic1".into(), on: true } });
     assert!(matches!(e, Err(ClientError::Daemon(DaemonError::FirstRunPending))));
     // A reading that differs from the model (a knob turn) must not start
     // the power check and its rewrite either.
@@ -130,14 +147,14 @@ fn nothing_is_written_before_the_first_run() {
     // Own mix: Mix A on the headphones carries mic 1 and Computer 1–2.
     wait(|| phones_on_a(&rig.card) && mic1_in_a(&rig.card));
     assert!(rig.card.gain(0, 0) == 0.0, "the mic stays out of the speakers");
-    assert!(status(&mut c).devices[0].first_run_done);
+    assert!(dev(&mut c).first_run_done);
 }
 
 #[test]
 fn stopping_waits_for_the_write_that_is_under_way() {
     let mut rig = Rig::new("stop-mid-write", SimCard::new());
     let mut c = rig.client(Encoding::Binary);
-    wait(|| status(&mut c).devices.len() == 1);
+    wait(|| status(&mut c).device.is_some());
     first_run(&mut c);
     // The full write starts with Mute speakers on and every master down:
     // cut there, the next start would keep the mute.
@@ -150,20 +167,20 @@ fn stopping_waits_for_the_write_that_is_under_way() {
 fn a_change_reaches_the_card_and_undo_takes_it_back() {
     let rig = Rig::new("apply", SimCard::new());
     let mut c = rig.client(Encoding::Json);
-    wait(|| status(&mut c).devices.len() == 1);
+    wait(|| status(&mut c).device.is_some());
     first_run(&mut c);
-    c.request(Req::Apply { device: None, op: Op::MonitorLevel { db: -20.0 } }).unwrap();
+    c.request(Req::Apply { op: Op::MonitorLevel { db: -20.0 } }).unwrap();
     wait(|| (db(rig.card.gain(0, 10)) + 20.0).abs() < 0.1);
-    c.request(Req::Apply { device: None, op: Op::SendLevel { input: "computer1".into(), mix: "main".into(), db: -10.0 } }).unwrap();
+    c.request(Req::Apply { op: Op::SendLevel { input: "computer1".into(), mix: "main".into(), db: -10.0 } }).unwrap();
     wait(|| (db(rig.card.gain(0, 10)) + 30.0).abs() < 0.1);
     let s = status(&mut c);
-    assert!(s.devices[0].undo.as_deref().unwrap().contains("computer1"));
-    c.request(Req::Undo { device: None }).unwrap();
+    assert!(s.device.as_ref().unwrap().undo.as_deref().unwrap().contains("computer1"));
+    c.request(Req::Undo).unwrap();
     wait(|| (db(rig.card.gain(0, 10)) + 20.0).abs() < 0.1);
     // The volume was not an undo record and stays.
-    assert_eq!(status(&mut c).devices[0].desk.monitor.level, -20.0);
-    assert!(matches!(c.request(Req::Undo { device: None }), Err(ClientError::Daemon(DaemonError::Nothing(_)))));
-    c.request(Req::Redo { device: None }).unwrap();
+    assert_eq!(dev(&mut c).desk.monitor.level, -20.0);
+    assert!(matches!(c.request(Req::Undo), Err(ClientError::Daemon(DaemonError::Nothing(_)))));
+    c.request(Req::Redo).unwrap();
     wait(|| (db(rig.card.gain(0, 10)) + 30.0).abs() < 0.1);
 }
 
@@ -171,22 +188,22 @@ fn a_change_reaches_the_card_and_undo_takes_it_back() {
 fn bypassing_the_knob_asks_first() {
     let rig = Rig::new("confirm", SimCard::new());
     let mut c = rig.client(Encoding::Binary);
-    wait(|| status(&mut c).devices.len() == 1);
+    wait(|| status(&mut c).device.is_some());
     first_run(&mut c);
     let op = |confirmed| Op::OutputSource { output: "speakers".into(), source: OutSource::Mix("a".into()), confirmed };
-    let e = c.request(Req::Apply { device: None, op: op(false) });
+    let e = c.request(Req::Apply { op: op(false) });
     assert!(matches!(e, Err(ClientError::Daemon(DaemonError::Op(ops::OpError::NeedsConfirm { .. })))), "{e:?}");
-    c.request(Req::Apply { device: None, op: op(true) }).unwrap();
+    c.request(Req::Apply { op: op(true) }).unwrap();
 }
 
 #[test]
 fn power_loss_is_noticed_and_the_state_written_again() {
     let rig = Rig::new("power", SimCard::new());
     let mut c = rig.client(Encoding::Binary);
-    wait(|| status(&mut c).devices.len() == 1);
+    wait(|| status(&mut c).device.is_some());
     first_run(&mut c);
     wait(|| phones_on_a(&rig.card));
-    c.request(Req::Apply { device: None, op: Op::PhonesLevel { db: -20.0 } }).unwrap();
+    c.request(Req::Apply { op: Op::PhonesLevel { db: -20.0 } }).unwrap();
     std::thread::sleep(Duration::from_millis(300));
     // Losing power without a new USB address: only the pattern tells. The
     // simulated card starts a new request log then.
@@ -199,7 +216,7 @@ fn power_loss_is_noticed_and_the_state_written_again() {
         r.request_type == 0x21 && ((unit == 0x36 && cs == 0x12) || (unit == 0x0a && cs == 2))
     };
     assert!(!rig.card.received().iter().any(volume), "a volume was written after the power loss");
-    let m = status(&mut c).devices.remove(0).desk.monitor;
+    let m = dev(&mut c).desk.monitor;
     assert_eq!(m.phones, crate::desk::OFF_DB);
 }
 
@@ -207,26 +224,26 @@ fn power_loss_is_noticed_and_the_state_written_again() {
 fn talk_and_difference_are_read_on_connect_and_off_after_a_power_loss() {
     let rig = Rig::new("momentary", SimCard::new());
     let mut c = rig.client(Encoding::Binary);
-    wait(|| status(&mut c).devices.len() == 1);
+    wait(|| status(&mut c).device.is_some());
     first_run(&mut c);
     wait(|| phones_on_a(&rig.card));
     std::thread::sleep(Duration::from_millis(300));
     rig.card.unplug();
-    wait(|| status(&mut c).devices.is_empty());
+    wait(|| status(&mut c).device.is_none());
     // Another program turned Talk and polarity on meanwhile.
     rig.card.state().put(crate::sim::mon_key(0x07), 1);
     rig.card.state().put(crate::sim::mon_key(0x03), 1);
     rig.card.settle();
     rig.card.plug();
     wait(|| {
-        let m = status(&mut c).devices.first().map(|d| d.desk.monitor.clone());
+        let m = status(&mut c).device.as_ref().map(|d| d.desk.monitor.clone());
         m.is_some_and(|m| m.talkback && m.listen == crate::desk::Listen::Difference && !m.dim)
     });
     std::thread::sleep(Duration::from_millis(300));
     rig.card.lose_power_keep_address();
     wait(|| phones_on_a(&rig.card));
     wait(|| {
-        let m = status(&mut c).devices.remove(0).desk.monitor;
+        let m = dev(&mut c).desk.monitor;
         !m.talkback && m.listen == crate::desk::Listen::Stereo
     });
     assert!(!rig.card.state().monitor_flag(7) && !rig.card.state().monitor_flag(3));
@@ -239,11 +256,11 @@ fn the_preferred_clock_follows_the_optical_input() {
     use crate::sim::{CLOCK_SELECT, OpticalSignal};
     let rig = Rig::new("clock", SimCard::new());
     let mut c = rig.client(Encoding::Binary);
-    wait(|| status(&mut c).devices.len() == 1);
+    wait(|| status(&mut c).device.is_some());
     first_run(&mut c);
     let sel = |card: &SimCard| card.state().stored(CLOCK_SELECT);
-    let msg = |c: &mut Client| status(c).devices.remove(0).clock.and_then(|k| k.message);
-    let apply = |c: &mut Client, op: Op| c.request(Req::Apply { device: None, op }).unwrap();
+    let msg = |c: &mut Client| dev(c).clock.and_then(|k| k.message);
+    let apply = |c: &mut Client, op: Op| c.request(Req::Apply { op }).unwrap();
     // Optical preferred, no input: Internal stays, and the message says why.
     apply(&mut c, Op::PreferredClock { clock: Clock::Optical });
     wait(|| msg(&mut c) == Some(ClockMessage::Invalid));
@@ -251,7 +268,7 @@ fn the_preferred_clock_follows_the_optical_input() {
     // A valid input at the interface's rate: Optical.
     rig.card.set_optical_signal(Some(OpticalSignal { format: 0, rate: 44100 }));
     wait(|| sel(&rig.card) == 2 && msg(&mut c).is_none());
-    assert_eq!(status(&mut c).devices[0].clock.as_ref().unwrap().in_use, Clock::Optical);
+    assert_eq!(dev(&mut c).clock.as_ref().unwrap().in_use, Clock::Optical);
     // The input goes: Internal at once.
     rig.card.set_optical_signal(None);
     wait(|| sel(&rig.card) == 1 && msg(&mut c) == Some(ClockMessage::Invalid));
@@ -286,12 +303,12 @@ fn the_function_key_on_talk_and_difference_is_read_whole() {
     use crate::desk::{FKey, Listen};
     let rig = Rig::new("fkey-pairs", SimCard::new());
     let mut c = rig.client(Encoding::Binary);
-    wait(|| status(&mut c).devices.len() == 1);
+    wait(|| status(&mut c).device.is_some());
     first_run(&mut c);
-    let mon = |c: &mut Client| status(c).devices.remove(0).desk.monitor;
+    let mon = |c: &mut Client| dev(c).desk.monitor;
     // Well inside the 5 s re-read: the flags alone must give the truth.
     let soon = Duration::from_millis(600);
-    c.request(Req::Apply { device: None, op: Op::FunctionKey { key: 0, mode: FKey::Talkback } }).unwrap();
+    c.request(Req::Apply { op: Op::FunctionKey { key: 0, mode: FKey::Talkback } }).unwrap();
     wait(|| rig.card.state().stored(crate::sim::FKEY_MODE) == 7);
     std::thread::sleep(Duration::from_millis(300));
     rig.card.press_fkey();
@@ -302,7 +319,7 @@ fn the_function_key_on_talk_and_difference_is_read_whole() {
     std::thread::sleep(soon);
     let m = mon(&mut c);
     assert!(!m.talkback && !m.dim);
-    c.request(Req::Apply { device: None, op: Op::FunctionKey { key: 0, mode: FKey::Difference } }).unwrap();
+    c.request(Req::Apply { op: Op::FunctionKey { key: 0, mode: FKey::Difference } }).unwrap();
     wait(|| rig.card.state().stored(crate::sim::FKEY_MODE) == 3);
     std::thread::sleep(Duration::from_millis(300));
     rig.card.press_fkey();
@@ -320,12 +337,12 @@ fn a_full_write_keeps_a_running_optical_clock() {
     let rig = Rig::new("clock-full", SimCard::new());
     rig.card.set_optical_signal(Some(OpticalSignal { format: 0, rate: 44100 }));
     let mut c = rig.client(Encoding::Binary);
-    wait(|| status(&mut c).devices.len() == 1);
+    wait(|| status(&mut c).device.is_some());
     first_run(&mut c);
-    c.request(Req::Apply { device: None, op: Op::PreferredClock { clock: Clock::Optical } }).unwrap();
+    c.request(Req::Apply { op: Op::PreferredClock { clock: Clock::Optical } }).unwrap();
     wait(|| rig.card.state().stored(CLOCK_SELECT) == 2);
     let n = rig.card.received().len();
-    c.request(Req::Restore { device: None }).unwrap();
+    c.request(Req::Restore).unwrap();
     wait(|| rig.card.received().len() > n + 20);
     std::thread::sleep(Duration::from_millis(300));
     // The optical mode is written again unchanged: the selector stays.
@@ -338,13 +355,13 @@ fn a_full_write_keeps_a_running_optical_clock() {
 fn a_digital_talkback_source_the_mode_takes_away_goes_to_none() {
     let rig = Rig::new("talkback-drop", SimCard::new());
     let mut c = rig.client(Encoding::Binary);
-    wait(|| status(&mut c).devices.len() == 1);
+    wait(|| status(&mut c).device.is_some());
     first_run(&mut c);
-    let apply = |c: &mut Client, op: Op| c.request(Req::Apply { device: None, op }).unwrap();
+    let apply = |c: &mut Client, op: Op| c.request(Req::Apply { op }).unwrap();
     apply(&mut c, Op::TalkbackSource { input: Some("digi5".into()) });
     apply(&mut c, Op::OpticalMode { mode: crate::desk::Optical::Spdif });
     wait(|| {
-        let d = status(&mut c).devices.remove(0);
+        let d = dev(&mut c);
         d.desk.monitor.talkback_source.is_none() && d.talkback_dropped.as_deref() == Some("digi5")
     });
     wait(|| rig.card.state().m.talkback_source == 0xff);
@@ -354,24 +371,24 @@ fn a_digital_talkback_source_the_mode_takes_away_goes_to_none() {
 fn replug_writes_the_saved_state_and_restart_keeps_it() {
     let mut rig = Rig::new("replug", SimCard::new());
     let mut c = rig.client(Encoding::Binary);
-    wait(|| status(&mut c).devices.len() == 1);
+    wait(|| status(&mut c).device.is_some());
     first_run(&mut c);
-    c.request(Req::Apply { device: None, op: Op::Mute { input: "mic1".into(), on: true } }).unwrap();
+    c.request(Req::Apply { op: Op::Mute { input: "mic1".into(), on: true } }).unwrap();
     wait(|| !mic1_in_a(&rig.card));
     rig.card.unplug();
-    wait(|| status(&mut c).devices.is_empty());
+    wait(|| status(&mut c).device.is_none());
     assert_eq!(status(&mut c).problems, vec![Problem::NotFound]);
     rig.card.power_cycle();
     rig.card.plug();
-    wait(|| status(&mut c).devices.len() == 1);
+    wait(|| status(&mut c).device.is_some());
     // Written again from the saved state: mic still muted, Mix A on phones.
     wait(|| phones_on_a(&rig.card));
     assert!(!mic1_in_a(&rig.card));
     drop(c);
     rig.restart();
     let mut c = rig.client(Encoding::Binary);
-    wait(|| status(&mut c).devices.len() == 1);
-    let d = &status(&mut c).devices[0];
+    wait(|| status(&mut c).device.is_some());
+    let d = &dev(&mut c);
     assert!(d.first_run_done && d.desk.inputs[0].mute);
 }
 
@@ -379,13 +396,13 @@ fn replug_writes_the_saved_state_and_restart_keeps_it() {
 fn a_mute_set_while_another_program_had_the_card_is_kept() {
     let rig = Rig::new("handover", SimCard::new());
     let mut c = rig.client(Encoding::Binary);
-    wait(|| status(&mut c).devices.len() == 1);
+    wait(|| status(&mut c).device.is_some());
     first_run(&mut c);
     // The first run's write is out to its last request, the mute restore.
     wait(|| phones_on_a(&rig.card) && !rig.card.state().monitor_flag(4));
     std::thread::sleep(Duration::from_millis(100));
     rig.card.unplug();
-    wait(|| status(&mut c).devices.is_empty());
+    wait(|| status(&mut c).device.is_none());
     // Pressed while another program had the card; that program took the
     // flags, so only a read shows the presses.
     rig.card.select_knob(crate::sim::KnobRole::Monitor);
@@ -395,9 +412,9 @@ fn a_mute_set_while_another_program_had_the_card_is_kept() {
     rig.card.settle();
     rig.card.state().received.clear();
     rig.card.plug();
-    wait(|| status(&mut c).devices.len() == 1);
+    wait(|| status(&mut c).device.is_some());
     wait(|| {
-        let m = status(&mut c).devices.remove(0).desk.monitor;
+        let m = dev(&mut c).desk.monitor;
         m.cut && m.phones_mute
     });
     std::thread::sleep(Duration::from_millis(300));
@@ -417,12 +434,12 @@ fn a_mute_set_while_another_program_had_the_card_is_kept() {
 fn a_hang_stops_the_card_and_says_so() {
     let rig = Rig::new("hang", SimCard::new());
     let mut c = rig.client(Encoding::Binary);
-    wait(|| status(&mut c).devices.len() == 1);
+    wait(|| status(&mut c).device.is_some());
     first_run(&mut c);
     rig.card.state().hung = Some("test".into());
-    wait(|| matches!(status(&mut c).devices[0].state, CardState::Halted { .. }));
+    wait(|| matches!(dev(&mut c).state, CardState::Halted { .. }));
     let n = rig.card.received().len();
-    let e = c.request(Req::Apply { device: None, op: Op::Mute { input: "mic1".into(), on: true } });
+    let e = c.request(Req::Apply { op: Op::Mute { input: "mic1".into(), on: true } });
     assert!(matches!(e, Err(ClientError::Daemon(DaemonError::ReadOnly(_)))));
     std::thread::sleep(Duration::from_millis(300));
     assert_eq!(rig.card.received().len(), n, "nothing more is sent");
@@ -432,8 +449,8 @@ fn a_hang_stops_the_card_and_says_so() {
 fn untested_firmware_is_left_alone() {
     let rig = Rig::new("fw", SimCard::with_firmware(0x0110));
     let mut c = rig.client(Encoding::Binary);
-    wait(|| status(&mut c).devices.len() == 1);
-    assert!(matches!(status(&mut c).devices[0].state, CardState::ReadOnly { .. }));
+    wait(|| status(&mut c).device.is_some());
+    assert!(matches!(dev(&mut c).state, CardState::ReadOnly { .. }));
     std::thread::sleep(Duration::from_millis(300));
     assert!(rig.card.received().is_empty());
 }
@@ -442,7 +459,7 @@ fn untested_firmware_is_left_alone() {
 fn subscribers_get_status_and_panel_events() {
     let rig = Rig::new("sub", SimCard::new());
     let mut c = rig.client(Encoding::Binary);
-    wait(|| status(&mut c).devices.len() == 1);
+    wait(|| status(&mut c).device.is_some());
     first_run(&mut c);
     let mut w = rig.client(Encoding::Binary);
     w.request(Req::Subscribe { meters: true }).unwrap();
@@ -453,9 +470,9 @@ fn subscribers_get_status_and_panel_events() {
     let start = Instant::now();
     while !(meters && panel && level) && start.elapsed() < Duration::from_secs(5) {
         match w.next_event().unwrap() {
-            Event::Meters { meters: m, .. } => meters |= (m.inputs[0] + 20.0).abs() < 0.1,
-            Event::Panel { what, .. } => panel |= what == "speakers volume",
-            Event::Status(s) => level |= s.devices.first().is_some_and(|d| d.desk.monitor.level_origin == Origin::Knob),
+            Event::Meters(m) => meters |= (m.inputs[0] + 20.0).abs() < 0.1,
+            Event::Panel { control } => panel |= control == Control::SpeakerLevel,
+            Event::Status(s) => level |= s.device.as_ref().is_some_and(|d| d.desk.monitor.level_origin == Origin::Knob),
         }
     }
     assert!(meters && panel && level, "{meters} {panel} {level}");
@@ -465,20 +482,20 @@ fn subscribers_get_status_and_panel_events() {
 fn presets_load_save_and_mark_changes() {
     let rig = Rig::new("presets", SimCard::new());
     let mut c = rig.client(Encoding::Binary);
-    wait(|| status(&mut c).devices.len() == 1);
+    wait(|| status(&mut c).device.is_some());
     first_run(&mut c);
-    c.request(Req::PresetLoad { device: None, name: "Everyday".into(), confirmed: false, unmute: None }).unwrap();
+    c.request(Req::PresetLoad { name: "Everyday".into(), confirmed: false, unmute: None }).unwrap();
     wait(|| !phones_on_a(&rig.card));
-    assert!(!status(&mut c).devices[0].preset_changed);
-    c.request(Req::Apply { device: None, op: Op::Mute { input: "computer1".into(), on: true } }).unwrap();
-    assert!(status(&mut c).devices[0].preset_changed);
-    c.request(Req::PresetSave { device: None, name: "Quiet".into() }).unwrap();
-    let Reply::Presets(list) = c.request(Req::Presets { device: None }).unwrap() else { panic!() };
+    assert!(!dev(&mut c).preset_changed);
+    c.request(Req::Apply { op: Op::Mute { input: "computer1".into(), on: true } }).unwrap();
+    assert!(dev(&mut c).preset_changed);
+    c.request(Req::PresetSave { name: "Quiet".into() }).unwrap();
+    let Reply::Presets(list) = c.request(Req::Presets).unwrap() else { panic!() };
     assert!(list.iter().any(|p| p.name == "Quiet" && !p.builtin));
-    assert!(c.request(Req::PresetSave { device: None, name: "Call".into() }).is_err());
+    assert!(c.request(Req::PresetSave { name: "Call".into() }).is_err());
     let s = status(&mut c);
-    assert_eq!(s.devices[0].preset.as_deref(), Some("Quiet"));
-    assert!(!s.devices[0].preset_changed);
+    assert_eq!(s.device.as_ref().unwrap().preset.as_deref(), Some("Quiet"));
+    assert!(!s.device.as_ref().unwrap().preset_changed);
 }
 
 #[test]
@@ -496,7 +513,7 @@ fn another_client_protocol_is_refused() {
 fn accept_takes_the_kernels_masters_and_puts_main_back_to_0_db() {
     let rig = Rig::new("accept", SimCard::new());
     let mut c = rig.client(Encoding::Binary);
-    wait(|| status(&mut c).devices.len() == 1);
+    wait(|| status(&mut c).device.is_some());
     first_run(&mut c);
     wait(|| rig.card.state().bus_master[1] == 0 && rig.card.state().bus_master[3] == 0);
     // What `alsactl restore` would do: Main and Mix A masters at −20 dB.
@@ -505,9 +522,9 @@ fn accept_takes_the_kernels_masters_and_puts_main_back_to_0_db() {
     }
     // Mix A's channels apart: the quieter one is taken for both.
     rig.card.state().bus_master[3] = -30 * 256;
-    c.request(Req::Accept { device: None }).unwrap();
+    c.request(Req::Accept).unwrap();
     wait(|| rig.card.state().bus_master[1] == 0 && rig.card.state().bus_master[2] == 0);
-    let d = status(&mut c).devices.remove(0);
+    let d = dev(&mut c);
     assert_eq!(d.desk.mixes[1].master, -30.0, "Mix A takes the kernel's quieter channel");
     wait(|| rig.card.state().bus_master[4] == -30 * 256);
     assert_eq!(rig.card.state().bus_master[3], -30 * 256);
@@ -517,28 +534,28 @@ fn accept_takes_the_kernels_masters_and_puts_main_back_to_0_db() {
 fn reset_returns_to_the_first_run_and_presets_travel_as_toml() {
     let rig = Rig::new("reset", SimCard::new());
     let mut c = rig.client(Encoding::Binary);
-    wait(|| status(&mut c).devices.len() == 1);
+    wait(|| status(&mut c).device.is_some());
     first_run(&mut c);
-    let first = status(&mut c).devices.remove(0).desk;
-    c.request(Req::Apply { device: None, op: Op::RenameMix { mix: "a".into(), name: "Band".into() } }).unwrap();
-    c.request(Req::Apply { device: None, op: Op::MonitorLevel { db: -33.0 } }).unwrap();
-    c.request(Req::PresetSave { device: None, name: "Mine".into() }).unwrap();
-    let Reply::Text(toml) = c.request(Req::PresetExport { device: None, name: "Mine".into() }).unwrap() else { panic!() };
-    c.request(Req::Reset { device: None }).unwrap();
-    let d = status(&mut c).devices.remove(0);
+    let first = dev(&mut c).desk;
+    c.request(Req::Apply { op: Op::RenameMix { mix: "a".into(), name: "Band".into() } }).unwrap();
+    c.request(Req::Apply { op: Op::MonitorLevel { db: -33.0 } }).unwrap();
+    c.request(Req::PresetSave { name: "Mine".into() }).unwrap();
+    let Reply::Text(toml) = c.request(Req::PresetExport { name: "Mine".into() }).unwrap() else { panic!() };
+    c.request(Req::Reset).unwrap();
+    let d = dev(&mut c);
     assert_eq!(d.desk.mixes[1].name, first.mixes[1].name);
     assert_eq!(d.desk.monitor.level, -33.0, "volume stays");
-    c.request(Req::PresetDelete { device: None, name: "Mine".into() }).unwrap();
-    c.request(Req::PresetImport { device: None, toml: toml.clone() }).unwrap();
-    let Reply::Presets(list) = c.request(Req::Presets { device: None }).unwrap() else { panic!() };
+    c.request(Req::PresetDelete { name: "Mine".into() }).unwrap();
+    c.request(Req::PresetImport { toml: toml.clone() }).unwrap();
+    let Reply::Presets(list) = c.request(Req::Presets).unwrap() else { panic!() };
     assert!(list.iter().any(|p| p.name == "Mine" && !p.builtin));
     let bad = toml.replace("id14mk2", "id44mk2");
-    assert!(c.request(Req::PresetImport { device: None, toml: bad }).is_err());
+    assert!(c.request(Req::PresetImport { toml: bad }).is_err());
     // The name is saved as it is checked: without the spaces around it.
     let spaced = toml.replace("name = \"Mine\"", "name = \" Other \"");
     assert_ne!(spaced, toml);
-    c.request(Req::PresetImport { device: None, toml: spaced }).unwrap();
-    let Reply::Presets(list) = c.request(Req::Presets { device: None }).unwrap() else { panic!() };
+    c.request(Req::PresetImport { toml: spaced }).unwrap();
+    let Reply::Presets(list) = c.request(Req::Presets).unwrap() else { panic!() };
     assert!(list.iter().any(|p| p.name == "Other"));
 }
 
@@ -546,15 +563,15 @@ fn reset_returns_to_the_first_run_and_presets_travel_as_toml() {
 fn undo_into_a_bypass_plays_no_louder_than_the_knob() {
     let rig = Rig::new("undo-bypass", SimCard::new());
     let mut c = rig.client(Encoding::Binary);
-    wait(|| status(&mut c).devices.len() == 1);
+    wait(|| status(&mut c).device.is_some());
     first_run(&mut c);
-    let apply = |c: &mut Client, op| c.request(Req::Apply { device: None, op }).unwrap();
+    let apply = |c: &mut Client, op| c.request(Req::Apply { op }).unwrap();
     apply(&mut c, Op::MonitorLevel { db: -10.0 });
     apply(&mut c, Op::OutputSource { output: "speakers".into(), source: OutSource::Mix("a".into()), confirmed: true });
     apply(&mut c, Op::OutputSource { output: "speakers".into(), source: OutSource::Mix("main".into()), confirmed: false });
     apply(&mut c, Op::MonitorLevel { db: -50.0 });
-    c.request(Req::Undo { device: None }).unwrap();
-    let d = status(&mut c).devices.remove(0).desk;
+    c.request(Req::Undo).unwrap();
+    let d = dev(&mut c).desk;
     assert_eq!(d.output("speakers").unwrap().source, OutSource::Mix("a".into()));
     assert!(d.mixes[1].master <= -50.0, "master A {}", d.mixes[1].master);
 }
@@ -563,23 +580,23 @@ fn undo_into_a_bypass_plays_no_louder_than_the_knob() {
 fn a_headphone_level_after_a_knob_turn_is_sent_even_if_the_model_had_it() {
     let rig = Rig::new("phones-again", SimCard::new());
     let mut c = rig.client(Encoding::Binary);
-    wait(|| status(&mut c).devices.len() == 1);
+    wait(|| status(&mut c).device.is_some());
     first_run(&mut c);
     let raw = |card: &SimCard| f32::from(card.state().stored((1, 4, 0)) as i16) / 256.0;
-    c.request(Req::Apply { device: None, op: Op::PhonesLevel { db: -20.0 } }).unwrap();
+    c.request(Req::Apply { op: Op::PhonesLevel { db: -20.0 } }).unwrap();
     wait(|| (raw(&rig.card) + 20.0).abs() < 0.1);
     // A turn right after our own write folds into its flag (protocol §11).
     std::thread::sleep(crate::device::SETTLE * 2);
     rig.card.select_knob(crate::sim::KnobRole::Phones);
     rig.card.turn_knob(-30.0);
-    wait(|| status(&mut c).devices[0].desk.monitor.phones_origin != crate::desk::Origin::App);
-    c.request(Req::Apply { device: None, op: Op::PhonesLevel { db: -20.0 } }).unwrap();
+    wait(|| dev(&mut c).desk.monitor.phones_origin != crate::desk::Origin::App);
+    c.request(Req::Apply { op: Op::PhonesLevel { db: -20.0 } }).unwrap();
     wait(|| (raw(&rig.card) + 20.0).abs() < 0.1);
 }
 
 /// An index with 1.1.2 (tested) and 1.1.3 (not), and their files.
 fn firmware_index(dir: &std::path::Path) -> Option<String> {
-    use crate::firmware::container::{sample_container, sample_payload};
+    use crate::sim::fixtures::{sample_container, sample_payload};
     use md5::Digest;
     let mut rel = Vec::new();
     for (v, n) in [("1.1.3", 3u8), ("1.1.2", 2u8)] {
@@ -591,7 +608,7 @@ fn firmware_index(dir: &std::path::Path) -> Option<String> {
     }
     let rel: Vec<(&str, u16, &str, &str)> = rel.iter().map(|(v, b, p, m)| (*v, *b, p.as_str(), m.as_str())).collect();
     let index = dir.join("products.json");
-    std::fs::write(&index, crate::firmware::index::sample_index("id14-mkii", &rel)).unwrap();
+    std::fs::write(&index, crate::sim::fixtures::sample_index("id14-mkii", &rel)).unwrap();
     Some(index.display().to_string())
 }
 
@@ -611,25 +628,25 @@ fn wait_long(mut f: impl FnMut() -> bool) {
 fn firmware_is_offered_installed_and_reverted() {
     let rig = Rig::with_index("firmware", SimCard::with_firmware(0x0110), firmware_index);
     let mut c = rig.client(Encoding::Binary);
-    wait(|| !status(&mut c).devices.is_empty());
-    let Reply::Firmware(f) = c.request(Req::FirmwareCheck { device: None }).unwrap() else { panic!() };
+    wait(|| status(&mut c).device.is_some());
+    let Reply::Firmware(f) = c.request(Req::FirmwareCheck).unwrap() else { panic!() };
     assert_eq!(f.update.as_ref().map(|u| u.version.as_str()), Some("1.1.2"));
     assert_eq!(f.untested.as_ref().map(|u| u.version.as_str()), Some("1.1.3"));
     // A version audient-desk has not tested needs the user's yes.
-    let untested = c.request(Req::FirmwareUpdate { device: None, version: Some("1.1.3".into()), file: None, untested: false });
+    let untested = c.request(Req::FirmwareUpdate { version: Some("1.1.3".into()), file: None, untested: false });
     assert!(matches!(untested, Err(ClientError::Daemon(DaemonError::UntestedFirmware(v))) if v == "1.1.3"));
 
-    c.request(Req::FirmwareUpdate { device: None, version: None, file: None, untested: false }).unwrap();
+    c.request(Req::FirmwareUpdate { version: None, file: None, untested: false }).unwrap();
     wait_long(|| job_done(&mut c).is_some());
     assert_eq!(job_done(&mut c), Some(Ok("1.1.2".into())));
-    wait_long(|| status(&mut c).devices.first().is_some_and(|d| d.firmware == "1.1.2"));
-    let d = status(&mut c).devices.remove(0);
+    wait_long(|| status(&mut c).device.as_ref().is_some_and(|d| d.firmware == "1.1.2"));
+    let d = dev(&mut c);
     assert_eq!(d.state, CardState::Ok, "the driver took the card back and nothing hung");
     assert!(d.firmware_update.update.is_none());
     assert!(rig.card.state().hung.is_none());
 
     c.request(Req::FirmwareDismiss).unwrap();
-    c.request(Req::FirmwareRevert { device: None }).unwrap();
+    c.request(Req::FirmwareRevert).unwrap();
     wait_long(|| job_done(&mut c).is_some());
     assert_eq!(job_done(&mut c), Some(Ok("1.0.0".into())));
 }
@@ -643,10 +660,10 @@ fn a_download_that_fails_leaves_the_card_with_the_mixer() {
         index
     });
     let mut c = rig.client(Encoding::Binary);
-    wait(|| !status(&mut c).devices.is_empty());
+    wait(|| status(&mut c).device.is_some());
     first_run(&mut c);
     wait(|| phones_on_a(&rig.card));
-    c.request(Req::FirmwareCheck { device: None }).unwrap();
+    c.request(Req::FirmwareCheck).unwrap();
     let sets = |card: &SimCard| card.received().iter().filter(|s| s.request_type == 0x21).count();
     // The first run's write is out when no more of it arrives.
     let mut before = sets(&rig.card);
@@ -654,11 +671,11 @@ fn a_download_that_fails_leaves_the_card_with_the_mixer() {
         std::thread::sleep(Duration::from_millis(200));
         std::mem::replace(&mut before, sets(&rig.card)) == before
     });
-    c.request(Req::FirmwareUpdate { device: None, version: Some("1.1.2".into()), file: None, untested: false }).unwrap();
+    c.request(Req::FirmwareUpdate { version: Some("1.1.2".into()), file: None, untested: false }).unwrap();
     wait_long(|| job_done(&mut c).is_some());
     assert!(matches!(job_done(&mut c), Some(Err(e)) if e.contains("damaged")));
     let s = status(&mut c);
-    assert_eq!(s.devices.len(), 1, "the card was never closed");
+    assert!(s.device.is_some(), "the card was never closed");
     std::thread::sleep(SCAN + Duration::from_millis(200));
     assert_eq!(sets(&rig.card), before, "no update request and no full write after a reopen");
 }
@@ -667,13 +684,13 @@ fn a_download_that_fails_leaves_the_card_with_the_mixer() {
 fn a_file_for_another_device_is_refused_before_the_card_is_touched() {
     let rig = Rig::new("firmware-file", SimCard::with_firmware(0x0112));
     let mut c = rig.client(Encoding::Binary);
-    wait(|| !status(&mut c).devices.is_empty());
+    wait(|| status(&mut c).device.is_some());
     let path = rig.dir.join("other.img");
-    let payload = crate::firmware::container::sample_payload((1, 0, 0), 500);
-    std::fs::write(&path, crate::firmware::container::sample_container((0x2708, 0x0009), (1, 0, 0), &payload)).unwrap();
+    let payload = crate::sim::fixtures::sample_payload((1, 0, 0), 500);
+    std::fs::write(&path, crate::sim::fixtures::sample_container((0x2708, 0x0009), (1, 0, 0), &payload)).unwrap();
     let sent = rig.card.state().received.len();
-    let r = c.request(Req::FirmwareUpdate { device: None, version: None, file: Some(path.display().to_string()), untested: true });
-    assert!(matches!(r, Err(ClientError::Daemon(DaemonError::Other(e))) if e.contains("another device")));
+    let r = c.request(Req::FirmwareUpdate { version: None, file: Some(path.display().to_string()), untested: true });
+    assert!(matches!(r, Err(ClientError::Daemon(DaemonError::Firmware(e))) if e.contains("another device")));
     assert!(status(&mut c).firmware.is_none());
     assert!(rig.card.state().received[sent..].iter().all(|s| s.request_type != 0x21 || s.request < 0xf0));
 }
@@ -684,12 +701,12 @@ fn a_card_left_in_update_mode_is_reported_and_restarted() {
     crate::firmware::dfu::DfuLink::new(Box::new(card.transport()), 4).send(crate::firmware::dfu::Op::Enter).unwrap();
     let rig = Rig::new("firmware-dfu", card);
     let mut c = rig.client(Encoding::Binary);
-    wait(|| status(&mut c).problems.iter().any(|p| matches!(p, Problem::UpdateMode { .. })));
-    assert!(status(&mut c).devices.is_empty());
-    c.request(Req::FirmwareRestart { device: None }).unwrap();
+    wait(|| status(&mut c).problems.iter().any(|p| matches!(p, Problem::UpdateMode)));
+    assert!(status(&mut c).device.is_none());
+    c.request(Req::FirmwareRestart).unwrap();
     wait_long(|| job_done(&mut c).is_some());
     assert_eq!(job_done(&mut c), Some(Ok("1.1.2".into())));
-    wait_long(|| !status(&mut c).devices.is_empty());
+    wait_long(|| status(&mut c).device.is_some());
 }
 
 #[test]
@@ -697,10 +714,10 @@ fn a_card_that_hangs_in_an_update_gets_nothing_more_until_replugged() {
     let card = SimCard::with_firmware(0x0112);
     let rig = Rig::with_index("firmware-hang", card, firmware_index);
     let mut c = rig.client(Encoding::Binary);
-    wait(|| !status(&mut c).devices.is_empty());
-    c.request(Req::FirmwareCheck { device: None }).unwrap();
+    wait(|| status(&mut c).device.is_some());
+    c.request(Req::FirmwareCheck).unwrap();
     rig.card.state().hang_in_dfu = true;
-    c.request(Req::FirmwareRevert { device: None }).unwrap();
+    c.request(Req::FirmwareRevert).unwrap();
     wait_long(|| job_done(&mut c).is_some());
     let job = status(&mut c).firmware.unwrap();
     assert!(job.hung, "{job:?}");
@@ -708,15 +725,15 @@ fn a_card_that_hangs_in_an_update_gets_nothing_more_until_replugged() {
     // Closing the result forgets nothing.
     c.request(Req::FirmwareDismiss).unwrap();
     let s = status(&mut c);
-    assert!(s.problems.iter().any(|p| matches!(p, Problem::Stopped { .. })), "{:?}", s.problems);
-    assert!(c.request(Req::FirmwareRestart { device: None }).is_err());
-    assert!(c.request(Req::FirmwareRevert { device: None }).is_err());
+    assert!(s.problems.iter().any(|p| matches!(p, Problem::Stopped)), "{:?}", s.problems);
+    assert!(c.request(Req::FirmwareRestart).is_err());
+    assert!(c.request(Req::FirmwareRevert).is_err());
     c.request(Req::Rescan).unwrap();
     assert_eq!(rig.card.state().received.len(), sent, "not one more request");
 }
 
 #[test]
-fn two_cards_are_told_apart() {
+fn a_second_card_is_left_alone() {
     let a = SimCard::new();
     let b = SimCard::new().on_bus(3);
     let bus = SimBus::with(a.clone());
@@ -726,33 +743,21 @@ fn two_cards_are_told_apart() {
     let cfg = Config { socket: dir.join("sock"), store: Store::new(dir.join("config")), neighbours: false, firmware_index: None };
     let h = spawn(cfg, Box::new(bus)).unwrap();
     let mut c = Client::connect(&dir.join("sock"), Encoding::Binary).unwrap();
-    wait(|| status(&mut c).devices.len() == 2);
-    let ids: Vec<String> = status(&mut c).devices.iter().map(|d| d.id.clone()).collect();
-    assert_ne!(ids[0], ids[1], "two state files");
-    assert!(matches!(c.request(Req::Undo { device: None }), Err(ClientError::Daemon(DaemonError::Ambiguous))));
-    let p = profile::by_model("id14mk2").unwrap();
-    let conn = Connected { speakers: true, second_speakers: false, headphones: true, mics: vec![] };
-    let desk = firstrun::desk(&p, &conn, HearSelf::OwnMix);
-    for id in &ids {
-        first_run_desk(&mut c, Some(id.clone()), desk.clone());
-    }
-    let second = ids.iter().find(|id| id.starts_with("port-")).cloned().unwrap_or_else(|| ids[1].clone());
-    c.request(Req::Apply { device: Some(second.clone()), op: Op::Mute { input: "mic2".into(), on: true } }).unwrap();
+    wait(|| status(&mut c).device.is_some());
+    first_run(&mut c);
+    wait(|| phones_on_a(&a));
+    c.request(Req::Apply { op: Op::Mute { input: "mic2".into(), on: true } }).unwrap();
+    std::thread::sleep(SCAN + Duration::from_millis(200));
     let s = status(&mut c);
-    let muted: Vec<bool> = s.devices.iter().map(|d| d.desk.inputs[1].mute).collect();
-    assert_eq!(muted.iter().filter(|m| **m).count(), 1, "only the named card: {muted:?}");
-    assert!(s.devices.iter().find(|d| d.id == second).unwrap().desk.inputs[1].mute);
+    assert!(s.device.is_some() && s.problems.is_empty(), "{:?}", s.problems);
+    assert!(b.received().is_empty(), "not one request to the second card");
+    // The first one goes: the driver takes the card that is left, with
+    // the state it keeps for the model.
+    a.unplug();
+    wait(|| !b.received().is_empty());
+    wait(|| phones_on_a(&b));
+    assert!(dev(&mut c).desk.inputs[1].mute);
     drop(c);
-    h.stop().unwrap();
-    // Only the second card at the next start: it keeps its own state and
-    // does not take the first card's, which belongs to another port.
-    let cfg = Config { socket: dir.join("sock"), store: Store::new(dir.join("config")), neighbours: false, firmware_index: None };
-    let h = spawn(cfg, Box::new(SimBus::with(b.clone()))).unwrap();
-    let mut c = Client::connect(&dir.join("sock"), Encoding::Binary).unwrap();
-    wait(|| status(&mut c).devices.len() == 1);
-    let d = status(&mut c).devices.remove(0);
-    assert_eq!(d.id, second);
-    assert!(d.first_run_done && d.desk.inputs[1].mute);
     h.stop().unwrap();
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -761,15 +766,15 @@ fn two_cards_are_told_apart() {
 fn reset_and_a_second_first_run_leave_mute_speakers_on() {
     let rig = Rig::new("reset-cut", SimCard::new());
     let mut c = rig.client(Encoding::Binary);
-    wait(|| !status(&mut c).devices.is_empty());
+    wait(|| status(&mut c).device.is_some());
     first_run(&mut c);
-    c.request(Req::Apply { device: None, op: Op::Cut { on: true } }).unwrap();
-    c.request(Req::Apply { device: None, op: Op::Dim { on: true } }).unwrap();
-    c.request(Req::Reset { device: None }).unwrap();
-    let m = status(&mut c).devices[0].desk.monitor.clone();
+    c.request(Req::Apply { op: Op::Cut { on: true } }).unwrap();
+    c.request(Req::Apply { op: Op::Dim { on: true } }).unwrap();
+    c.request(Req::Reset).unwrap();
+    let m = dev(&mut c).desk.monitor.clone();
     assert!(m.cut && m.dim, "Reset keeps the monitor section");
     first_run(&mut c);
-    let d = status(&mut c).devices.remove(0);
+    let d = dev(&mut c);
     assert!(d.desk.monitor.cut, "a second first run keeps it too");
     assert_eq!(d.undo.as_deref(), Some("First run"), "and can be undone");
 }
@@ -778,12 +783,12 @@ fn reset_and_a_second_first_run_leave_mute_speakers_on() {
 fn the_first_run_keeps_mute_speakers_pressed_on_the_panel() {
     let rig = Rig::new("first-run-cut", SimCard::new());
     let mut c = rig.client(Encoding::Binary);
-    wait(|| !status(&mut c).devices.is_empty());
+    wait(|| status(&mut c).device.is_some());
     rig.card.select_knob(crate::sim::KnobRole::Monitor);
     rig.card.press_knob();
-    wait(|| status(&mut c).devices[0].desk.monitor.cut);
+    wait(|| dev(&mut c).desk.monitor.cut);
     first_run(&mut c);
-    assert!(status(&mut c).devices[0].desk.monitor.cut);
+    assert!(dev(&mut c).desk.monitor.cut);
     wait(|| rig.card.state().received.len() > 50);
     std::thread::sleep(Duration::from_millis(300));
     assert!(rig.card.state().monitor_flag(0x04), "the card stays muted");
@@ -797,7 +802,7 @@ fn the_first_run_keeps_mute_speakers_whose_flag_was_spent() {
     card.settle();
     let rig = Rig::new("first-run-spent", card);
     let mut c = rig.client(Encoding::Binary);
-    wait(|| status(&mut c).devices.first().is_some_and(|d| d.desk.monitor.cut));
+    wait(|| status(&mut c).device.as_ref().is_some_and(|d| d.desk.monitor.cut));
     first_run(&mut c);
     wait(|| rig.card.state().received.len() > 50);
     std::thread::sleep(Duration::from_millis(300));
@@ -808,7 +813,6 @@ fn the_first_run_keeps_mute_speakers_whose_flag_was_spent() {
 /// reads, so that reports come in exactly the order a case needs.
 struct Bench {
     hub: Hub,
-    inst: String,
     cmds: Receiver<Cmd>,
     dir: PathBuf,
     level: f32,
@@ -825,26 +829,23 @@ impl Bench {
         let (tx, rx) = channel();
         let mut hub = Hub::new(cfg, Box::new(SimBus::with(SimCard::new())), tx);
         hub.scan();
-        let inst = hub.sessions.keys().next().unwrap().clone();
         // The worker's connect read is not awaited here.
-        hub.sessions.get_mut(&inst).unwrap().panel_read_pending = false;
+        hub.session.as_mut().unwrap().start = Start::BeforeFirstRun { reading: false };
         let p = profile::by_model("id14mk2").unwrap();
         let conn = Connected { speakers: true, second_speakers: false, headphones: true, mics: vec![] };
-        hub.handle(0, Req::FirstRun { device: None, desk: firstrun::desk(&p, &conn, HearSelf::OwnMix) }).unwrap();
-        let s = hub.sessions.get_mut(&inst).unwrap();
+        ask(&mut hub, Req::FirstRun { desk: firstrun::desk(&p, &conn, HearSelf::OwnMix) }).unwrap();
+        let s = hub.session.as_mut().unwrap();
         let _ = s.cmd.take().unwrap().send(Cmd::Stop);
         s.worker.take().unwrap().join().unwrap();
-        s.writes_pending = 0;
-        s.inflight.clear();
+        s.sync.inflight.clear();
         let (ctx, cmds) = channel();
         s.cmd = Some(ctx);
         drop(rx);
-        Bench { hub, inst, cmds, dir, level: -10.0 }
+        Bench { hub, cmds, dir, level: -10.0 }
     }
 
     fn report(&mut self, r: Report) {
-        let inst = self.inst.clone();
-        self.hub.report(&inst, r);
+        self.hub.report(r);
     }
 
     fn sent(&self) -> Vec<Cmd> {
@@ -852,13 +853,13 @@ impl Bench {
     }
 
     fn cut(&self) -> bool {
-        self.hub.sessions[&self.inst].file.desk.monitor.cut
+        self.hub.session.as_ref().unwrap().file.desk.monitor.cut
     }
 
     fn drag(&mut self) {
         self.level -= 1.0;
         let op = Op::MonitorLevel { db: self.level };
-        self.hub.handle(0, Req::Apply { device: None, op }).unwrap();
+        ask(&mut self.hub, Req::Apply { op }).unwrap();
         assert!(self.sent().iter().any(|c| matches!(c, Cmd::Write(_))));
     }
 
@@ -870,6 +871,14 @@ impl Bench {
 impl Drop for Bench {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// A request whose answer does not wait.
+fn ask(hub: &mut Hub, req: Req) -> Result<Reply, DaemonError> {
+    match hub.handle(0, 0, req) {
+        Answer::Now(r) => r,
+        _ => panic!("the answer waits"),
     }
 }
 
@@ -885,7 +894,7 @@ fn a_panel_press_behind_a_write_is_read_again() {
     // Second speakers: a press that is neither quieter nor louder, so it
     // waits for its re-read (Mute speakers is written at once instead).
     const ALT: Flag = Flag { unit: 0x36, cs: 0x0c, index: 0 };
-    let alt = |b: &Bench| b.hub.sessions[&b.inst].file.desk.monitor.alt;
+    let alt = |b: &Bench| b.hub.session.as_ref().unwrap().file.desk.monitor.alt;
     let mut b = Bench::new("press-behind");
     b.drag();
     // The worker reads the flag's register, then reports the flag.
@@ -908,7 +917,7 @@ fn a_periodic_reading_behind_a_write_reads_no_panel_register() {
     b.report(Report::Read { readings: vec![Reading::Cut(true)], flags: vec![CUT] });
     b.report(Report::Panel(CUT));
     assert!(b.cut());
-    b.hub.handle(0, Req::Apply { device: None, op: Op::Cut { on: false } }).unwrap();
+    ask(&mut b.hub, Req::Apply { op: Op::Cut { on: false } }).unwrap();
     b.report(Report::Read { readings: vec![Reading::MonitorLevel(-30.0)], flags: vec![] });
     b.wrote();
     let sent = b.sent();
@@ -924,7 +933,7 @@ fn a_flag_whose_register_we_wrote_since_is_not_read_again() {
     b.report(Report::Panel(CUT));
     // Mute speakers from the window: that write runs after the reading
     // above, so the card holds it and the model knows it.
-    b.hub.handle(0, Req::Apply { device: None, op: Op::Cut { on: true } }).unwrap();
+    ask(&mut b.hub, Req::Apply { op: Op::Cut { on: true } }).unwrap();
     b.wrote();
     b.wrote();
     let sent = b.sent();
@@ -963,7 +972,7 @@ fn a_refused_write_does_not_answer_a_flag() {
     b.drag();
     b.report(Report::Read { readings: vec![Reading::Talkback(true)], flags: vec![TALKBACK] });
     // The full write lists talkback; the worker refuses the unverified code.
-    b.hub.handle(0, Req::Restore { device: None }).unwrap();
+    ask(&mut b.hub, Req::Restore).unwrap();
     let full = b.sent().into_iter().find_map(|c| match c {
         Cmd::Write(w) => Some(w),
         _ => None,
@@ -985,7 +994,7 @@ fn a_first_run_waits_for_the_panel_read_at_connect() {
     hub.scan();
     let p = profile::by_model("id14mk2").unwrap();
     let conn = Connected { speakers: true, second_speakers: false, headphones: true, mics: vec![] };
-    let r = hub.handle(0, Req::FirstRun { device: None, desk: firstrun::desk(&p, &conn, HearSelf::OwnMix) });
+    let r = ask(&mut hub, Req::FirstRun { desk: firstrun::desk(&p, &conn, HearSelf::OwnMix) });
     assert!(r.is_err(), "{r:?}");
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -996,44 +1005,44 @@ fn a_headphone_mute_press_behind_a_write_is_kept() {
     let mut b = Bench::new("phones-mute");
     b.drag();
     b.report(Report::Read { readings: vec![Reading::PhonesMute(true)], flags: vec![PHONES_MUTE] });
-    assert!(b.hub.sessions[&b.inst].file.desk.monitor.phones_mute);
+    assert!(b.hub.session.as_ref().unwrap().file.desk.monitor.phones_mute);
     // A periodic reading does not: it would undo an unmute in the window.
-    b.hub.handle(0, Req::Apply { device: None, op: Op::PhonesMute { on: false } }).unwrap();
+    ask(&mut b.hub, Req::Apply { op: Op::PhonesMute { on: false } }).unwrap();
     b.report(Report::Read { readings: vec![Reading::PhonesMute(true)], flags: vec![] });
-    assert!(!b.hub.sessions[&b.inst].file.desk.monitor.phones_mute);
+    assert!(!b.hub.session.as_ref().unwrap().file.desk.monitor.phones_mute);
 }
 
 #[test]
 fn a_pattern_the_kernels_mixer_made_is_an_ordinary_reading() {
     const ALT: Flag = Flag { unit: 0x36, cs: 0x0c, index: 0 };
     let mut b = Bench::new("pattern-outside");
-    b.hub.sessions.get_mut(&b.inst).unwrap().changed_outside = Some("Monitor Mix Playback Volume".into());
+    b.hub.session.as_mut().unwrap().changed_outside = Some("Monitor Mix Playback Volume".into());
     b.report(Report::PowerLossRead { readings: vec![Reading::Alt(true)], flags: vec![ALT] });
-    assert!(b.hub.sessions[&b.inst].file.desk.monitor.alt, "Second speakers from the panel are taken");
+    assert!(b.hub.session.as_ref().unwrap().file.desk.monitor.alt, "Second speakers from the panel are taken");
     assert!(!b.sent().iter().any(|c| matches!(c, Cmd::Write(_))), "and nothing is rewritten");
 }
 
 #[test]
 fn before_the_deferred_full_write_nothing_is_taken_or_dropped() {
     let mut b = Bench::new("deferred");
-    let s = b.hub.sessions.get_mut(&b.inst).unwrap();
-    s.write_when_ready = true;
+    let s = b.hub.session.as_mut().unwrap();
+    s.start = Start::AwaitingAlsa(Wait::new());
     let depth = s.file.desk.monitor.dim_depth;
     // A change would be lost: the full write carries no volumes.
-    let e = b.hub.handle(0, Req::Apply { device: None, op: Op::PhonesLevel { db: -40.0 } });
-    assert!(e.unwrap_err().to_string().contains("still being read"));
-    assert!(b.hub.handle(0, Req::Restore { device: None }).is_err());
+    let e = ask(&mut b.hub, Req::Apply { op: Op::PhonesLevel { db: -40.0 } });
+    assert_eq!(e.unwrap_err(), DaemonError::NotReady { waiting_for_kernel: false });
+    assert!(ask(&mut b.hub, Req::Restore).is_err());
     // A reading now may be the power-on defaults: not adopted, but for the
     // speaker level, which reads truthfully and is what plays.
     b.report(Report::Read { readings: vec![Reading::DimDepth(depth + 10.0), Reading::MonitorLevel(-60.0)], flags: vec![] });
-    let m = &b.hub.sessions[&b.inst].file.desk.monitor;
+    let m = &b.hub.session.as_ref().unwrap().file.desk.monitor;
     assert_eq!((m.dim_depth, m.level), (depth, -60.0));
     // Quieter is taken meanwhile, to ride the full write.
-    b.hub.handle(0, Req::Apply { device: None, op: Op::Cut { on: true } }).unwrap();
+    ask(&mut b.hub, Req::Apply { op: Op::Cut { on: true } }).unwrap();
     assert!(b.cut());
     // The connect read keeps a deeper Quieter, not a shallower one.
     b.report(Report::Handover { readings: vec![Reading::DimDepth(depth - 10.0), Reading::AltTrim(5.0)], power_on: false });
-    let m = &b.hub.sessions[&b.inst].file.desk.monitor;
+    let m = &b.hub.session.as_ref().unwrap().file.desk.monitor;
     assert_eq!(m.dim_depth, depth - 10.0);
     assert!(m.alt_trim <= 0.0);
 }
@@ -1041,15 +1050,15 @@ fn before_the_deferred_full_write_nothing_is_taken_or_dropped() {
 #[test]
 fn the_connect_read_of_a_card_that_lost_power_keeps_the_saved_depth() {
     let mut b = Bench::new("handover-power");
-    let s = b.hub.sessions.get_mut(&b.inst).unwrap();
-    s.write_when_ready = true;
+    let s = b.hub.session.as_mut().unwrap();
+    s.start = Start::AwaitingAlsa(Wait::new());
     s.file.desk.monitor.dim_depth = -6.0;
     s.file.desk.monitor.alt_trim = 3.0;
     b.report(Report::Handover {
         readings: vec![Reading::DimDepth(-15.0), Reading::AltTrim(0.0), Reading::MonitorLevel(-128.0)],
         power_on: true,
     });
-    let m = &b.hub.sessions[&b.inst].file.desk.monitor;
+    let m = &b.hub.session.as_ref().unwrap().file.desk.monitor;
     assert_eq!((m.dim_depth, m.alt_trim, m.level), (-6.0, 3.0, -128.0));
 }
 
@@ -1058,28 +1067,28 @@ fn a_step_is_resolved_from_what_the_daemon_knows_when_it_applies_it() {
     let mut b = Bench::new("step");
     // A client's status said -20; the knob was at -60 when the step came.
     b.report(Report::Read { readings: vec![Reading::MonitorLevel(-60.0)], flags: vec![] });
-    b.hub.handle(0, Req::Apply { device: None, op: crate::cli::volume(crate::cli::VolumeTarget::Speakers, "-1").unwrap() }).unwrap();
-    assert_eq!(b.hub.sessions[&b.inst].file.desk.monitor.level, -61.0);
+    ask(&mut b.hub, Req::Apply { op: crate::cli::volume(crate::cli::VolumeTarget::Speakers, "-1").unwrap() }).unwrap();
+    assert_eq!(b.hub.session.as_ref().unwrap().file.desk.monitor.level, -61.0);
 }
 
 #[test]
 fn a_first_run_again_waits_for_the_deferred_write() {
     let mut b = Bench::new("firstrun-wait");
-    b.hub.sessions.get_mut(&b.inst).unwrap().write_when_ready = true;
-    let desk = b.hub.sessions[&b.inst].file.desk.clone();
-    let e = b.hub.handle(0, Req::FirstRun { device: None, desk });
-    assert!(e.unwrap_err().to_string().contains("still being read"));
+    b.hub.session.as_mut().unwrap().start = Start::AwaitingAlsa(Wait::new());
+    let desk = b.hub.session.as_ref().unwrap().file.desk.clone();
+    let e = ask(&mut b.hub, Req::FirstRun { desk });
+    assert_eq!(e.unwrap_err(), DaemonError::NotReady { waiting_for_kernel: false });
 }
 
 #[test]
 fn a_knob_turn_down_behind_a_step_is_written_back() {
     let mut b = Bench::new("knob-behind-step");
     b.report(Report::Read { readings: vec![Reading::MonitorLevel(-20.0)], flags: vec![] });
-    b.hub.handle(0, Req::Apply { device: None, op: Op::MonitorStep { by: -1.0 } }).unwrap();
+    ask(&mut b.hub, Req::Apply { op: Op::MonitorStep { by: -1.0 } }).unwrap();
     // The worker's poll before that write read the knob at -60.
     const LEVEL: Flag = Flag { unit: 0x36, cs: 0x12, index: 0 };
     b.report(Report::Read { readings: vec![Reading::MonitorLevel(-60.0)], flags: vec![LEVEL] });
-    assert_eq!(b.hub.sessions[&b.inst].file.desk.monitor.level, -60.0);
+    assert_eq!(b.hub.session.as_ref().unwrap().file.desk.monitor.level, -60.0);
     let wrote_back = b.sent().into_iter().any(
         |c| matches!(c, Cmd::Write(w) if w.iter().any(|r| r.unit == 0x36 && r.cs == 0x12 && r.data == crate::protocol::db_bytes(-60.0))),
     );
@@ -1095,9 +1104,9 @@ fn every_function_reaches_the_card() {
     fn ap(c: &mut Client, op: Op) {
         let start = Instant::now();
         loop {
-            match c.request(Req::Apply { device: None, op: op.clone() }) {
+            match c.request(Req::Apply { op: op.clone() }) {
                 Ok(_) => return,
-                Err(e) if start.elapsed() < Duration::from_secs(3) && e.to_string().contains("still being read") => {
+                Err(e) if start.elapsed() < Duration::from_secs(3) && matches!(e, ClientError::Daemon(DaemonError::NotReady { .. })) => {
                     std::thread::sleep(Duration::from_millis(20))
                 }
                 Err(e) => panic!("{op:?}: {e}"),
@@ -1106,7 +1115,7 @@ fn every_function_reaches_the_card() {
     }
     let rig = Rig::new("every-function", SimCard::new());
     let mut c = rig.client(Encoding::Binary);
-    wait(|| status(&mut c).devices.len() == 1);
+    wait(|| status(&mut c).device.is_some());
     first_run(&mut c);
     let card = &rig.card;
     let s = |x: &str| x.to_string();
@@ -1236,7 +1245,7 @@ fn every_function_reaches_the_card() {
     ap(&mut c, Op::Loopback { mix: Some(s("a")) });
     wait(|| card.state().rec_routing(10) == 0x14 && card.state().rec_routing(11) == 0x15 && card.rec_gain(10, mic1) > 0.0);
     ap(&mut c, Op::Loopback { mix: None });
-    assert_eq!(status(&mut c).devices[0].desk.loopback, None);
+    assert_eq!(dev(&mut c).desk.loopback, None);
     ap(&mut c, Op::Loopback { mix: Some(s("main")) });
     wait(|| card.state().rec_routing(10) == 0x12 && card.state().rec_routing(11) == 0x13);
 
@@ -1268,13 +1277,13 @@ fn every_function_reaches_the_card() {
     ap(&mut c, Op::RenamePair { pair: s("computer34"), name: s("Game") });
     ap(&mut c, Op::RenameMix { mix: s("b"), name: s("Stream") });
     ap(&mut c, Op::Visible { output: s("speakers"), on: false });
-    let d = status(&mut c).devices.remove(0).desk;
+    let d = dev(&mut c).desk;
     assert_eq!(d.inputs[d.input_idx("mic1").unwrap()].name, "Vox");
     assert_eq!(d.pair("computer34").unwrap().name, "Game");
     assert_eq!(d.mixes[2].name, "Stream");
     assert!(!d.outputs.iter().find(|o| o.key == "speakers").unwrap().visible);
     ap(&mut c, Op::Visible { output: s("speakers"), on: true });
-    assert!(status(&mut c).devices[0].desk.outputs.iter().find(|o| o.key == "speakers").unwrap().visible);
+    assert!(dev(&mut c).desk.outputs.iter().find(|o| o.key == "speakers").unwrap().visible);
 
     // Volume steps, resolved by the daemon.
     ap(&mut c, Op::MonitorStep { by: 2.0 });
@@ -1285,20 +1294,20 @@ fn every_function_reaches_the_card() {
     // Undo and redo reach the card.
     ap(&mut c, Op::Master { mix: s("a"), db: -30.0 });
     wait(|| near(card.gain(4, mic1), -52.0));
-    c.request(Req::Undo { device: None }).unwrap();
+    c.request(Req::Undo).unwrap();
     wait(|| near(card.gain(4, mic1), -40.0));
-    c.request(Req::Redo { device: None }).unwrap();
+    c.request(Req::Redo).unwrap();
     wait(|| near(card.gain(4, mic1), -52.0));
 
     // A preset round trip.
-    c.request(Req::PresetSave { device: None, name: s("Walk") }).unwrap();
+    c.request(Req::PresetSave { name: s("Walk") }).unwrap();
     ap(&mut c, Op::Master { mix: s("a"), db: -40.0 });
     wait(|| near(card.gain(4, mic1), -62.0));
-    c.request(Req::PresetLoad { device: None, name: s("Walk"), confirmed: true, unmute: Some(true) }).unwrap();
+    c.request(Req::PresetLoad { name: s("Walk"), confirmed: true, unmute: Some(true) }).unwrap();
     wait(|| near(card.gain(4, mic1), -52.0));
 
     // The panel shows in the model.
     card.select_knob(crate::sim::KnobRole::Monitor);
     card.turn_knob(-5.0);
-    wait(|| (status(&mut c).devices[0].desk.monitor.level + 23.0).abs() < 0.2);
+    wait(|| (dev(&mut c).desk.monitor.level + 23.0).abs() < 0.2);
 }

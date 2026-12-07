@@ -9,11 +9,17 @@ use ksni::blocking::TrayMethods;
 use ksni::menu::{CheckmarkItem, RadioGroup, RadioItem, StandardItem, SubMenu};
 use ksni::{MenuItem, Orientation, ToolTip};
 
-use crate::cli::{self, VolumeTarget};
+use crate::desk::fmt;
 use crate::desk::ops::Op;
-use crate::desk::{Desk, Listen, OutSource};
+use crate::desk::{Desk, Knob, Listen, Origin, OutSource};
 use crate::ipc::{Client, DeviceStatus, Encoding, Event, PresetInfo, Reply, Req};
 use crate::profile::{self, OutKind};
+
+/// Whether the tray offers `op`: on the real card only changes whose
+/// writes are verified (spec §6.2); the simulator takes all.
+fn offers(p: &profile::Profile, desk: &Desk, op: &Op) -> bool {
+    crate::runtime::simulated() || crate::desk::image::op_verified(p, desk, op)
+}
 
 /// The four icons of spec §8.7.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,7 +37,7 @@ impl Look {
         let m = &d.monitor;
         if m.cut {
             Look::Muted
-        } else if m.dim || m.listen != Listen::Stereo {
+        } else if m.dim_applied() || m.listen != Listen::Stereo {
             Look::Quieter
         } else {
             Look::Normal
@@ -107,10 +113,12 @@ impl ksni::Tray for DeskTray {
             None => "No interface".to_string(),
             Some(d) => {
                 let m = &d.desk.monitor;
-                let mut s = format!("Speakers {}", crate::ui::model::fmt_level(m.level));
+                // A level not read since the card opened may not be what plays.
+                let level = if m.level_origin == Origin::Unknown { "– –".into() } else { fmt::level(m.level) };
+                let mut s = format!("Speakers {level}");
                 if m.cut {
                     s += " · muted";
-                } else if m.dim {
+                } else if m.dim_applied() {
                     s += " · quieter";
                 }
                 if let Some(p) = &d.preset {
@@ -168,7 +176,7 @@ impl ksni::Tray for DeskTray {
             items.insert(
                 1,
                 StandardItem {
-                    label: format!("{} · do not unplug", crate::cli::render_stage(j.stage.as_ref())),
+                    label: format!("{} · do not unplug", j.stage.as_ref().map_or("Starting".into(), |s| s.line())),
                     enabled: false,
                     ..Default::default()
                 }
@@ -189,10 +197,14 @@ impl ksni::Tray for DeskTray {
         if let Some(d) = &self.device {
             let m = &d.desk.monitor;
             let (cut, dim) = (m.cut, m.dim);
+            let profile = profile::by_model(&d.model);
+            // As in the window: only what is verified on the card is offered.
+            let offers = |op: &Op| profile.as_ref().is_some_and(|p| offers(p, &d.desk, op));
             items.push(
                 CheckmarkItem {
                     label: "Mute speakers".into(),
                     checked: cut,
+                    enabled: offers(&Op::Cut { on: !cut }),
                     activate: Box::new(move |t: &mut Self| t.send(Cmd::Apply(Op::Cut { on: !cut }))),
                     ..Default::default()
                 }
@@ -201,13 +213,15 @@ impl ksni::Tray for DeskTray {
             items.push(
                 CheckmarkItem {
                     label: "Quieter".into(),
-                    checked: dim,
+                    // While Talk is on, Quieter is Talk's (protocol §9).
+                    checked: m.dim_applied(),
+                    enabled: !m.talkback && offers(&Op::Dim { on: !dim }),
                     activate: Box::new(move |t: &mut Self| t.send(Cmd::Apply(Op::Dim { on: !dim }))),
                     ..Default::default()
                 }
                 .into(),
             );
-            if let (Some((out, playing)), Some(p)) = (phones(d), profile::by_model(&d.model)) {
+            if let (Some((out, playing)), Some(p)) = (phones(d), profile.clone()) {
                 let keys: Vec<String> = d.desk.mixes.iter().map(|m| m.key.clone()).collect();
                 let options = d
                     .desk
@@ -216,6 +230,7 @@ impl ksni::Tray for DeskTray {
                     .enumerate()
                     .map(|(k, m)| RadioItem {
                         label: if d.desk.mix_empty(&p, k) { format!("{} (empty)", m.name) } else { m.name.clone() },
+                        enabled: offers(&Op::OutputSource { output: out.clone(), source: OutSource::Mix(m.key.clone()), confirmed: false }),
                         ..Default::default()
                     })
                     .collect();
@@ -244,21 +259,21 @@ impl ksni::Tray for DeskTray {
                     .into(),
                 );
             }
-            if let Some(p) = profile::by_model(&d.model) {
+            if let Some(p) = profile.clone() {
                 // Apps record: the mixes, the Computer pairs, Mics only.
                 let mut keys: Vec<Option<String>> = Vec::new();
                 let mut options = Vec::new();
+                let mut option = |key: Option<String>, label: String| {
+                    options.push(RadioItem { label, enabled: offers(&Op::Loopback { mix: key.clone() }), ..Default::default() });
+                    keys.push(key);
+                };
                 for (k, m) in d.desk.mixes.iter().enumerate() {
-                    keys.push(Some(m.key.clone()));
-                    let label = if d.desk.mix_empty(&p, k) { format!("{} (empty)", m.name) } else { m.name.clone() };
-                    options.push(RadioItem { label, ..Default::default() });
+                    option(Some(m.key.clone()), if d.desk.mix_empty(&p, k) { format!("{} (empty)", m.name) } else { m.name.clone() });
                 }
-                for x in d.desk.pairs.iter().filter(|x| crate::desk::image::computer_pair_codes(&p, &x.key).is_some()) {
-                    keys.push(Some(x.key.clone()));
-                    options.push(RadioItem { label: x.name.clone(), ..Default::default() });
+                for x in d.desk.pairs.iter().filter(|x| p.computer_pair_codes(&x.key).is_some()) {
+                    option(Some(x.key.clone()), x.name.clone());
                 }
-                keys.push(None);
-                options.push(RadioItem { label: "Mics only".into(), ..Default::default() });
+                option(None, "Mics only".into());
                 let selected = keys.iter().position(|k| *k == d.desk.loopback).unwrap_or(usize::MAX);
                 items.push(
                     SubMenu {
@@ -292,7 +307,11 @@ impl ksni::Tray for DeskTray {
                                 .filter(|s| *c == d.desk.clock && s.in_use != *c)
                                 .and_then(|s| s.message.as_ref().map(|m| format!(" — {}", m.text(true))))
                                 .unwrap_or_default();
-                            RadioItem { label: format!("{}{note}", c.label()), ..Default::default() }
+                            RadioItem {
+                                label: format!("{}{note}", c.label()),
+                                enabled: offers(&Op::PreferredClock { clock: *c }),
+                                ..Default::default()
+                            }
                         })
                         .collect();
                     items.push(
@@ -396,13 +415,13 @@ pub fn run(socket: PathBuf) {
                     {
                         handle.update(|t| {
                             t.job = first.firmware.clone();
-                            t.device = first.devices.into_iter().next();
+                            t.device = first.device.map(|d| *d);
                         });
                         while let Ok(e) = c.next_event() {
                             if let Event::Status(s) = e {
                                 handle.update(|t| {
                                     t.job = s.firmware.clone();
-                                    t.device = s.devices.into_iter().next();
+                                    t.device = s.device.map(|d| *d);
                                 });
                             }
                         }
@@ -439,33 +458,26 @@ fn commands(socket: &std::path::Path, rx: Receiver<Cmd>, handle: &ksni::blocking
             }
             continue;
         };
-        // The tray shows the first card and acts on that one.
-        let device = handle.update(|t| t.device.as_ref().map(|d| d.id.clone())).flatten();
         let r = match cmd {
             None => Ok(()),
             Some(Cmd::Refresh) => {
                 refresh = true;
                 Ok(())
             }
-            Some(Cmd::Apply(op)) => c.request(Req::Apply { device: device.clone(), op }).map(drop),
+            Some(Cmd::Apply(op)) => c.request(Req::Apply { op }).map(drop),
             Some(Cmd::Step(n)) => {
                 // A step is relative: it starts from the daemon's state now,
                 // not from the menu's copy, which may be behind.
                 let d = match c.request(Req::Status) {
-                    Ok(Reply::Status(s)) => s.devices.into_iter().find(|d| device.as_ref().is_none_or(|id| *id == d.id)),
+                    Ok(Reply::Status(s)) => s.device.map(|d| *d),
                     _ => None,
                 };
                 match d {
                     Some(d) => {
-                        let target = if d.desk.monitor.knob_last.as_deref() == Some("phones") {
-                            VolumeTarget::Phones
-                        } else {
-                            VolumeTarget::Speakers
-                        };
-                        match cli::volume(target, &format!("{n:+}")) {
-                            Ok(op) => c.request(Req::Apply { device: device.clone(), op }).map(drop),
-                            Err(_) => Ok(()),
-                        }
+                        let by = n as f32;
+                        let op =
+                            if d.desk.monitor.knob_last == Some(Knob::Phones) { Op::PhonesStep { by } } else { Op::MonitorStep { by } };
+                        c.request(Req::Apply { op }).map(drop)
                     }
                     None => Ok(()),
                 }
@@ -474,7 +486,7 @@ fn commands(socket: &std::path::Path, rx: Receiver<Cmd>, handle: &ksni::blocking
                 // The tray has no room for the confirmation: a preset that
                 // needs one is left for the window.
                 use crate::ipc::{ClientError, DaemonError};
-                match c.request(Req::PresetLoad { device: device.clone(), name, confirmed: false, unmute: None }) {
+                match c.request(Req::PresetLoad { name, confirmed: false, unmute: None }) {
                     Err(ClientError::Daemon(
                         DaemonError::Op(crate::desk::ops::OpError::NeedsConfirm { .. }) | DaemonError::PresetUnmutes(_),
                     )) => {
@@ -506,7 +518,7 @@ fn commands(socket: &std::path::Path, rx: Receiver<Cmd>, handle: &ksni::blocking
             client = None;
             continue;
         }
-        if refresh && let Ok(Reply::Presets(v)) = c.request(Req::Presets { device }) {
+        if refresh && let Ok(Reply::Presets(v)) = c.request(Req::Presets) {
             refresh = false;
             handle.update(|t| t.presets = v);
         }

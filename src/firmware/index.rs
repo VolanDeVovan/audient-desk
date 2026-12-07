@@ -157,18 +157,6 @@ fn local(source: &str) -> Option<&str> {
     source.starts_with('/').then_some(source)
 }
 
-/// A minimal index for tests: one `.img` release per entry.
-pub fn sample_index(slug: &str, releases: &[(&str, u16, &str, &str)]) -> String {
-    let rel: Vec<serde_json::Value> = releases
-        .iter()
-        .map(|(v, bcd, url, md5)| {
-            serde_json::json!({"version": format!("v{v}"), "changelog": format!("Changes in {v}"), "binary": {"url": url},
-                "checksum": md5, "device_release_number": bcd})
-        })
-        .collect();
-    serde_json::json!({"products": [{"slug": slug, "components": [{"slug": "firmware-img", "releases": rel}]}]}).to_string()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

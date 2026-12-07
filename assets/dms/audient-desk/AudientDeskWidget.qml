@@ -23,7 +23,7 @@ PluginComponent {
     readonly property real off: -128
 
     function db(v) {
-        if (v === null || v === undefined || v <= -127.5)
+        if (v === null || v === undefined || v <= -89.95)
             return "−∞";
         return (v > 0 ? "+" : v < 0 ? "−" : "") + Math.abs(v).toFixed(1);
     }
@@ -33,7 +33,7 @@ PluginComponent {
             return "speaker_group";
         if (mon.cut)
             return "volume_off";
-        if (mon.dim || mon.listen !== "stereo")
+        if (root.quieter() || mon.listen !== "stereo")
             return "volume_down";
         return "volume_up";
     }
@@ -42,6 +42,17 @@ PluginComponent {
     // reported it; after a knob turn a step starts from −∞ (spec §6.3).
     function phonesKnown() {
         return mon && (mon.phones_origin === "app" || mon.phones_origin === "hardware");
+    }
+
+    // The speaker level is unknown until the card reported it or this
+    // program set it: a saved level may not be what plays.
+    function speakersKnown() {
+        return mon && mon.level_origin !== "unknown";
+    }
+
+    // Quieter as the card applies it: Talk turns it on.
+    function quieter() {
+        return mon && (mon.dim || mon.talkback);
     }
 
     // The wheel steps the volume the knob changed last, as the tray does.
@@ -86,7 +97,7 @@ PluginComponent {
                 try {
                     const e = JSON.parse(line);
                     if (e.status) {
-                        root.dev = e.status.devices.length > 0 ? e.status.devices[0] : null;
+                        root.dev = e.status.device;
                         // The list changes with a save or a load, not with
                         // every fader move.
                         const p = root.dev ? String(root.dev.preset) : "";
@@ -112,7 +123,7 @@ PluginComponent {
 
     Process {
         id: presetList
-        command: root.dev ? ["audient-desk", "--device", root.dev.id, "preset", "list", "--json"] : ["audient-desk", "preset", "list", "--json"]
+        command: ["audient-desk", "preset", "list", "--json"]
         property var found: []
         stdout: SplitParser {
             onRead: line => {
@@ -142,19 +153,14 @@ PluginComponent {
     }
 
     function run(cmd) {
-        // The card shown, by name: with two connected a command without
-        // one is refused as ambiguous.
-        if (dev)
-            cmd = ["--device", dev.id].concat(cmd);
+        const c = ["audient-desk"].concat(cmd);
         if (runner.running) {
-            const c = ["audient-desk"].concat(cmd);
-            const at = c[1] === "--device" ? 3 : 1;
-            const absolute = c[at] === "volume" && /dB$/.test(c[at + 2]);
-            const rest = absolute ? pending.filter(p => !(p[at] === "volume" && p[at + 1] === c[at + 1] && /dB$/.test(p[at + 2]))) : pending;
+            const absolute = c[1] === "volume" && /dB$/.test(c[3]);
+            const rest = absolute ? pending.filter(p => !(p[1] === "volume" && p[2] === c[2] && /dB$/.test(p[3]))) : pending;
             pending = rest.concat([c]);
             return;
         }
-        runner.command = ["audient-desk"].concat(cmd);
+        runner.command = c;
         runner.running = true;
     }
 
@@ -181,7 +187,7 @@ PluginComponent {
                 }
 
                 StyledText {
-                    text: root.dev ? root.db(root.mon.level) : "—"
+                    text: !root.dev ? "—" : root.speakersKnown() ? root.db(root.mon.level) : "– –"
                     font.pixelSize: root.textSize
                     font.features: {
                         "tnum": 1
@@ -212,7 +218,7 @@ PluginComponent {
                 }
 
                 StyledText {
-                    text: root.dev ? Math.round(Math.max(root.mon.level, -99)) : "—"
+                    text: !root.dev ? "—" : root.speakersKnown() ? Math.round(Math.max(root.mon.level, -99)) : "– –"
                     font.pixelSize: Theme.fontSizeSmall
                     anchors.horizontalCenter: parent.horizontalCenter
                 }
@@ -290,7 +296,7 @@ PluginComponent {
 
                 Level {
                     label: "Speakers"
-                    level: root.mon ? root.mon.level : root.off
+                    level: root.speakersKnown() ? root.mon.level : root.off
                     target: "speakers"
                 }
 
@@ -305,7 +311,7 @@ PluginComponent {
 
                     DToggle {
                         text: "Quieter"
-                        checked: root.mon ? root.mon.dim : false
+                        checked: root.quieter()
                         onClicked: root.run(["dim", "toggle"])
                     }
 

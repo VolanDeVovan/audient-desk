@@ -4,8 +4,7 @@ Related documents:
 
 - [`protocol-id14mk2.md`](protocol-id14mk2.md) — the iD14 MKII protocol: the app,
   the firmware, tests on the card, the verification status of each code;
-- [`profiles.md`](profiles.md) — the profile schema and the profiles of the iD14 MKII,
-  iD4 MKII and iD44 MKII;
+- [`profiles.md`](profiles.md) — the profile schema and the iD14 MKII profile;
 - window mockup: https://claude.ai/artifact/NFJXfmSyy2eZpbk8rTrUjs.
 
 Everything in the spec is settled except statements marked **assumption**. A
@@ -41,9 +40,7 @@ something is silent. At the same time a pro gets full control over the hardware.
 ## 3. Glossary
 
 The same words in the UI, CLI, documentation and code. The table is for the
-iD14 MKII; for other models the set comes from the profile ([`profiles.md`](profiles.md)): mixes
-continue with letters (`c`, `d`), outputs come in three classes — line, phones,
-digital — and are numbered (`phones1`, `phones2`), the iD4 MKII has a `loopback` mix.
+iD14 MKII, the one supported model; the set comes from its profile ([`profiles.md`](profiles.md)).
 
 | Concept | In the UI | In code and CLI | Hardware name |
 |---|---|---|---|
@@ -96,7 +93,6 @@ tray), it stays.
 | Presets, undo, history | header, tray, CLI | daemon model |
 | Channel names in the system | Inputs | PipeWire config, §7 |
 | Which app plays where and what it records | Mixer, Inputs | PipeWire, §7 |
-| Several cards at once | header, `--device` | §5.4 |
 | Checking for and installing firmware updates | Device, tray, CLI | `update.audient.com/products.json`, DFU, §6.5 |
 
 What the Windows app has and audient-desk leaves out, because it belongs to
@@ -135,8 +131,7 @@ audient-desk <cmd>    — CLI, daemon client
 
 - Length-prefixed frames, serde: binary between our own processes, JSON for `--json`.
 - Handshake with a version. A client newer than the daemon offers to restart the daemon.
-- Requests address a device by its id (serial number, `default` or
-  `port-<port>`); if there is one card, that one is used.
+- Requests name no card: they act on the one the daemon works with (§5.4).
 - Subscriptions: model changes, meters, hardware events, card connect and
   disconnect, failures. Meters flow while there is a subscriber.
 - Two edits from different clients: the last one applies, and the result is sent to all.
@@ -163,15 +158,14 @@ tray      ─┘             │                          │
   requests, what reads the truth, the verification status of each code.
 - **device** — executes the profile: sending state, writing changes, polling
   events and meters.
-- **model (Desk)** — the desk model shared by all cards. The UI and CLI work with it.
+- **model (Desk)** — the desk model. The UI and CLI work with it.
 - **pipewire** — channel names and app streams (§7).
 - **store** — state, presets, settings (§5.5).
 
-### 5.4 Models and several cards
+### 5.4 Models and one card
 
-- A model's profile is data. The schema and the profiles of the iD14 MKII, iD4 MKII and iD44 MKII
-  are in [`profiles.md`](profiles.md). The build includes the iD14 MKII profile: it is the owner's card.
-  Other models are not recognized.
+- A model's profile is data; the schema is in [`profiles.md`](profiles.md). The build includes
+  one profile, the iD14 MKII's. Other models are not recognized.
 - On connect the profile is checked against the USB descriptor (entities, unit widths)
   and against the firmware version (`tested_firmware` in the profile). On a mismatch the card
   works read-only, marked «profile does not match the device».
@@ -182,20 +176,13 @@ tray      ─┘             │                          │
 - The UI takes the number of strips, mixes and Outputs rows from the profile. Mix colors and letters
   go in order from a palette for five mixes: Main neutral, A teal,
   B lilac, C and D the next palette colors.
-- Several cards at once: a switcher in the window header, `--device <id>` in the CLI;
-  the tray and the DMS widget work with the first card and name it in every command.
-- A model with an unverified profile shows only meters, marked «profile
-  not verified».
+- One card: the daemon works with the first supported card it finds. A second one
+  plugged in is left alone, with a line in the log; it is taken when the first one leaves.
 
 ### 5.5 Data
 
-- Device state — `~/.config/audient-desk/devices/<model>-<serial>.toml`.
-  The iD14 MKII does not report a serial number; then `<serial>` is replaced by
-  `default` for the card in the USB port recorded in this file (a file without a port
-  is taken by the first card), and `port-<port>` for any other. The port is the PCI address of
-  the controller and the chain of hub ports (`0000:0b:00.0-10`), without the bus number:
-  the kernel assigns that in enumeration order. Replugging into the same socket
-  keeps the id, a different socket does not. The file holds:
+- Device state — `~/.config/audient-desk/devices/<model>-default.toml`: one file per
+  model, for the one card the daemon works with. The file holds:
   sends, pans, pairs, mute, masters, routing, recording, the monitor
   section, the talkback source, the function key, input boost and polarity,
   the optical mode, the preferred clock, names.
@@ -222,7 +209,8 @@ tray      ─┘             │                          │
   `side_width`, the right column's width, written when its edge is let go.
 - App settings — `~/.config/audient-desk/settings.toml`:
   `check_firmware = false` turns off the firmware update check on
-  connect and once a day; the button always checks.
+  connect and once a day; the button always checks. The daemon reads the
+  file when it starts and at Scan again.
 - Undo is multi-level, per daemon session, shared by all clients. One gesture is
   one entry: movements of one control (send, pan, master, Quieter
   depth, trim) with pauses shorter than 1.5 s merge into one. `Ctrl+Z` /
@@ -583,7 +571,7 @@ reasons behind its layout are in §8.11.
 
 ### 8.1 Window
 
-- **Header:** the model and the device menu (list of cards, Scan again), tabs
+- **Header:** the interface's name, tabs
   **Mixer / Inputs / Device**, the preset menu (list of presets, Save, Save as…,
   Revert changes `Ctrl+R`, Manage presets…; a «changed» dot), undo and redo.
 - **Status line:** driver status, rate and the clock in use, on the right where the
@@ -661,9 +649,7 @@ The signal reads left to right: inputs → master of the edited mix → outputs.
   Speakers, Headphones, Talkback. The Speakers block: a big knob with Mute
   speakers beside it; the Headphones block: a small knob with Mute headphones
   beside it. The mark `knob on the unit` is on the block the knob on the
-  unit changed last. Controls that are hardware on the model (iD44 MKII headphones,
-  iD44 MKII Dim/Cut/Talkback) are shown as state, without a knob in the window.
-  A value set by the app and not confirmed by the hardware is marked «Set
+  unit changed last. A value set by the app and not confirmed by the hardware is marked «Set
   here · Not confirmed by the unit». Unknown headphone volume: a knob
   without a pointer, «– –» and the lines «Set by the knob on the unit», «Drag the dial
   to set it here».

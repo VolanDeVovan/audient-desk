@@ -8,6 +8,8 @@
 //! that stop the real card (§3); and the DFU automaton (§16).
 
 pub mod dfu;
+#[cfg(test)]
+pub mod fixtures;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard};

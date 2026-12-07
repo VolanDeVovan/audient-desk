@@ -4,7 +4,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::{Desk, OutSource, Send};
-use crate::profile::{BusKind, InputKind, OutKind, Profile};
+use crate::profile::{BusKind, InputKind, MonitorRole, OutKind, Profile};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Connected {
@@ -65,9 +65,9 @@ pub fn desk(p: &Profile, c: &Connected, hear: HearSelf) -> Desk {
         }
     }
     for o in &mut d.outputs {
-        o.visible = match p.output(&o.key).map(|x| x.kind) {
-            Some(OutKind::Phones) => c.headphones,
-            Some(OutKind::Line) if o.key == "alt" => c.second_speakers,
+        o.visible = match p.output(&o.key).map(|x| (x.kind, x.monitor_role)) {
+            Some((OutKind::Phones, _)) => c.headphones,
+            Some((OutKind::Line, MonitorRole::Alt)) => c.second_speakers,
             Some(_) => c.speakers,
             None => false,
         };

@@ -219,7 +219,7 @@ impl Preset {
         }
         for o in &mut d.outputs {
             if let Some(src) = self.outputs.get(&o.key)
-                && super::image::out_codes(p, &o.key, src).is_some()
+                && src.codes(p, &o.key).is_some()
             {
                 o.source = src.clone();
             }
@@ -239,7 +239,7 @@ impl Preset {
             }
         }
         // A mix or a Computer pair (spec §8.2).
-        if self.loopback.as_ref().is_none_or(|m| d.mix_idx(m).is_some() || super::image::computer_pair_codes(p, m).is_some()) {
+        if self.loopback.as_ref().is_none_or(|m| d.mix_idx(m).is_some() || p.computer_pair_codes(m).is_some()) {
             d.loopback = self.loopback.clone();
         }
         if let Some(pm) = &self.monitor {

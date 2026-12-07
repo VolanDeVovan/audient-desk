@@ -2,6 +2,7 @@
 //! It knows nothing about registers; [`image`] maps it onto the card.
 
 pub mod firstrun;
+pub mod fmt;
 pub mod history;
 pub mod image;
 pub mod ops;
@@ -9,7 +10,7 @@ pub mod preset;
 
 use serde::{Deserialize, Serialize};
 
-use crate::profile::{BusKind, InputKind, OutKind, Profile};
+use crate::profile::{BusKind, InputKind, MonitorRole, OutKind, Profile};
 
 /// −∞ on a fader and in the registers.
 pub const OFF_DB: f32 = -128.0;
@@ -17,8 +18,10 @@ pub const SEND_MAX_DB: f32 = 6.0;
 /// The second speakers' trim: the card applies up to +6 dB (protocol §9).
 pub const ALT_TRIM: (f32, f32) = (-12.0, 6.0);
 
+/// Whether a level is shown as −∞ and counted as silent: the faders end
+/// at −90 dB, and nothing under it is heard.
 pub fn is_off(db: f32) -> bool {
-    db <= OFF_DB + 0.01
+    db <= -89.95
 }
 
 /// One input's send into one mix.
@@ -127,6 +130,29 @@ pub enum Side {
 }
 
 impl OutSource {
+    /// The routing codes that make `output` play this, one for each of its
+    /// channels; `None` when the model has no code for it.
+    pub fn codes(&self, p: &Profile, output: &str) -> Option<Vec<u8>> {
+        let n = p.output(output)?.channels().len();
+        let pair = |c: [u8; 2]| -> Vec<u8> { (0..n).map(|i| c[i % 2]).collect() };
+        match self {
+            OutSource::Mix(m) => Some(pair(p.mix_out_codes(output, m)?)),
+            OutSource::Direct(pk) => Some(pair(p.computer_pair_codes(pk)?)),
+            OutSource::Sides(l, r) => {
+                if n != 2 {
+                    return None;
+                }
+                let main = p.main_out_codes(output)?;
+                let code = |side: &Side, k: usize| match side {
+                    Side::Main => Some(main[k]),
+                    Side::Mono(m) => p.mono_sum_code(m),
+                    Side::Channel(c) => p.computer_channel_code(c),
+                };
+                Some(vec![code(l, 0)?, code(r, 1)?])
+            }
+        }
+    }
+
     /// The mixes it plays, for the bypass guard and the "heard in" lines.
     pub fn mixes(&self) -> Vec<&str> {
         match self {
@@ -268,8 +294,16 @@ pub struct MonitorState {
     /// mix (spec §8.2).
     #[serde(default)]
     pub solo: Option<String>,
-    /// Which volume the panel knob changed last: "speakers" or "phones".
-    pub knob_last: Option<String>,
+    /// Which volume the panel knob changed last.
+    pub knob_last: Option<Knob>,
+}
+
+/// What the panel's one knob turns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Knob {
+    Speakers,
+    Phones,
 }
 
 impl MonitorState {
@@ -475,7 +509,7 @@ impl Desk {
         self.mixes = fresh.mixes.iter().map(|f| self.mixes.iter().find(|x| x.key == f.key).cloned().unwrap_or_else(|| f.clone())).collect();
         self.outputs =
             fresh.outputs.iter().map(|f| self.outputs.iter().find(|x| x.key == f.key).cloned().unwrap_or_else(|| f.clone())).collect();
-        if self.loopback.as_ref().is_some_and(|m| self.mix_idx(m).is_none() && image::computer_pair_codes(p, m).is_none()) {
+        if self.loopback.as_ref().is_some_and(|m| self.mix_idx(m).is_none() && p.computer_pair_codes(m).is_none()) {
             self.loopback = fresh.loopback.clone();
         }
         self.fkeys.resize(fresh.fkeys.len(), FKey::Scroll);
@@ -585,15 +619,18 @@ impl Desk {
             // Through the knob what is heard is after Mute speakers, Quieter
             // and the speaker switch: an output that switches to a bypass
             // starts from that, not from the knob's own position.
-            if output == "phones" {
+            let def = p.output(output);
+            if def.is_some_and(|x| x.kind == OutKind::Phones) {
                 return if m.phones_mute { OFF_DB } else { m.phones };
             }
-            let switched_off = (output == "alt" && !m.alt) || (output == "speakers" && m.alt);
+            let role = def.map_or(MonitorRole::None, |x| x.monitor_role);
+            let alt = role == MonitorRole::Alt;
+            let switched_off = (alt && !m.alt) || (role == MonitorRole::Main && m.alt);
             if m.cut || switched_off {
                 return OFF_DB;
             }
             // Second speakers play after their trim (protocol §8).
-            let trim = if output == "alt" { m.alt_trim } else { 0.0 };
+            let trim = if alt { m.alt_trim } else { 0.0 };
             let level = m.level + trim + if m.dim { m.dim_depth } else { 0.0 };
             return if m.level <= OFF_DB { OFF_DB } else { level.max(OFF_DB) };
         }

@@ -44,7 +44,7 @@ wrote, not what is audible (protocol §4).
 - What the product does → `docs/spec.md`
 - iD14 MKII protocol, safe list, hardware status of each code →
   `docs/protocol-id14mk2.md`
-- Profile schema; iD14, iD4, iD44 MKII profiles → `docs/profiles.md`
+- Profile schema; the iD14 MKII profile → `docs/profiles.md`
 - Window mockup → the claude.ai artifact
   https://claude.ai/artifact/NFJXfmSyy2eZpbk8rTrUjs (pages Main, Main900,
   Matrix, Inputs, Device, Menus, OutputSource, ChangedOutside, Error,

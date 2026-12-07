@@ -144,6 +144,37 @@ pub enum Stage {
     Restarting,
 }
 
+impl Stage {
+    /// What the update is doing, as every client says it.
+    pub fn words(&self) -> &'static str {
+        match self {
+            Stage::Downloading => "Downloading",
+            Stage::Entering => "Switching the interface to update mode",
+            Stage::Writing { .. } => "Writing",
+            Stage::Checking { .. } => "Checking what was written",
+            Stage::Reverting => "Deleting the update",
+            Stage::Restarting => "Restarting the interface",
+        }
+    }
+
+    /// The stage in a line of text, with tens of percent where it counts:
+    /// a line per block would scroll a terminal away.
+    pub fn line(&self) -> String {
+        match self.progress() {
+            Some(f) => format!("{} {}%", self.words(), (f * 10.0) as u32 * 10),
+            None => self.words().into(),
+        }
+    }
+
+    /// How far a stage that counts is, 0 to 1.
+    pub fn progress(&self) -> Option<f32> {
+        match self {
+            Stage::Writing { done, total } | Stage::Checking { done, total } => Some(*done as f32 / (*total).max(1) as f32),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum DfuError {
     #[error("the interface did not come back within {} s", ENUMERATE.as_secs())]
@@ -385,8 +416,8 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use super::*;
-    use crate::firmware::container::{padded_payload, sample_payload};
     use crate::sim::SimCard;
+    use crate::sim::fixtures::{padded_payload, sample_payload};
 
     fn run<T>(card: &SimCard, f: impl FnOnce(&mut Updater) -> T) -> (T, Vec<Stage>) {
         let mut port = SimPort(Arc::new(Mutex::new(vec![card.clone()])));

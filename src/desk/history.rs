@@ -102,7 +102,7 @@ fn keep_momentary(d: &mut Desk, from: &Desk) {
     m.level_origin = f.level_origin;
     m.phones = f.phones;
     m.phones_origin = f.phones_origin;
-    m.knob_last = f.knob_last.clone();
+    m.knob_last = f.knob_last;
     m.talkback = f.talkback;
     m.solo = f.solo.clone();
 }

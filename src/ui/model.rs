@@ -2,8 +2,10 @@
 //! logic of the mockup (the claude.ai artifact named in `docs/spec.md` §8)
 //! without iced, so it is tested here rather than in pixels.
 
+use crate::desk::fmt;
+use crate::desk::is_off;
 use crate::desk::{Desk, Listen, OFF_DB, Optical, Origin, OutSource, Side};
-use crate::profile::{BusKind, InputKind, OutKind, Profile};
+use crate::profile::{BusKind, InputKind, MonitorRole, OutKind, Profile};
 
 pub use super::theme::Led;
 
@@ -46,32 +48,6 @@ pub fn meter_pos(db: f32) -> f32 {
     ((db + 66.0) / 66.0).clamp(0.0, 1.0)
 }
 
-pub fn fmt_level(db: f32) -> String {
-    if db <= -89.95 {
-        "−∞".into()
-    } else if db >= 0.05 {
-        format!("+{db:.1}")
-    } else if db <= -0.05 {
-        format!("−{:.1}", -db)
-    } else {
-        "0.0".into()
-    }
-}
-
-/// A level as a text field starts it: ASCII, so it can be edited.
-pub fn edit_text(db: f32) -> String {
-    if db <= -89.95 { "-inf".into() } else { format!("{db:.1}") }
-}
-
-/// Typed input: `-6`, `−6`, `-inf`, `0`.
-pub fn parse_level(s: &str) -> Option<f32> {
-    let t = s.trim().replace('−', "-").replace(',', ".");
-    if matches!(t.as_str(), "-inf" | "-∞" | "inf" | "off") {
-        return Some(OFF_DB);
-    }
-    t.parse::<f32>().ok().filter(|x| x.is_finite())
-}
-
 pub fn mix_letter(p: &Profile, k: usize) -> char {
     match p.file.buses[k].kind {
         BusKind::Main => 'M',
@@ -81,7 +57,7 @@ pub fn mix_letter(p: &Profile, k: usize) -> char {
 
 /// The mixes the window shows: Main and the cue mixes.
 pub fn mixes(p: &Profile) -> usize {
-    p.file.buses.iter().take_while(|b| b.kind != BusKind::Loopback).count()
+    p.file.buses.len()
 }
 
 // ---- where a mix goes -------------------------------------------------------
@@ -110,7 +86,7 @@ fn soloed<'a>(p: &Profile, d: &'a Desk, output: &str) -> Option<&'a str> {
 /// speakers.
 fn outputs<'a>(p: &'a Profile, d: &'a Desk) -> Vec<(&'a crate::desk::OutputState, &'a crate::profile::Output)> {
     let mut v: Vec<_> = d.outputs.iter().filter(|o| o.visible).filter_map(|o| Some((o, p.output(&o.key)?))).collect();
-    v.sort_by_key(|(o, def)| (def.kind != OutKind::Phones, o.key == "alt"));
+    v.sort_by_key(|(_, def)| (def.kind != OutKind::Phones, def.monitor_role == MonitorRole::Alt));
     v
 }
 
@@ -285,14 +261,14 @@ pub fn output_rows(p: &Profile, d: &Desk, editing: usize) -> Vec<OutputRow> {
         };
         // Mute speakers, Quieter and Second speakers act on the monitor
         // feed only (protocol §8): an output past the knob ignores them.
-        let is_off = !bypass && ((o.key == "alt" && !m.alt) || (o.key == "speakers" && m.alt));
+        let unselected = !bypass && ((o.key == "alt" && !m.alt) || (o.key == "speakers" && m.alt));
         let vol = if phones { m.phones } else { m.level };
         let vol_known = if phones { m.phones_origin } else { m.level_origin };
-        let why = if is_off {
+        let why = if unselected {
             None
         } else if (!phones && !bypass && m.cut) || (phones && m.phones_mute) {
             Some("muted".to_string())
-        } else if !bypass && vol <= -59.5 && vol_known != Origin::Unknown && vol_known != Origin::Knob {
+        } else if !bypass && is_off(vol) && vol_known != Origin::Unknown && vol_known != Origin::Knob {
             Some("volume −∞".to_string())
         } else if let Some(k) = heard_mix.filter(|k| d.mix_empty(p, *k)) {
             Some(format!("{} is empty", d.mixes[k].name))
@@ -303,7 +279,7 @@ pub fn output_rows(p: &Profile, d: &Desk, editing: usize) -> Vec<OutputRow> {
         if solo.is_some() {
             words.push_str(" (solo)");
         }
-        let (sub, led) = if is_off {
+        let (sub, led) = if unselected {
             ("off".to_string(), Led::Off)
         } else if let Some(w) = &why {
             (w.clone(), if w == "muted" { Led::Bad } else { Led::Warn })
@@ -322,7 +298,7 @@ pub fn output_rows(p: &Profile, d: &Desk, editing: usize) -> Vec<OutputRow> {
             }
             (marks.join(" · "), Led::On)
         };
-        let silent = is_off || why.is_some();
+        let silent = unselected || why.is_some();
         rows.push(OutputRow {
             key: o.key.clone(),
             name: def.label.clone(),
@@ -358,7 +334,7 @@ pub fn output_rows(p: &Profile, d: &Desk, editing: usize) -> Vec<OutputRow> {
 }
 
 fn master_off(p: &Profile, d: &Desk, k: usize) -> bool {
-    p.file.buses[k].master.as_ref().is_some_and(|m| m.audible) && d.mixes[k].master <= -89.95
+    p.file.buses[k].master.as_ref().is_some_and(|m| m.audible) && is_off(d.mixes[k].master)
 }
 
 /// The status line: where the edited mix is heard.
@@ -557,7 +533,7 @@ pub fn talk_note(p: &Profile, d: &Desk, dropped: Option<&str>, rate: Option<u32>
         let why = if d.optical == Optical::Spdif && p.input(k).is_some_and(|i| i.kind == InputKind::Digital) {
             "in S/PDIF".to_string()
         } else {
-            rate.map(|r| format!("at {}", crate::ipc::khz(r))).unwrap_or_else(|| "now".into())
+            rate.map(|r| format!("at {}", fmt::khz(r))).unwrap_or_else(|| "now".into())
         };
         return (format!("No {name} {why}: source set to none"), true);
     }
@@ -643,7 +619,7 @@ pub fn input_groups(p: &Profile, d: &Desk, rate: Option<u32>, optical_signal: Op
                 if hw { "phantom power is a switch on the unit".to_string() } else { String::new() }
             }
             InputKind::Digital => match optical_signal {
-                Some(r) => format!("{}, signal at {}", d.optical.label(), crate::ipc::khz(r)),
+                Some(r) => format!("{}, signal at {}", d.optical.label(), fmt::khz(r)),
                 None => format!("{}, no signal", d.optical.label()),
             },
             InputKind::Daw => "apps see these as outputs".to_string(),
@@ -708,7 +684,7 @@ pub fn input_groups(p: &Profile, d: &Desk, rate: Option<u32>, optical_signal: Op
             let why = if d.optical == Optical::Spdif {
                 "absent in S/PDIF mode · ADAT brings them back (Device → Optical input)".to_string()
             } else {
-                format!("not available at {}", rate.map(crate::ipc::khz).unwrap_or_default())
+                format!("not available at {}", rate.map(fmt::khz).unwrap_or_default())
             };
             lines.push(InputLine::Gone { label, why });
         }
@@ -722,8 +698,7 @@ pub fn input_groups(p: &Profile, d: &Desk, rate: Option<u32>, optical_signal: Op
 /// Who plays into or records from the node of this input or pair.
 pub fn apps(pw: Option<&crate::ipc::PipeWireStatus>, key: &str) -> Option<String> {
     let pw = pw?;
-    let name = format!("{}{key}", crate::pwnodes::PREFIX);
-    let n = pw.nodes.iter().find(|n| n.name == name)?;
+    let n = pw.nodes.iter().find(|n| n.key == key)?;
     Some(if n.apps.is_empty() { "—".into() } else { n.apps.join(", ") })
 }
 
@@ -732,23 +707,20 @@ pub fn apps(pw: Option<&crate::ipc::PipeWireStatus>, key: &str) -> Option<String
 /// The clock part of the status line: «48 kHz · Internal clock», or the
 /// rate alone when a message of §6.6 takes the clock's place.
 pub fn clock_line(c: &crate::ipc::ClockStatus) -> String {
-    if c.message.is_some() { crate::ipc::khz(c.rate) } else { format!("{} · {} clock", crate::ipc::khz(c.rate), c.in_use.label()) }
+    if c.message.is_some() { fmt::khz(c.rate) } else { format!("{} · {} clock", fmt::khz(c.rate), c.in_use.label()) }
 }
 
 /// What PipeWire shows that the mixer makes go wrong (spec §7): sound into
 /// a pair no mix carries, or a program recording a mix with the mics in it.
 pub fn pipewire_hint(p: &Profile, d: &Desk, pw: &crate::ipc::PipeWireStatus) -> Option<String> {
-    let apps = |key: &str| {
-        let name = format!("{}{key}", crate::pwnodes::PREFIX);
-        pw.nodes.iter().find(|n| n.name == name).map(|n| n.apps.join(", ")).filter(|a| !a.is_empty())
-    };
+    let apps = |key: &str| pw.nodes.iter().find(|n| n.key == key).map(|n| n.apps.join(", ")).filter(|a| !a.is_empty());
     // A linked pair sounds by its left input's sends. A solo on Main does
     // not take a pair out of the mix.
     let open = |i: usize, m: usize| {
         let st = &d.inputs[d.input_idx(d.leader(p, &d.inputs[i].key)).unwrap_or(i)];
-        !st.mute && st.sends[m].sounds() && d.mixes[m].master > OFF_DB
+        !st.mute && st.sends[m].sounds() && !is_off(d.mixes[m].master)
     };
-    let heard = |i: usize, m: usize| d.audible(p, &d.inputs[i].key, m) && d.mixes[m].master > OFF_DB;
+    let heard = |i: usize, m: usize| d.audible(p, &d.inputs[i].key, m) && !is_off(d.mixes[m].master);
     for pair in &p.file.pairs {
         let Some(who) = apps(&pair.key) else { continue };
         let ins: Vec<usize> = pair.inputs.iter().filter_map(|k| d.input_idx(k)).collect();
@@ -789,7 +761,7 @@ pub fn speakers_label(d: &Desk) -> (String, String) {
     if m.alt {
         heard += m.alt_trim;
     }
-    let v = if m.level <= -89.95 { "−∞".to_string() } else { format!("{}", heard.round() as i32).replace('-', "−") };
+    let v = if is_off(m.level) { fmt::level(m.level) } else { fmt::whole(heard) };
     (v, if m.dim_applied() { "dB · quieter".into() } else { "dB".into() })
 }
 
@@ -810,10 +782,10 @@ pub fn phones_label(d: &Desk) -> (String, String, [&'static str; 2]) {
         ("MUTE".to_string(), String::new())
     } else if !phones_known(d) {
         ("– –".to_string(), String::new())
-    } else if m.phones <= -89.95 {
+    } else if is_off(m.phones) {
         ("−∞".to_string(), "dB".to_string())
     } else {
-        (fmt_level(m.phones), "dB".to_string())
+        (fmt::level(m.phones), "dB".to_string())
     };
     (v, unit, lines)
 }
@@ -896,7 +868,7 @@ mod tests {
     use crate::desk::ops::{Op, apply};
     use crate::profile::by_model;
 
-    fn desk() -> (Profile, Desk) {
+    fn desk() -> (std::sync::Arc<Profile>, Desk) {
         let p = by_model("id14mk2").unwrap();
         let mut d = Desk::factory(&p);
         d.monitor.level = -20.0;
@@ -915,14 +887,6 @@ mod tests {
         assert_eq!(fader_db(0.0), OFF_DB);
         assert_eq!(fader_pos(0.0), 0.8);
         assert_eq!(fader_db(0.801), 0.0, "snaps onto 0 dB");
-        assert_eq!(parse_level("−6"), Some(-6.0));
-        assert_eq!(parse_level("-inf"), Some(OFF_DB));
-        assert_eq!(parse_level("x"), None);
-        assert_eq!(fmt_level(OFF_DB), "−∞");
-        assert_eq!(fmt_level(-8.0), "−8.0");
-        assert_eq!(fmt_level(0.0), "0.0");
-        assert_eq!(fmt_level(2.0), "+2.0");
-        assert_eq!(edit_text(OFF_DB), "-inf");
     }
 
     #[test]
@@ -1110,7 +1074,8 @@ mod tests {
         let p = by_model("id14mk2").unwrap();
         let mut d = Desk::factory(&p);
         let node = |key: &str, app: &str| PipeWireNode {
-            name: format!("{}{key}", crate::pwnodes::PREFIX),
+            key: key.to_string(),
+            name: String::new(),
             wanted: String::new(),
             running: Some(String::new()),
             apps: vec![app.to_string()],

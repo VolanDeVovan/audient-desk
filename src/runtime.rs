@@ -72,7 +72,7 @@ pub fn clear_stale_halt_markers(present: &[String]) {
     }
 }
 
-/// Exclusive lock held by whoever talks to the cards: the daemon or `lab`.
+/// Exclusive lock held by whoever talks to the card: the daemon or `lab`.
 /// A second reader of the event flags would steal them (protocol §11).
 pub struct Lock {
     _file: File,

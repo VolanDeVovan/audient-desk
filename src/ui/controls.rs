@@ -14,6 +14,7 @@ use iced::{Color, Pixels, Point, Rectangle, Renderer, Size, Theme, alignment, ke
 use super::model::{fader_db, fader_pos, meter_pos};
 use super::theme::{self, CLIP, CTL, HOT, LINE, LINE2, MONO, MONO5, OK, PANEL, TX, TX2, TX3, UI, WELL};
 use crate::desk::OFF_DB;
+use crate::desk::is_off;
 
 const DOUBLE_CLICK: Duration = Duration::from_millis(350);
 /// Pixels of touchpad scroll that make one wheel step.
@@ -45,7 +46,7 @@ pub fn step_db(db: f32, up: bool, mods: keyboard::Modifiers, max: f32) -> f32 {
         return if up { (-60.0f32).min(max) } else { OFF_DB };
     }
     let v = ((db + if up { size } else { -size }) * 10.0).round() / 10.0;
-    if v < -89.95 { OFF_DB } else { v.min(max) }
+    if is_off(v) { OFF_DB } else { v.min(max) }
 }
 
 /// One wheel event as at most one step. A notch is a step; a touchpad

@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::{ALT_TRIM, Clock, Desk, FKey, Listen, OFF_DB, Optical, Origin, OutSource, SEND_MAX_DB, Send, Side};
+use super::{ALT_TRIM, Clock, Desk, FKey, Listen, OFF_DB, Optical, Origin, OutSource, SEND_MAX_DB, Send, Side, fmt};
 use crate::profile::{BusKind, InputKind, OutKind, Profile};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -185,9 +185,9 @@ impl Op {
 
     pub fn describe(&self) -> String {
         match self {
-            Op::SendLevel { input, mix, db } => format!("{input} in {mix}: {}", fmt_db(*db)),
-            Op::SendPan { input, mix, pan } => format!("{input} pan in {mix}: {}", fmt_pan(*pan)),
-            Op::Master { mix, db } => format!("{mix} master: {}", fmt_db(*db)),
+            Op::SendLevel { input, mix, db } => format!("{input} in {mix}: {}", fmt::db(*db)),
+            Op::SendPan { input, mix, pan } => format!("{input} pan in {mix}: {}", fmt::pan(*pan)),
+            Op::Master { mix, db } => format!("{mix} master: {}", fmt::db(*db)),
             Op::OutputSource { output, .. } => format!("{output} source"),
             Op::SendOn { input, mix, on } => format!("{input} in {mix}: {}", on_off(*on)),
             Op::Mute { input, on } => format!("{input} mute: {}", on_off(*on)),
@@ -198,16 +198,16 @@ impl Op {
             Op::Stereo { pair, on } => format!("{pair}: {}", if *on { "stereo pair" } else { "1 channel" }),
             Op::SumToMono { pair, on } => format!("{pair} sum to mono: {}", on_off(*on)),
             Op::Loopback { mix } => format!("Apps record: {}", mix.as_deref().map_or("mics only".into(), |m| format!("mics + {m}"))),
-            Op::MonitorLevel { db } => format!("Speakers: {}", fmt_db(*db)),
-            Op::PhonesLevel { db } => format!("Headphones: {}", fmt_db(*db)),
+            Op::MonitorLevel { db } => format!("Speakers: {}", fmt::db(*db)),
+            Op::PhonesLevel { db } => format!("Headphones: {}", fmt::db(*db)),
             Op::MonitorStep { .. } => "Speakers volume".into(),
             Op::PhonesStep { .. } => "Headphones volume".into(),
             Op::PhonesMute { on } => format!("Headphones mute: {}", on_off(*on)),
             Op::Dim { on } => format!("Quieter: {}", on_off(*on)),
-            Op::DimDepth { db } => format!("Quieter by {}", fmt_db(*db)),
+            Op::DimDepth { db } => format!("Quieter by {}", fmt::db(*db)),
             Op::Cut { on } => format!("Mute speakers: {}", on_off(*on)),
             Op::Alt { on } => format!("Second speakers: {}", on_off(*on)),
-            Op::AltTrim { db } => format!("Second speakers trim: {}", fmt_db(*db)),
+            Op::AltTrim { db } => format!("Second speakers trim: {}", fmt::db(*db)),
             Op::Listen { mode } => format!("Speakers play {}", mode.label()),
             Op::Talkback { on } => format!("Talkback: {}", on_off(*on)),
             Op::TalkbackSource { input } => format!("Talkback source: {}", input.as_deref().unwrap_or("none")),
@@ -224,34 +224,6 @@ impl Op {
 
 fn on_off(on: bool) -> &'static str {
     if on { "on" } else { "off" }
-}
-
-pub fn fmt_db(db: f32) -> String {
-    if super::is_off(db) { "−∞".into() } else { format!("{db:+.1} dB").replace('-', "−") }
-}
-
-/// Pan as text: `L30`, `C`, `R100` (spec §8.6).
-pub fn fmt_pan(pan: f32) -> String {
-    let v = (pan * 100.0).round() as i32;
-    match v {
-        0 => "C".into(),
-        v if v < 0 => format!("L{}", -v),
-        v => format!("R{v}"),
-    }
-}
-
-pub fn parse_pan(s: &str) -> Option<f32> {
-    let s = s.trim().to_ascii_uppercase();
-    if s == "C" || s == "0" {
-        return Some(0.0);
-    }
-    let (sign, rest) = match s.split_at(1) {
-        ("L", r) => (-1.0, r),
-        ("R", r) => (1.0, r),
-        _ => return s.parse::<f32>().ok().filter(|v| (-100.0..=100.0).contains(v)).map(|v| v / 100.0),
-    };
-    let v: f32 = rest.trim().parse().ok()?;
-    (0.0..=100.0).contains(&v).then_some(sign * v / 100.0)
 }
 
 pub(crate) fn level(db: f32, max: f32) -> f32 {
@@ -316,7 +288,7 @@ fn apply_inner(p: &Profile, d: &mut Desk, op: &Op) -> Result<(), OpError> {
         Op::MixSolo { mix } => {
             if let Some(m) = mix {
                 let b = p.bus(m).ok_or_else(|| unknown("mix", m))?;
-                if b.kind != BusKind::Cue || super::image::solo_code(p, m).is_none() {
+                if b.kind != BusKind::Cue || p.solo_code(m).is_none() {
                     return Err(OpError::Invalid(format!("{} cannot be soloed", d.mix_name(m))));
                 }
                 // One thing soloed at a time: the input solos go (spec §8.2).
@@ -389,7 +361,7 @@ fn apply_inner(p: &Profile, d: &mut Desk, op: &Op) -> Result<(), OpError> {
         Op::OutputSource { output, source, confirmed } => {
             let def = p.output(output).ok_or_else(|| unknown("output", output))?;
             validate_source(p, def.kind, source)?;
-            if super::image::out_codes(p, output, source).is_none() {
+            if source.codes(p, output).is_none() {
                 return Err(OpError::Invalid(format!("{output} cannot play this source on this model")));
             }
             let cur = d.output(output).unwrap().source.clone();
@@ -415,7 +387,7 @@ fn apply_inner(p: &Profile, d: &mut Desk, op: &Op) -> Result<(), OpError> {
             // A mix or a Computer pair (spec §8.2).
             if let Some(m) = mix
                 && d.mix_idx(m).is_none()
-                && super::image::computer_pair_codes(p, m).is_none()
+                && p.computer_pair_codes(m).is_none()
             {
                 return Err(unknown("mix or computer pair", m));
             }
@@ -565,7 +537,7 @@ pub fn check_first_run(p: &Profile, d: &mut Desk) -> Result<(), OpError> {
     for o in &d.outputs {
         let def = p.output(&o.key).ok_or_else(|| unknown("output", &o.key))?;
         validate_source(p, def.kind, &o.source)?;
-        if super::image::out_codes(p, &o.key, &o.source).is_none() {
+        if o.source.codes(p, &o.key).is_none() {
             return Err(OpError::Invalid(format!("{} cannot play this source on this model", o.key)));
         }
         if Desk::bypasses_knob(p, &o.key, &o.source) {
@@ -597,13 +569,7 @@ fn clean_name(name: &str) -> Result<String, OpError> {
 }
 
 fn validate_source(p: &Profile, _kind: OutKind, source: &OutSource) -> Result<(), OpError> {
-    let cue = |m: &str| -> Result<(), OpError> {
-        let b = p.bus(m).ok_or_else(|| unknown("mix", m))?;
-        if b.kind == BusKind::Loopback {
-            return Err(OpError::Invalid("the loop-back mix goes to the computer only".into()));
-        }
-        Ok(())
-    };
+    let cue = |m: &str| -> Result<(), OpError> { p.bus(m).map(|_| ()).ok_or_else(|| unknown("mix", m)) };
     match source {
         OutSource::Mix(m) => cue(m)?,
         OutSource::Direct(pk) => {

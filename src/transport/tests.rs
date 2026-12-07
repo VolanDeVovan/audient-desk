@@ -6,7 +6,7 @@ use crate::protocol::{Request, db_bytes};
 use crate::sim::SimCard;
 
 fn profile() -> Arc<Profile> {
-    Arc::new(by_model("id14mk2").unwrap())
+    by_model("id14mk2").unwrap()
 }
 
 fn link(card: &SimCard, gate: WriteGate) -> Link {
@@ -211,7 +211,7 @@ fn a_confirmation_lasts_one_request() {
 #[test]
 fn every_modelled_register_is_a_write_target() {
     let p = profile();
-    let targets = super::write_targets(&p);
+    let targets = p.write_targets();
     for def in p.reg_defs() {
         let Some(r) = p.reg(def) else { continue };
         if r.writable {
@@ -237,7 +237,7 @@ fn read_only_modes() {
 #[test]
 fn write_targets_cover_the_known_shapes() {
     let p = profile();
-    let t = write_targets(&p);
+    let t = p.write_targets();
     let find = |unit, cs| t.iter().find(|x| x.unit == unit && x.cs == cs).unwrap();
     assert_eq!(find(0x0a, 2).cns, vec![5, 6]);
     assert_eq!(find(0x3c, 1).cns.len(), 96);

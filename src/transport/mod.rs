@@ -8,8 +8,8 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use crate::profile::Profile;
 use crate::profile::Refusal;
-use crate::profile::{Profile, writable};
 use crate::protocol::{Dir, Request, Setup};
 
 /// The raw USB side: a real device or the simulator. It sends whatever it
@@ -140,7 +140,7 @@ impl Link {
     /// Let exactly the next request through even if its code is not
     /// verified, when it is the same request. Only registers the profile
     /// models qualify; clock, rate, optical mode and the other registers
-    /// in [`never_on_real_card`] never do. The safe list and value ranges
+    /// in [`Profile::lab_never`] never do. The safe list and value ranges
     /// still apply.
     pub fn allow_unverified_once(&mut self, req: Request) {
         self.allow_once = Some(req);
@@ -160,11 +160,11 @@ impl Link {
             return Err(Refusal::NothingAllowed);
         }
         self.profile.safe.check(req)?;
-        if req.dir == Dir::Set && self.gate == WriteGate::VerifiedOnly && !write_verified(&self.profile, req) {
+        if req.dir == Dir::Set && self.gate == WriteGate::VerifiedOnly && !self.profile.write_verified(req) {
             // A `lab` confirmation lets one unverified write through, but
             // never one that changes the clock, the rate or the optical mode
             // (AGENTS.md rule 3).
-            let confirmed = self.allow_once.as_ref() == Some(req) && is_write_target(&self.profile, req) && !never_on_real_card(req);
+            let confirmed = self.allow_once.as_ref() == Some(req) && self.profile.is_write_target(req) && !self.profile.lab_never(req);
             if !confirmed {
                 return Err(Refusal::NotVerified);
             }
@@ -233,115 +233,6 @@ impl Link {
         }
         self.halted = Some(why);
     }
-}
-
-/// Clock source, sample rate, optical mode, the mixer input selector and
-/// the line-output and input volume shadows: a `lab` confirmation never
-/// reaches them (AGENTS.md rule 3). The daemon writes the clock selector and
-/// the optical mode as verified codes, under the rules of spec §6.6.
-pub fn never_on_real_card(req: &Request) -> bool {
-    matches!(req.unit, 0x01 | 0x28 | 0x29 | 0x2c | 0x32)
-        || (req.unit == 0x3e && req.cs != 6)
-        || (req.unit == 0x0a && req.cn <= 4)
-        || (req.unit == 0x0b && matches!(req.cs, 1 | 2))
-}
-
-fn is_write_target(profile: &Profile, req: &Request) -> bool {
-    write_targets(profile).iter().any(|t| t.unit == req.unit && t.cs == req.cs && t.cns.contains(&req.cn))
-}
-
-/// Is this SET a register and value the profile marks as verified?
-pub fn write_verified(profile: &Profile, req: &Request) -> bool {
-    let Some(target) = write_targets(profile).into_iter().find(|t| t.unit == req.unit && t.cs == req.cs && t.cns.contains(&req.cn)) else {
-        return false;
-    };
-    if !target.writable {
-        return false;
-    }
-    if target.routing {
-        return req.data.first().is_some_and(|c| profile.code_writable(*c));
-    }
-    target.only.as_ref().is_none_or(|v| *v == req.data)
-}
-
-/// A register the daemon may write, with the channels it covers.
-#[derive(Debug, Clone)]
-pub struct WriteTarget {
-    pub unit: u8,
-    pub cs: u8,
-    pub cns: Vec<u8>,
-    pub writable: bool,
-    /// The value is a routing code with its own verification status.
-    pub routing: bool,
-    /// The one value verified for it; any other is an unverified write.
-    pub only: Option<Vec<u8>>,
-}
-
-pub fn write_targets(profile: &Profile) -> Vec<WriteTarget> {
-    let f = &profile.file;
-    let mut out = Vec::new();
-    let mut push = |def: &Option<crate::profile::RegDef>, cns: Vec<u8>, routing: bool| {
-        if let Some(d) = def
-            && let Some(unit) = profile.unit(&d.unit)
-        {
-            out.push(WriteTarget { unit, cs: d.cs, cns, writable: writable(&d.verified), routing, only: None });
-        }
-    };
-    let cells = u8::try_from(f.inputs.len() * f.buses.len() * 2).unwrap_or(u8::MAX);
-    push(&f.matrix, (0..cells).collect(), false);
-    let masters = |audible: bool| -> Vec<u8> {
-        f.buses.iter().filter_map(|b| b.master.as_ref()).filter(|m| m.audible == audible).flat_map(|m| m.cn).collect()
-    };
-    push(&f.bus_master, masters(true), false);
-    let held = masters(false);
-    if !held.is_empty() {
-        push(&f.bus_master, held.clone(), false);
-    }
-    push(&f.routing.out_reg, f.outputs.iter().flat_map(|o| o.channels().to_vec()).collect(), true);
-    push(&f.routing.rec_reg, (0..f.routing.rec.channels).collect(), true);
-    let m = &f.monitor;
-    for def in [
-        &m.level,
-        &m.cut,
-        &m.dim,
-        &m.dim_depth,
-        &m.alt,
-        &m.alt_trim,
-        &m.mono,
-        &m.mono_mode,
-        &m.polarity,
-        &m.talkback,
-        &m.talkback_src,
-        &m.cue_solo,
-    ] {
-        let cn = def.as_ref().and_then(|d| d.cn).unwrap_or(0);
-        push(def, vec![cn], false);
-    }
-    // Phones k sit on CN base + 2k; the pair repeats the write on CN + 1.
-    for def in [&m.phones_level, &m.phones_mute] {
-        let base = def.as_ref().and_then(|d| d.cn).unwrap_or(0);
-        let cns = f.outputs.iter().filter_map(|o| o.phones_index).flat_map(|k| [base + 2 * k, base + 2 * k + 1]).collect();
-        push(def, cns, false);
-    }
-    // Only the channels that have the switch: a verified register is
-    // verified on those (the boost on Mic 1 and 2).
-    let in_cns = |has: fn(&crate::profile::Caps) -> bool| f.inputs.iter().filter(|i| has(&i.caps)).filter_map(|i| i.input_fu_cn).collect();
-    push(&f.input_controls.polarity, in_cns(|c| c.polarity.get() == Some(true)), false);
-    push(&f.input_controls.gain, in_cns(|c| c.boost), false);
-    push(&f.function_keys.reg, (0..f.function_keys.count).collect(), false);
-    if let Some(o) = &f.optical {
-        push(&Some(o.reg.clone()), vec![o.reg.cn.unwrap_or(0)], false);
-    }
-    if let Some(c) = &f.clock {
-        push(&Some(c.selector.clone()), vec![c.selector.cn.unwrap_or(0)], false);
-    }
-    // A master that is not one (Main's) is held at 0 dB: nothing else is
-    // verified on it (protocol §3).
-    let master = f.bus_master.as_ref().map(|d| (profile.unit(&d.unit), d.cs));
-    if let Some(t) = out.iter_mut().find(|t| !held.is_empty() && t.cns == held && master == Some((Some(t.unit), t.cs))) {
-        t.only = Some(crate::protocol::db_bytes(0.0));
-    }
-    out
 }
 
 #[cfg(test)]

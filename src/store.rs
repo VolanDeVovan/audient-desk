@@ -26,10 +26,6 @@ pub struct DeviceFile {
     /// The desk the first run wrote: what Reset returns to (spec §8.5).
     #[serde(default)]
     pub first_run_desk: Option<Desk>,
-    /// The USB port of the card this file belongs to when the card has no
-    /// serial number, so that another card of the model never takes it.
-    #[serde(default)]
-    pub port: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -87,8 +83,10 @@ impl Store {
         &self.root
     }
 
-    pub fn device_path(&self, model: &str, id: &str) -> PathBuf {
-        self.root.join("devices").join(format!("{model}-{id}.toml"))
+    /// The state of the model's card: the driver serves one card, so one
+    /// file per model is all there is.
+    pub fn device_path(&self, model: &str) -> PathBuf {
+        self.root.join("devices").join(format!("{model}-default.toml"))
     }
 
     pub fn presets_dir(&self, model: &str) -> PathBuf {
@@ -103,24 +101,16 @@ impl Store {
         self.root.join("settings.toml")
     }
 
-    pub fn load_device(&self, p: &Profile, id: &str) -> Loaded<DeviceFile> {
-        let mut l: Loaded<DeviceFile> = load(&self.device_path(p.model(), id), |f: &DeviceFile| f.schema == SCHEMA && f.model == p.model());
+    pub fn load_device(&self, p: &Profile) -> Loaded<DeviceFile> {
+        let mut l: Loaded<DeviceFile> = load(&self.device_path(p.model()), |f: &DeviceFile| f.schema == SCHEMA && f.model == p.model());
         if let Some(f) = &mut l.value {
             f.desk.reconcile(p);
         }
         l
     }
 
-    /// The port a state file was written for, read without judging the
-    /// rest of the file: an unreadable one is reported when it is loaded.
-    pub fn device_port(&self, p: &Profile, id: &str) -> Option<String> {
-        let text = std::fs::read_to_string(self.device_path(p.model(), id)).ok()?;
-        let t: toml::Table = toml::from_str(&text).ok()?;
-        t.get("port")?.as_str().map(str::to_string)
-    }
-
-    pub fn save_device(&self, p: &Profile, id: &str, f: &DeviceFile) -> Result<(), StoreError> {
-        save(&self.device_path(p.model(), id), f)
+    pub fn save_device(&self, p: &Profile, f: &DeviceFile) -> Result<(), StoreError> {
+        save(&self.device_path(p.model()), f)
     }
 
     pub fn load_settings(&self) -> Loaded<Settings> {
@@ -265,10 +255,9 @@ mod tests {
             preset: Some("Call".into()),
             desk,
             first_run_desk: None,
-            port: None,
         };
-        s.save_device(&p, "default", &f).unwrap();
-        let l = s.load_device(&p, "default");
+        s.save_device(&p, &f).unwrap();
+        let l = s.load_device(&p);
         assert_eq!(l.value.unwrap(), f);
         assert!(l.broken.is_none());
         let _ = std::fs::remove_dir_all(s.root());
@@ -278,17 +267,36 @@ mod tests {
     fn broken_file_is_set_aside() {
         let p = by_model("id14mk2").unwrap();
         let s = Store::new(tmp("broken"));
-        let path = s.device_path("id14mk2", "default");
+        let path = s.device_path("id14mk2");
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, "schema = 1\ndesk = [garbage").unwrap();
-        let l = s.load_device(&p, "default");
+        let l = s.load_device(&p);
         assert!(l.value.is_none());
         let broken = l.broken.unwrap();
         assert!(broken.exists() && !path.exists());
         assert!(std::fs::read_to_string(broken).unwrap().contains("garbage"));
         // A second broken file does not overwrite the first.
         std::fs::write(&path, "x").unwrap();
-        assert_ne!(s.load_device(&p, "default").broken.unwrap(), path.with_extension("toml.broken"));
+        assert_ne!(s.load_device(&p).broken.unwrap(), path.with_extension("toml.broken"));
+        let _ = std::fs::remove_dir_all(s.root());
+    }
+
+    /// A state file as an install in use holds it; it carries a `port` key
+    /// this build does not know, which must not make the file unreadable.
+    #[test]
+    fn a_state_file_in_use_still_loads() {
+        let p = by_model("id14mk2").unwrap();
+        let s = Store::new(tmp("in-use"));
+        let path = s.device_path("id14mk2");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, include_str!("../tests/fixtures/state-id14mk2.toml")).unwrap();
+        let l = s.load_device(&p);
+        assert!(l.broken.is_none());
+        let f = l.value.unwrap();
+        assert!(f.first_run_done && f.first_run_desk.is_some());
+        assert_eq!(f.preset.as_deref(), Some("Everyday"));
+        assert_eq!(f.desk.inputs[0].sends[1].level, -8.0);
+        assert_eq!(f.desk.monitor.level, -78.0);
         let _ = std::fs::remove_dir_all(s.root());
     }
 
@@ -303,10 +311,9 @@ mod tests {
             preset: None,
             desk: Desk::factory(&p),
             first_run_desk: None,
-            port: None,
         };
-        save(&s.device_path("id14mk2", "x"), &f).unwrap();
-        assert!(s.load_device(&p, "x").value.is_none());
+        s.save_device(&p, &f).unwrap();
+        assert!(s.load_device(&p).value.is_none());
         let _ = std::fs::remove_dir_all(s.root());
     }
 

@@ -4,14 +4,18 @@
 //! of them are verified, by a test on the card or by proof from the firmware
 //! code. Everything that reaches the card is checked against it.
 
+mod routing;
 mod safe;
+mod targets;
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::sync::{Arc, LazyLock};
 
 use serde::{Deserialize, Deserializer};
 
 pub use safe::{Refusal, SafeList, SafeRow, ValueRule};
+pub use targets::WriteTarget;
 
 /// A protocol number that may not be known yet. TOML spells the unknown
 /// case as the string `"unknown"`.
@@ -198,7 +202,6 @@ pub struct DeviceInfo {
     pub tested_firmware: Vec<String>,
     pub sample_rates: Vec<u32>,
     pub control_interface: Known<u8>,
-    pub verified: bool,
     /// The card's name in PipeWire, without the `alsa_card.` prefix.
     #[serde(default)]
     pub pipewire_card: Option<String>,
@@ -318,7 +321,6 @@ pub struct Pair {
 pub enum BusKind {
     Main,
     Cue,
-    Loopback,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -347,16 +349,6 @@ pub struct Bus {
 pub enum OutKind {
     Line,
     Phones,
-    Digital,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, serde::Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum LevelKind {
-    Monitor,
-    PhonesFu,
-    HardwareKnob,
-    None,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, serde::Serialize)]
@@ -375,7 +367,6 @@ pub struct Output {
     pub hw_name: String,
     pub kind: OutKind,
     pub routing_cn: Known<Vec<u8>>,
-    pub level: LevelKind,
     pub monitor_role: MonitorRole,
     #[serde(default)]
     pub phones_index: Option<u8>,
@@ -407,8 +398,6 @@ pub struct MainCodes {
     pub line: Option<[u8; 2]>,
     #[serde(default)]
     pub phones: Option<[u8; 2]>,
-    #[serde(default)]
-    pub digital: Option<[u8; 2]>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -452,23 +441,9 @@ pub struct Routing {
     pub rec: RecRouting,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, serde::Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Knob {
-    /// One knob; panel buttons switch it between monitor and phones.
-    Shared,
-    /// Monitor knob plus a hardware knob per phones output.
-    PerOutput,
-    /// No software monitor controls at all.
-    HardwareOnly,
-}
-
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MonitorDef {
-    pub knob: Knob,
-    #[serde(default)]
-    pub buttons: Vec<String>,
     pub dim_depth_default: f32,
     #[serde(default)]
     pub level: Option<RegDef>,
@@ -608,6 +583,8 @@ pub struct ProfileFile {
 pub struct Profile {
     pub file: ProfileFile,
     pub safe: SafeList,
+    /// The registers that may be written, built from `file`.
+    targets: Vec<WriteTarget>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -618,19 +595,24 @@ pub enum ProfileError {
     Invalid { model: String, msg: String },
 }
 
-const BUILTIN: &[(&str, &str)] = &[("id14mk2", include_str!("id14mk2.toml"))];
+const SOURCES: &[(&str, &str)] = &[("id14mk2", include_str!("id14mk2.toml"))];
+
+/// The profiles built into the binary, parsed once: the tray asks for one
+/// on every menu it draws, the hub on every scan.
+static BUILTIN: LazyLock<Vec<Arc<Profile>>> =
+    LazyLock::new(|| SOURCES.iter().map(|(name, text)| Arc::new(Profile::parse(name, text).expect("built-in profile is valid"))).collect());
 
 /// All profiles built into the binary.
-pub fn builtin() -> Vec<Profile> {
-    BUILTIN.iter().map(|(name, text)| Profile::parse(name, text).expect("built-in profile is valid")).collect()
+pub fn builtin() -> &'static [Arc<Profile>] {
+    &BUILTIN
 }
 
-pub fn for_usb(vendor: u16, product: u16) -> Option<Profile> {
-    builtin().into_iter().find(|p| p.file.device.usb.vendor == vendor && p.file.device.usb.product == product)
+pub fn for_usb(vendor: u16, product: u16) -> Option<Arc<Profile>> {
+    builtin().iter().find(|p| p.file.device.usb.vendor == vendor && p.file.device.usb.product == product).cloned()
 }
 
-pub fn by_model(model: &str) -> Option<Profile> {
-    builtin().into_iter().find(|p| p.file.device.model == model)
+pub fn by_model(model: &str) -> Option<Arc<Profile>> {
+    builtin().iter().find(|p| p.file.device.model == model).cloned()
 }
 
 /// Vendor ID shared by every Audient interface.
@@ -640,7 +622,8 @@ impl Profile {
     pub fn parse(name: &str, text: &str) -> Result<Self, ProfileError> {
         let file: ProfileFile = toml::from_str(text).map_err(|e| ProfileError::Parse(name.to_string(), e))?;
         let safe = SafeList::build(&file).map_err(|msg| ProfileError::Invalid { model: name.to_string(), msg })?;
-        let p = Profile { file, safe };
+        let targets = targets::build(&file);
+        let p = Profile { file, safe, targets };
         p.validate().map_err(|msg| ProfileError::Invalid { model: name.to_string(), msg })?;
         Ok(p)
     }
@@ -755,7 +738,6 @@ impl Profile {
             let mut used: Vec<u8> = Vec::new();
             used.extend(r.out.main.line.iter().flatten());
             used.extend(r.out.main.phones.iter().flatten());
-            used.extend(r.out.main.digital.iter().flatten());
             used.extend(r.out.alt.iter().flatten());
             used.extend(r.out.cue.values().flatten());
             used.extend(r.out.mono_sum.values());
@@ -783,41 +765,7 @@ impl Profile {
 
     /// Every register definition in the profile.
     pub fn reg_defs(&self) -> Vec<&RegDef> {
-        let f = &self.file;
-        let m = &f.monitor;
-        let mut v: Vec<&RegDef> = [
-            &f.matrix,
-            &f.bus_master,
-            &f.routing.out_reg,
-            &f.routing.rec_reg,
-            &m.level,
-            &m.cut,
-            &m.dim,
-            &m.dim_depth,
-            &m.alt,
-            &m.alt_trim,
-            &m.mono,
-            &m.mono_mode,
-            &m.polarity,
-            &m.talkback,
-            &m.talkback_src,
-            &m.cue_solo,
-            &m.phones_level,
-            &m.phones_mute,
-            &f.input_controls.polarity,
-            &f.input_controls.gain,
-            &f.function_keys.reg,
-        ]
-        .into_iter()
-        .flatten()
-        .collect();
-        if let Some(o) = &f.optical {
-            v.push(&o.reg);
-        }
-        if let Some(c) = &f.clock {
-            v.push(&c.selector);
-        }
-        v
+        targets::reg_defs(&self.file)
     }
 }
 

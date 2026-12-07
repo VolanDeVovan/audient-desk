@@ -1,5 +1,5 @@
 use super::image::{self, Phase, pan_law, send_cells};
-use super::ops::{Op, OpError, apply, fmt_pan, parse_pan};
+use super::ops::{Op, OpError, apply};
 use super::preset::{self, Preset, builtin};
 use super::*;
 use crate::profile::by_model;
@@ -8,7 +8,7 @@ use crate::sim::SimCard;
 use crate::transport::{Link, Policy};
 use std::sync::Arc;
 
-fn p() -> Profile {
+fn p() -> Arc<Profile> {
     by_model("id14mk2").unwrap()
 }
 
@@ -150,13 +150,13 @@ fn output_codes_follow_the_profile() {
     assert_eq!([r(0), r(1), r(2), r(3), r(4), r(5)], [0x1b, 0x1c, 0x1d, 0x1e, 0x1f, 0x20]);
     let rec = |cn| img.get(0x34, 6, cn).unwrap()[0];
     assert_eq!((0..12).map(rec).collect::<Vec<_>>(), [6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 0x12, 0x13]);
-    assert_eq!(image::out_codes(&p, "phones", &OutSource::Sides(Side::Mono("a".into()), Side::Mono("b".into()))), Some(vec![0x19, 0x1a]));
-    assert_eq!(image::out_codes(&p, "speakers", &OutSource::Direct("computer56".into())), Some(vec![4, 5]));
-    assert_eq!(image::out_codes(&p, "speakers", &OutSource::Mix("a".into())), Some(vec![0x14, 0x15]));
+    assert_eq!(OutSource::Sides(Side::Mono("a".into()), Side::Mono("b".into())).codes(&p, "phones"), Some(vec![0x19, 0x1a]));
+    assert_eq!(OutSource::Direct("computer56".into()).codes(&p, "speakers"), Some(vec![4, 5]));
+    assert_eq!(OutSource::Mix("a".into()).codes(&p, "speakers"), Some(vec![0x14, 0x15]));
     // Each side its own source, on any output: Main keeps its own feed.
     let sides = OutSource::Sides(Side::Main, Side::Channel("computer1".into()));
-    assert_eq!(image::out_codes(&p, "speakers", &sides), Some(vec![0x1b, 0x00]));
-    assert_eq!(image::out_codes(&p, "phones", &sides), Some(vec![0x1f, 0x00]));
+    assert_eq!(sides.codes(&p, "speakers"), Some(vec![0x1b, 0x00]));
+    assert_eq!(sides.codes(&p, "phones"), Some(vec![0x1f, 0x00]));
     // A side of Main mix is Main, not its mono sum; a mic is not a side.
     for bad in [Side::Mono("main".into()), Side::Channel("mic1".into())] {
         let src = OutSource::Sides(Side::Main, bad);
@@ -187,7 +187,7 @@ fn restore_never_writes_volume() {
     let mut d = Desk::factory(&p);
     d.monitor.level = 0.0;
     d.monitor.phones = 0.0;
-    let reqs = image::build(&p, &d).full(Some((0x36, false)));
+    let reqs = image::build(&p, &d).full();
     assert!(!reqs.iter().any(|r| r.unit == 0x36 && r.cs == 0x12), "monitor level");
     assert!(!reqs.iter().any(|r| r.unit == 0x0a && r.cs == 2), "phones volume");
 }
@@ -197,7 +197,7 @@ fn full_write_follows_spec_order() {
     let p = p();
     let d = Desk::factory(&p);
     let img = image::build(&p, &d);
-    let reqs = img.full(Some((0x36, false)));
+    let reqs = img.full();
     // Record routing, the monitor section and the inputs are written
     // before anything rises. Masters and Main's cells go to −∞ before the rest of the matrix and
     // come back after the routing.
@@ -238,13 +238,13 @@ fn full_write_follows_spec_order() {
 #[test]
 fn the_image_is_what_the_simulated_card_plays() {
     // Write a desk into the simulator through the real Link and listen.
-    let p = Arc::new(p());
+    let p = p();
     let card = SimCard::new();
     let mut link = Link::simulated(card.transport(), p.clone(), Policy::Full).unwrap();
     let mut d = Desk::factory(&p);
     op(&p, &mut d, Op::SendLevel { input: "mic1".into(), mix: "a".into(), db: 0.0 });
     op(&p, &mut d, Op::OutputSource { output: "phones".into(), source: OutSource::Mix("a".into()), confirmed: false });
-    for r in image::build(&p, &d).full(Some((0x36, false))) {
+    for r in image::build(&p, &d).full() {
         link.send(&r).unwrap();
     }
     link.send(&image::phones_level(&p, -6.0)[0]).unwrap();
@@ -257,18 +257,6 @@ fn the_image_is_what_the_simulated_card_plays() {
     assert!((20.0 * card.gain(0, 10).log10() + 20.0).abs() < 0.1);
     assert_eq!(card.gain(0, 0), 0.0, "mic not in the speakers");
     assert_eq!(card.rec_gain(10, 10), 1.0, "loopback carries Main");
-}
-
-#[test]
-fn pan_text_round_trips() {
-    assert_eq!(fmt_pan(-0.3), "L30");
-    assert_eq!(fmt_pan(0.0), "C");
-    assert_eq!(fmt_pan(1.0), "R100");
-    assert_eq!(parse_pan("l30"), Some(-0.3));
-    assert_eq!(parse_pan("R100"), Some(1.0));
-    assert_eq!(parse_pan("c"), Some(0.0));
-    assert_eq!(parse_pan("R101"), None);
-    assert_eq!(parse_pan("X5"), None);
 }
 
 #[test]
@@ -391,7 +379,7 @@ fn unlinking_a_pair_keeps_every_cell() {
         let before = image::build(&p, &d);
         op(&p, &mut d, Op::Stereo { pair: "computer12".into(), on: false });
         let after = image::build(&p, &d);
-        for (x, y) in before.full(None).iter().zip(after.full(None).iter()) {
+        for (x, y) in before.full_unmuted().iter().zip(after.full_unmuted().iter()) {
             if x.unit == 0x3c {
                 assert_eq!((x.cn, &x.data), (y.cn, &y.data), "balance {pan}, summed {summed}");
             }
@@ -426,13 +414,13 @@ fn what_makes_quieter_is_written_first_and_louder_last() {
     let mut d = Desk::factory(&p);
     d.monitor.dim = true;
     d.monitor.phones_mute = true;
-    let reqs = image::build(&p, &d).full(Some((0x36, false)));
+    let reqs = image::build(&p, &d).full();
     let first_matrix = reqs.iter().position(|r| r.unit == 0x3c).unwrap();
     let at = |unit: u8, cs: u8| reqs.iter().position(|r| r.unit == unit && r.cs == cs).unwrap();
     assert!(at(0x36, 0x05) < first_matrix && at(0x0a, 0x01) < first_matrix);
     d.monitor.dim = false;
     d.monitor.phones_mute = false;
-    let reqs = image::build(&p, &d).full(Some((0x36, false)));
+    let reqs = image::build(&p, &d).full();
     let last_master = reqs.iter().rposition(|r| r.unit == 0x0c).unwrap();
     let at = |unit: u8, cs: u8| reqs.iter().position(|r| r.unit == unit && r.cs == cs).unwrap();
     assert!(at(0x36, 0x05) > last_master && at(0x0a, 0x01) > last_master);
@@ -541,7 +529,7 @@ fn talk_turns_quieter_on_in_the_image() {
     assert_eq!(img.get(0x36, 5, 0).unwrap(), &vec![1]);
     assert!(!d.monitor.dim, "the model keeps the user's Quieter");
     // The talkback source goes out before Talk.
-    let reqs = img.full(None);
+    let reqs = img.full_unmuted();
     let at = |cs: u8| reqs.iter().position(|r| r.unit == 0x36 && r.cs == cs).unwrap();
     assert!(at(8) < at(7));
 }
@@ -609,11 +597,11 @@ fn apps_record_a_mix_or_a_computer_pair() {
     let p = p();
     let mut d = Desk::factory(&p);
     op(&p, &mut d, Op::Loopback { mix: Some("b".into()) });
-    let codes = image::rec_codes(&p, &d);
+    let codes = p.rec_codes(d.loopback.as_deref());
     assert_eq!((codes[10], codes[11]), (Some(0x16), Some(0x17)));
     op(&p, &mut d, Op::Loopback { mix: Some("computer34".into()) });
-    let want = image::computer_pair_codes(&p, "computer34").unwrap();
-    let codes = image::rec_codes(&p, &d);
+    let want = p.computer_pair_codes("computer34").unwrap();
+    let codes = p.rec_codes(d.loopback.as_deref());
     assert_eq!((codes[10], codes[11]), (Some(want[0]), Some(want[1])));
     assert_eq!(d.source_name("computer34"), "Computer 3–4");
     // A hardware pair is no source of the recording.
@@ -658,7 +646,7 @@ fn main_master_is_only_ever_written_at_zero() {
     let p = p();
     let img = image::build(&p, &Desk::factory(&p));
     let reg = p.reg_opt(&p.file.bus_master).unwrap();
-    for r in img.full(None) {
+    for r in img.full_unmuted() {
         if (r.unit, r.cs) == (reg.unit, reg.cs) && (r.cn == 1 || r.cn == 2) {
             assert_eq!(r.data, db_bytes(0.0));
         }

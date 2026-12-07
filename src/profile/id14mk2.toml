@@ -13,7 +13,6 @@ usb = { vendor = 0x2708, product = 0x0008 }
 tested_firmware = ["1.1.2"]
 sample_rates = [44100, 48000, 88200, 96000]
 control_interface = 4
-verified = true
 pipewire_card = "usb-Audient_Audient_iD14-00"
 update_slug = "id14-mkii"
 
@@ -290,7 +289,6 @@ label = "Speakers"
 hw_name = "Line 1/2"
 kind = "line"
 routing_cn = [0, 1]
-level = "monitor"
 monitor_role = "main"
 
 [[outputs]]
@@ -299,7 +297,6 @@ label = "Second speakers"
 hw_name = "Line 3/4"
 kind = "line"
 routing_cn = [2, 3]
-level = "monitor"
 monitor_role = "alt"
 
 [[outputs]]
@@ -308,7 +305,6 @@ label = "Headphones"
 hw_name = "Phones"
 kind = "phones"
 routing_cn = [4, 5]
-level = "phones_fu"
 monitor_role = "none"
 phones_index = 0
 
@@ -536,8 +532,6 @@ loopback_cn = [10, 11]
 channels = 12
 
 [monitor]
-knob = "shared"
-buttons = []
 dim_depth_default = -15.0
 level = { unit = "monitor", cs = 0x12, cn = 0, enc = { db256 = { min = -128.0, max = 0.0 } }, read = "truth", source = "protocol §9", verified = { date = "2026-12-06", method = "loopback" } }
 cut = { unit = "monitor", cs = 0x04, cn = 0, enc = "bool8", read = "truth", source = "protocol §9", verified = { date = "2026-12-06", method = "loopback" } }

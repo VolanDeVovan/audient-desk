@@ -213,7 +213,7 @@ mod tests {
     use crate::protocol::db_bytes;
 
     fn list() -> SafeList {
-        by_model("id14mk2").unwrap().safe
+        by_model("id14mk2").unwrap().safe.clone()
     }
 
     /// Protocol §3 copied by hand, independent of the profile TOML:

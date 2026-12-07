@@ -8,10 +8,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
+use clap::Subcommand;
 
-use crate::access;
+use crate::device::access;
 use crate::profile::{self, Profile};
-use crate::protocol::{Dir, Request, hex};
+use crate::protocol::{Dir, Request, db_bytes, hex};
 use crate::runtime::{self, Lock};
 use crate::transport::usb::{self, CardInfo, UsbRaw};
 use crate::transport::{Link, LinkError, Policy};
@@ -40,8 +41,8 @@ pub fn open() -> Result<Bench> {
         [] => bail!("no supported interface found"),
         _ => bail!("more than one interface; lab works with one"),
     };
-    let profile = Arc::new(profile::for_usb(info.vendor, info.product).unwrap());
-    let (standing, policy) = access::decide(Some(&profile), &info);
+    let profile = profile::for_usb(info.vendor, info.product).unwrap();
+    let (standing, policy) = access::decide(&profile, &info);
     if policy != Policy::Full {
         eprintln!("standing: {standing:?}; lab follows the same policy ({policy:?})");
     }
@@ -124,7 +125,7 @@ pub fn drain_events(link: &mut Link, max: usize) -> Result<Vec<[u8; 4]>> {
 /// rate and the optical mode are never written from the lab, verified or
 /// not (AGENTS.md rule 3).
 pub fn write(link: &mut Link, req: Request, confirmed: bool) -> Result<()> {
-    if crate::transport::never_on_real_card(&req) {
+    if link.profile().lab_never(&req) {
         bail!("{req}: the lab never writes the clock, the rate or the optical mode");
     }
     if let Err(crate::profile::Refusal::NotVerified) = link.check(&req) {
@@ -293,6 +294,99 @@ pub fn goertzel_db(x: &[f32], freq: f32, rate: f32) -> f32 {
 pub fn rms_db(x: &[f32]) -> f32 {
     let ms = x.iter().map(|v| f64::from(*v).powi(2)).sum::<f64>() / x.len().max(1) as f64;
     if ms > 0.0 { (10.0 * ms.log10()) as f32 } else { f32::NEG_INFINITY }
+}
+
+#[derive(Subcommand)]
+pub enum LabCmd {
+    /// Read every register of the safe list once.
+    Probe,
+    /// Read one register.
+    Read { unit: String, cs: String, cn: String },
+    /// Write one register; an unverified code is confirmed in the terminal.
+    Write {
+        unit: String,
+        cs: String,
+        cn: String,
+        /// Bytes in hex (`1b`, `00fa`) or a level with `dB` (`-6dB`).
+        value: String,
+    },
+    /// Read the event flags until none is left.
+    Events,
+    /// Closed loop: route record channel 11 to CODE and measure the tone.
+    Loop {
+        code: String,
+        /// Playback channel of the tone, 1-based (5 is Computer 5).
+        #[arg(long, default_value_t = 5)]
+        channel: usize,
+        #[arg(long, default_value_t = -40.0, allow_negative_numbers = true)]
+        level: f32,
+    },
+}
+
+fn num(s: &str) -> Result<u8> {
+    Ok(match s.strip_prefix("0x") {
+        Some(h) => u8::from_str_radix(h, 16)?,
+        None => s.parse()?,
+    })
+}
+
+fn value_bytes(s: &str) -> Result<Vec<u8>> {
+    if let Some(db) = s.strip_suffix("dB").or_else(|| s.strip_suffix("db")) {
+        return Ok(db_bytes(db.parse()?));
+    }
+    let h = s.trim_start_matches("0x");
+    if !h.is_ascii() || !h.len().is_multiple_of(2) {
+        bail!("hex value needs whole bytes");
+    }
+    (0..h.len()).step_by(2).map(|i| Ok(u8::from_str_radix(&h[i..i + 2], 16)?)).collect()
+}
+
+/// Run one `lab` command on the card.
+pub fn run(cmd: LabCmd) -> Result<()> {
+    let mut bench = open()?;
+    let link = &mut bench.link;
+    match cmd {
+        LabCmd::Probe => print_probe(&probe(link)),
+        LabCmd::Read { unit, cs, cn } => {
+            let (unit, cs, cn) = (num(&unit)?, num(&cs)?, num(&cn)?);
+            let len = link
+                .profile()
+                .safe
+                .rows()
+                .iter()
+                .find(|r| r.dir == Dir::Get && r.unit == unit && r.cs.contains(&cs))
+                .map(|r| r.len)
+                .ok_or_else(|| anyhow!("not in the safe list"))?;
+            println!("{}", hex(&link.send(&Request::get(unit, cs, cn, len))?));
+        }
+        LabCmd::Write { unit, cs, cn, value } => {
+            let req = Request::set(num(&unit)?, num(&cs)?, num(&cn)?, value_bytes(&value)?);
+            let confirmed = matches!(link.check(&req), Err(profile::Refusal::NotVerified)) && confirm(&format!("{req} is not verified."));
+            write(link, req, confirmed)?;
+        }
+        LabCmd::Events => {
+            for ev in drain_events(link, 64)? {
+                println!("unit 0x{:02x} CS 0x{:02x} index {}", ev[3], ev[0], ev[1]);
+            }
+        }
+        LabCmd::Loop { code, channel, level } => {
+            let code = num(&code)?;
+            // Computer 5–6 only, and quiet: nobody may hear the tone.
+            if !(5..=6).contains(&channel) {
+                bail!("the tone goes to Computer 5 or 6 only");
+            }
+            if level > -30.0 {
+                bail!("the tone level is −30 dBFS or lower");
+            }
+            let cfg = LoopConfig { tone_channel: channel.saturating_sub(1), level_dbfs: level, ..Default::default() };
+            let req = Request::set(0x34, 6, PROBE_CN, vec![code]);
+            let confirmed =
+                matches!(link.check(&req), Err(profile::Refusal::NotVerified)) && confirm(&format!("Code 0x{code:02x} is not verified."));
+            let m = measure_code(link, code, &cfg, confirmed)?;
+            println!("code 0x{code:02x}: tone {:.1} dBFS, rms {:.1} dBFS, peak {:.4}", m.tone_db, m.rms_db, m.peak);
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
